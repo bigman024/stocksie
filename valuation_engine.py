@@ -1,0 +1,720 @@
+"""
+valuation_engine.py — Stock Over/Under-Valuation Engine
+=========================================================
+
+Composite valuation formula combining five methods:
+
+1. P/E Ratio Analysis       — Price vs earnings, benchmarked to sector
+2. PEG Ratio                — P/E adjusted for earnings growth rate
+3. Price/Book Ratio         — Market price vs book value of equity
+4. Simplified DCF           — Discounted Cash Flow fair value estimate
+5. Graham Number            — Benjamin Graham's intrinsic value formula
+
+Each method produces a % premium/discount vs fair value.
+The composite score is a weighted average:
+
+    Composite = 0.25*PE + 0.20*PEG + 0.15*PB + 0.25*DCF + 0.15*Graham
+
+A positive composite  = OVERVALUED  (trading above fair value)
+A negative composite  = UNDERVALUED (trading below fair value)
+
+Verdict thresholds:
+    > +25%   SIGNIFICANTLY OVERVALUED
+    > +10%   OVERVALUED
+    -10% to +10%  FAIRLY VALUED
+    < -10%   UNDERVALUED
+    < -25%   SIGNIFICANTLY UNDERVALUED
+"""
+
+import logging
+from dataclasses import dataclass, field
+from typing import Optional, Dict, Any
+import numpy as np
+import yfinance as yf
+
+logger = logging.getLogger(__name__)
+
+# ── Sector average P/E benchmarks (approximate market norms) ─────────
+SECTOR_PE_AVERAGES = {
+    "Technology":               28.0,
+    "Communication Services":   22.0,
+    "Consumer Discretionary":   25.0,
+    "Consumer Staples":         20.0,
+    "Health Care":              24.0,
+    "Financials":               14.0,
+    "Industrials":              21.0,
+    "Energy":                   12.0,
+    "Materials":                17.0,
+    "Real Estate":              35.0,
+    "Utilities":                18.0,
+    "N/A":                      20.0,
+}
+
+# ── Sector average P/B benchmarks ─────────────────────────────────────
+SECTOR_PB_AVERAGES = {
+    "Technology":               7.0,
+    "Communication Services":   4.0,
+    "Consumer Discretionary":   5.0,
+    "Consumer Staples":         5.0,
+    "Health Care":              4.5,
+    "Financials":               1.5,
+    "Industrials":              3.5,
+    "Energy":                   2.0,
+    "Materials":                2.5,
+    "Real Estate":              2.0,
+    "Utilities":                1.8,
+    "N/A":                      3.0,
+}
+
+
+@dataclass
+class ValuationMethod:
+    name: str
+    fair_value: Optional[float]     # estimated fair value per share
+    current_price: float
+    premium_pct: Optional[float]    # positive = overvalued, negative = undervalued
+    metric_value: Optional[float]   # the raw metric (PE, PEG, PB, etc.)
+    benchmark: Optional[float]      # sector or normal benchmark for that metric
+    weight: float                   # weight in composite score
+    verdict: str                    # SHORT verdict string
+    explanation: str                # plain-english explanation
+
+
+@dataclass
+class ValuationResult:
+    ticker: str
+    company_name: str
+    sector: str
+    current_price: float
+
+    # Individual method results
+    pe_analysis: Optional[ValuationMethod] = None
+    peg_analysis: Optional[ValuationMethod] = None
+    pb_analysis: Optional[ValuationMethod] = None
+    dcf_analysis: Optional[ValuationMethod] = None
+    graham_analysis: Optional[ValuationMethod] = None
+
+    # Composite
+    composite_premium_pct: Optional[float] = None   # weighted average
+    composite_fair_value: Optional[float] = None    # weighted average fair value
+    composite_verdict: str = "INSUFFICIENT DATA"
+    composite_confidence: str = "LOW"               # LOW / MEDIUM / HIGH
+
+    # Supporting data
+    eps: Optional[float] = None
+    eps_growth_5y: Optional[float] = None
+    book_value_per_share: Optional[float] = None
+    free_cash_flow: Optional[float] = None
+    revenue_growth: Optional[float] = None
+    pe_ratio: Optional[float] = None
+    pb_ratio: Optional[float] = None
+    peg_ratio: Optional[float] = None
+    dividend_yield: Optional[float] = None
+    debt_to_equity: Optional[float] = None
+    roe: Optional[float] = None
+    methods_used: int = 0
+    raw_info: Dict[str, Any] = field(default_factory=dict)
+
+    def upside_downside(self) -> Optional[float]:
+        """% gain/loss if stock returns to composite fair value."""
+        if self.composite_fair_value and self.current_price:
+            return (self.composite_fair_value / self.current_price - 1) * 100
+        return None
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  FORMULA IMPLEMENTATIONS
+# ─────────────────────────────────────────────────────────────────────
+
+def _pe_fair_value(
+    current_price: float,
+    eps: float,
+    sector: str,
+) -> ValuationMethod:
+    """
+    P/E Method:
+        Fair Value = EPS × Sector Average P/E
+
+    If actual P/E > sector average → overvalued
+    If actual P/E < sector average → undervalued
+    """
+    benchmark_pe = SECTOR_PE_AVERAGES.get(sector, 20.0)
+    actual_pe = current_price / eps if eps > 0 else None
+
+    if actual_pe is None or actual_pe <= 0 or actual_pe > 500:
+        return ValuationMethod(
+            name="P/E Ratio", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=actual_pe, benchmark=benchmark_pe,
+            weight=0.25, verdict="N/A",
+            explanation=f"P/E method skipped: EPS is {eps:.2f} (negative/zero earnings).",
+        )
+
+    fair_value = eps * benchmark_pe
+    premium = (current_price / fair_value - 1) * 100
+    verdict = _verdict_from_premium(premium)
+
+    return ValuationMethod(
+        name="P/E Ratio",
+        fair_value=round(fair_value, 2),
+        current_price=current_price,
+        premium_pct=round(premium, 1),
+        metric_value=round(actual_pe, 1),
+        benchmark=benchmark_pe,
+        weight=0.25,
+        verdict=verdict,
+        explanation=(
+            f"Current P/E: {actual_pe:.1f}x vs sector avg {benchmark_pe:.1f}x. "
+            f"At the sector P/E, fair value = ${fair_value:.2f}. "
+            f"Stock is {abs(premium):.1f}% {'above' if premium > 0 else 'below'} that level."
+        ),
+    )
+
+
+def _peg_fair_value(
+    current_price: float,
+    eps: float,
+    eps_growth_pct: float,
+    sector: str,
+) -> ValuationMethod:
+    """
+    PEG Method (Peter Lynch):
+        PEG = P/E ÷ EPS Growth Rate (%)
+        Fair PEG = 1.0  →  Fair Value = EPS × EPS_Growth_Rate × 1.0
+
+    PEG < 1.0  →  undervalued relative to growth
+    PEG > 1.5  →  expensive relative to growth
+    PEG > 2.0  →  significantly overvalued
+    """
+    if eps <= 0 or eps_growth_pct <= 0:
+        return ValuationMethod(
+            name="PEG Ratio", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=None, benchmark=1.0,
+            weight=0.20, verdict="N/A",
+            explanation="PEG method skipped: requires positive EPS and positive growth rate.",
+        )
+
+    actual_pe = current_price / eps
+    peg = actual_pe / eps_growth_pct
+    # Fair value = EPS × growth_rate (PEG of 1.0 is fair)
+    fair_value = eps * eps_growth_pct
+    premium = (current_price / fair_value - 1) * 100
+    verdict = _verdict_from_peg(peg)
+
+    return ValuationMethod(
+        name="PEG Ratio",
+        fair_value=round(fair_value, 2),
+        current_price=current_price,
+        premium_pct=round(premium, 1),
+        metric_value=round(peg, 2),
+        benchmark=1.0,
+        weight=0.20,
+        verdict=verdict,
+        explanation=(
+            f"PEG ratio: {peg:.2f}x (fair = 1.0, overvalued > 1.5). "
+            f"EPS growth est: {eps_growth_pct:.1f}%/yr. "
+            f"At PEG=1.0, fair value = ${fair_value:.2f}."
+        ),
+    )
+
+
+def _pb_fair_value(
+    current_price: float,
+    book_value_per_share: float,
+    sector: str,
+) -> ValuationMethod:
+    """
+    Price/Book Method:
+        Fair Value = Book Value × Sector Average P/B
+
+    Tells us how much investors are paying per $1 of net assets.
+    """
+    if book_value_per_share <= 0:
+        return ValuationMethod(
+            name="Price/Book", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=None, benchmark=None,
+            weight=0.15, verdict="N/A",
+            explanation="P/B method skipped: book value is zero or negative.",
+        )
+
+    benchmark_pb = SECTOR_PB_AVERAGES.get(sector, 3.0)
+    actual_pb = current_price / book_value_per_share
+    fair_value = book_value_per_share * benchmark_pb
+    premium = (current_price / fair_value - 1) * 100
+    verdict = _verdict_from_premium(premium)
+
+    return ValuationMethod(
+        name="Price/Book",
+        fair_value=round(fair_value, 2),
+        current_price=current_price,
+        premium_pct=round(premium, 1),
+        metric_value=round(actual_pb, 1),
+        benchmark=benchmark_pb,
+        weight=0.15,
+        verdict=verdict,
+        explanation=(
+            f"P/B ratio: {actual_pb:.1f}x vs sector avg {benchmark_pb:.1f}x. "
+            f"Book value/share: ${book_value_per_share:.2f}. "
+            f"Sector-normal fair value = ${fair_value:.2f}."
+        ),
+    )
+
+
+def _dcf_fair_value(
+    current_price: float,
+    free_cash_flow: float,         # TTM free cash flow ($)
+    shares_outstanding: float,
+    revenue_growth: float,         # expected annual growth % (decimal)
+    discount_rate: float = 0.10,   # WACC assumption
+    terminal_growth: float = 0.03, # long-run terminal growth
+    years: int = 10,
+) -> ValuationMethod:
+    """
+    Simplified DCF (Discounted Cash Flow):
+
+        Step 1: Project FCF for `years` years using `revenue_growth`
+                (growth tapers linearly to terminal_growth by year 10)
+        Step 2: Calculate Terminal Value  = FCF_yr10 × (1 + g) / (r - g)
+        Step 3: Discount all cash flows at `discount_rate`
+        Step 4: Fair Value = Total PV / shares_outstanding
+
+    Conservative: growth tapers from revenue_growth to terminal_growth.
+    """
+    if free_cash_flow <= 0 or shares_outstanding <= 0:
+        return ValuationMethod(
+            name="DCF (Simplified)", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=None, benchmark=None,
+            weight=0.25, verdict="N/A",
+            explanation="DCF method skipped: free cash flow is zero or negative.",
+        )
+
+    fcf_per_share = free_cash_flow / shares_outstanding
+
+    # Taper growth rate from projected → terminal over 10 years
+    growth_rates = []
+    for yr in range(1, years + 1):
+        blend = (years - yr) / (years - 1) if years > 1 else 0
+        g = revenue_growth * blend + terminal_growth * (1 - blend)
+        g = max(terminal_growth, min(g, 0.30))  # cap at 30%
+        growth_rates.append(g)
+
+    # Project and discount FCF
+    total_pv = 0.0
+    fcf = fcf_per_share
+    for yr, g in enumerate(growth_rates, 1):
+        fcf *= (1 + g)
+        pv = fcf / (1 + discount_rate) ** yr
+        total_pv += pv
+
+    # Terminal value (Gordon Growth Model)
+    terminal_fcf = fcf * (1 + terminal_growth)
+    terminal_value = terminal_fcf / (discount_rate - terminal_growth)
+    terminal_pv = terminal_value / (1 + discount_rate) ** years
+    total_pv += terminal_pv
+
+    fair_value = total_pv
+    premium = (current_price / fair_value - 1) * 100
+    verdict = _verdict_from_premium(premium)
+
+    growth_pct = revenue_growth * 100
+    return ValuationMethod(
+        name="DCF (Simplified)",
+        fair_value=round(fair_value, 2),
+        current_price=current_price,
+        premium_pct=round(premium, 1),
+        metric_value=round(fcf_per_share, 2),
+        benchmark=discount_rate,
+        weight=0.25,
+        verdict=verdict,
+        explanation=(
+            f"10-yr DCF at {discount_rate*100:.0f}% discount rate. "
+            f"FCF/share (TTM): ${fcf_per_share:.2f}. "
+            f"Growth assumption: {growth_pct:.1f}% → {terminal_growth*100:.1f}%. "
+            f"DCF fair value: ${fair_value:.2f}."
+        ),
+    )
+
+
+def _graham_number(
+    current_price: float,
+    eps: float,
+    book_value_per_share: float,
+) -> ValuationMethod:
+    """
+    Graham Number (Benjamin Graham):
+        Graham Number = sqrt(22.5 × EPS × Book Value Per Share)
+
+    Represents the maximum price a defensive investor should pay.
+    The constant 22.5 = 15 (max P/E) × 1.5 (max P/B).
+    """
+    if eps <= 0 or book_value_per_share <= 0:
+        return ValuationMethod(
+            name="Graham Number", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=None, benchmark=None,
+            weight=0.15, verdict="N/A",
+            explanation="Graham Number skipped: requires positive EPS AND positive book value.",
+        )
+
+    graham = np.sqrt(22.5 * eps * book_value_per_share)
+    premium = (current_price / graham - 1) * 100
+    verdict = _verdict_from_premium(premium)
+
+    return ValuationMethod(
+        name="Graham Number",
+        fair_value=round(graham, 2),
+        current_price=current_price,
+        premium_pct=round(premium, 1),
+        metric_value=round(graham, 2),
+        benchmark=22.5,
+        weight=0.15,
+        verdict=verdict,
+        explanation=(
+            f"Graham Number = √(22.5 × EPS × Book/Share) "
+            f"= √(22.5 × ${eps:.2f} × ${book_value_per_share:.2f}) "
+            f"= ${graham:.2f}. "
+            f"Stock is {abs(premium):.1f}% {'above' if premium > 0 else 'below'} "
+            f"Graham's max fair price."
+        ),
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  COMPOSITE SCORER
+# ─────────────────────────────────────────────────────────────────────
+
+def _composite(methods: list) -> tuple:
+    """
+    Weighted average of available method premiums.
+    Returns (composite_premium_pct, composite_fair_value, methods_used, confidence)
+    """
+    total_weight = 0.0
+    weighted_premium = 0.0
+    weighted_fv = 0.0
+    methods_used = 0
+
+    for m in methods:
+        if m is not None and m.premium_pct is not None and m.fair_value is not None:
+            total_weight += m.weight
+            weighted_premium += m.premium_pct * m.weight
+            weighted_fv += m.fair_value * m.weight
+            methods_used += 1
+
+    if total_weight == 0:
+        return None, None, 0, "LOW"
+
+    composite_premium = weighted_premium / total_weight
+    composite_fv = weighted_fv / total_weight
+
+    confidence = "LOW" if methods_used <= 1 else "MEDIUM" if methods_used <= 3 else "HIGH"
+    return round(composite_premium, 1), round(composite_fv, 2), methods_used, confidence
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  VERDICT HELPERS
+# ─────────────────────────────────────────────────────────────────────
+
+def _verdict_from_premium(premium: float) -> str:
+    if premium > 40:
+        return "SIGNIFICANTLY OVERVALUED"
+    elif premium > 15:
+        return "OVERVALUED"
+    elif premium > 5:
+        return "SLIGHTLY OVERVALUED"
+    elif premium >= -5:
+        return "FAIRLY VALUED"
+    elif premium >= -15:
+        return "SLIGHTLY UNDERVALUED"
+    elif premium >= -35:
+        return "UNDERVALUED"
+    else:
+        return "SIGNIFICANTLY UNDERVALUED"
+
+
+def _verdict_from_peg(peg: float) -> str:
+    if peg > 3.0:
+        return "SIGNIFICANTLY OVERVALUED"
+    elif peg > 2.0:
+        return "OVERVALUED"
+    elif peg > 1.5:
+        return "SLIGHTLY OVERVALUED"
+    elif peg >= 0.8:
+        return "FAIRLY VALUED"
+    elif peg >= 0.5:
+        return "SLIGHTLY UNDERVALUED"
+    else:
+        return "UNDERVALUED"
+
+
+def _composite_verdict(premium: float) -> str:
+    if premium > 40:
+        return "SIGNIFICANTLY OVERVALUED"
+    elif premium > 15:
+        return "OVERVALUED"
+    elif premium > 5:
+        return "SLIGHTLY OVERVALUED"
+    elif premium >= -5:
+        return "FAIRLY VALUED"
+    elif premium >= -15:
+        return "SLIGHTLY UNDERVALUED"
+    elif premium >= -35:
+        return "UNDERVALUED"
+    else:
+        return "SIGNIFICANTLY UNDERVALUED"
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  MAIN PUBLIC FUNCTION
+# ─────────────────────────────────────────────────────────────────────
+
+def run_valuation(ticker: str, company_info: dict = None) -> ValuationResult:
+    """
+    Fetch fundamentals from Yahoo Finance and run all five valuation methods.
+    Returns a ValuationResult dataclass.
+    """
+    logger.info("Running valuation analysis for %s", ticker)
+
+    stock = yf.Ticker(ticker)
+    info = stock.info or {}
+
+    name = info.get("shortName", ticker)
+    sector = info.get("sector", "N/A")
+    current_price = (info.get("currentPrice")
+                     or info.get("regularMarketPrice")
+                     or info.get("previousClose", 0.0))
+
+    if not current_price:
+        # Fallback: get from history
+        try:
+            hist = stock.history(period="5d")
+            if not hist.empty:
+                current_price = float(hist["Close"].iloc[-1])
+        except Exception:
+            pass
+
+    if not current_price:
+        logger.warning("Could not get price for %s", ticker)
+        return ValuationResult(
+            ticker=ticker, company_name=name, sector=sector,
+            current_price=0.0, composite_verdict="INSUFFICIENT DATA",
+        )
+
+    result = ValuationResult(
+        ticker=ticker,
+        company_name=name,
+        sector=sector,
+        current_price=current_price,
+        raw_info=info,
+    )
+
+    # ── Extract fundamentals ─────────────────────────────────────────
+    eps = info.get("trailingEps") or info.get("epsTrailingTwelveMonths", 0.0) or 0.0
+    result.eps = eps
+
+    # EPS growth: use 5-year expected or fall back to historical
+    eps_growth = (
+        info.get("earningsGrowth")
+        or info.get("revenueGrowth")
+        or info.get("earningsQuarterlyGrowth")
+        or 0.08   # default 8% if unavailable
+    )
+    # Convert to percentage if expressed as decimal
+    if eps_growth and abs(eps_growth) < 2.0:
+        eps_growth_pct = eps_growth * 100
+    else:
+        eps_growth_pct = eps_growth or 8.0
+    result.eps_growth_5y = eps_growth_pct
+
+    book_value = info.get("bookValue", 0.0) or 0.0
+    result.book_value_per_share = book_value
+
+    fcf = info.get("freeCashflow", 0.0) or 0.0
+    result.free_cash_flow = fcf
+
+    shares = info.get("sharesOutstanding", 0.0) or 0.0
+
+    rev_growth = info.get("revenueGrowth", 0.0) or 0.0
+
+    result.pe_ratio = info.get("trailingPE") or (current_price / eps if eps > 0 else None)
+    result.pb_ratio = info.get("priceToBook")
+    result.peg_ratio = info.get("pegRatio")
+    result.dividend_yield = info.get("dividendYield")
+    result.debt_to_equity = info.get("debtToEquity")
+    result.roe = info.get("returnOnEquity")
+    result.revenue_growth = rev_growth
+
+    # ── Run each valuation method ────────────────────────────────────
+    if eps != 0.0:
+        result.pe_analysis = _pe_fair_value(current_price, eps, sector)
+
+    if eps > 0 and eps_growth_pct > 0:
+        result.peg_analysis = _peg_fair_value(
+            current_price, eps, eps_growth_pct, sector)
+
+    if book_value > 0:
+        result.pb_analysis = _pb_fair_value(current_price, book_value, sector)
+
+    if fcf > 0 and shares > 0:
+        result.dcf_analysis = _dcf_fair_value(
+            current_price, fcf, shares,
+            revenue_growth=max(rev_growth, 0.03),
+        )
+
+    if eps > 0 and book_value > 0:
+        result.graham_analysis = _graham_number(current_price, eps, book_value)
+
+    # ── Composite ────────────────────────────────────────────────────
+    methods = [
+        result.pe_analysis,
+        result.peg_analysis,
+        result.pb_analysis,
+        result.dcf_analysis,
+        result.graham_analysis,
+    ]
+    comp_prem, comp_fv, methods_used, confidence = _composite(methods)
+    result.composite_premium_pct = comp_prem
+    result.composite_fair_value = comp_fv
+    result.methods_used = methods_used
+    result.composite_confidence = confidence
+    if comp_prem is not None:
+        result.composite_verdict = _composite_verdict(comp_prem)
+    else:
+        result.composite_verdict = "INSUFFICIENT DATA"
+
+    logger.info(
+        "Valuation for %s: %s (%.1f%% premium, %d methods, %s confidence)",
+        ticker,
+        result.composite_verdict,
+        comp_prem or 0.0,
+        methods_used,
+        confidence,
+    )
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  REPORT GENERATOR
+# ─────────────────────────────────────────────────────────────────────
+
+def generate_valuation_report(result: ValuationResult) -> str:
+    """Format a ValuationResult into a readable text report."""
+    lines = []
+    v = result
+
+    # Header
+    lines += [
+        "=" * 65,
+        f"  VALUATION ANALYSIS — {v.ticker}",
+        f"  {v.company_name}  |  Sector: {v.sector}",
+        "=" * 65,
+        "",
+    ]
+
+    # Composite verdict banner
+    prem = v.composite_premium_pct
+    if prem is not None:
+        updown = v.upside_downside()
+        sign = "+" if (prem or 0) >= 0 else ""
+        lines += [
+            f"  VERDICT:  {v.composite_verdict}",
+            f"  Premium vs fair value:  {sign}{prem:.1f}%",
+            f"  Current price:  ${v.current_price:,.2f}",
+        ]
+        if v.composite_fair_value:
+            lines.append(f"  Composite fair value:   ${v.composite_fair_value:,.2f}")
+        if updown is not None:
+            ud_sign = "+" if updown >= 0 else ""
+            lines.append(
+                f"  Potential upside/downside to fair value: {ud_sign}{updown:.1f}%")
+        lines += [
+            f"  Confidence: {v.composite_confidence}  ({v.methods_used}/5 methods available)",
+            "",
+        ]
+    else:
+        lines += [
+            f"  VERDICT:  {v.composite_verdict}",
+            f"  Not enough data to compute fair value for {v.ticker}.",
+            "",
+        ]
+
+    # Key fundamentals
+    lines += [
+        "─" * 65,
+        "  KEY FUNDAMENTALS",
+        "─" * 65,
+    ]
+    fmts = [
+        ("EPS (TTM)", v.eps, "${:.2f}"),
+        ("P/E Ratio", v.pe_ratio, "{:.1f}x"),
+        ("PEG Ratio", v.peg_ratio, "{:.2f}x"),
+        ("Price/Book", v.pb_ratio, "{:.2f}x"),
+        ("Book Value/Share", v.book_value_per_share, "${:.2f}"),
+        ("Free Cash Flow", v.free_cash_flow, "${:,.0f}"),
+        ("EPS Growth Est", v.eps_growth_5y, "{:.1f}%/yr"),
+        ("Revenue Growth", (v.revenue_growth or 0) * 100, "{:.1f}%/yr"),
+        ("Dividend Yield", (v.dividend_yield or 0) * 100, "{:.2f}%"),
+        ("Debt/Equity", v.debt_to_equity, "{:.2f}"),
+        ("Return on Equity", (v.roe or 0) * 100, "{:.1f}%"),
+    ]
+    for label, val, fmt in fmts:
+        if val is not None and val != 0.0:
+            try:
+                formatted = fmt.format(val)
+                lines.append(f"  {label:<25s}  {formatted}")
+            except Exception:
+                pass
+    lines.append("")
+
+    # Individual method breakdown
+    lines += [
+        "─" * 65,
+        "  METHOD BREAKDOWN (five-method composite)",
+        "─" * 65,
+        "",
+    ]
+    method_items = [
+        ("P/E Ratio Analysis  (25%)", v.pe_analysis),
+        ("PEG Ratio Analysis  (20%)", v.peg_analysis),
+        ("Price/Book Analysis (15%)", v.pb_analysis),
+        ("DCF Analysis        (25%)", v.dcf_analysis),
+        ("Graham Number       (15%)", v.graham_analysis),
+    ]
+    for label, m in method_items:
+        if m is None:
+            lines.append(f"  {label}: N/A")
+            continue
+        if m.premium_pct is not None:
+            sign = "+" if m.premium_pct >= 0 else ""
+            lines.append(
+                f"  {label}: {m.verdict}  ({sign}{m.premium_pct:.1f}%)"
+                f"  →  Fair value: ${m.fair_value:,.2f}"
+            )
+        else:
+            lines.append(f"  {label}: N/A (insufficient data)")
+        lines.append(f"    {m.explanation}")
+        lines.append("")
+
+    # Interpretation guide
+    lines += [
+        "─" * 65,
+        "  HOW TO INTERPRET THIS",
+        "─" * 65,
+        "",
+        "  Premium %  =  how much MORE you are paying vs estimated fair value.",
+        "  Negative % =  the stock is CHEAPER than estimated fair value.",
+        "",
+        "  SIGNIFICANTLY OVERVALUED  >  +40%  premium to fair value",
+        "  OVERVALUED                >  +15%  premium to fair value",
+        "  SLIGHTLY OVERVALUED       >   +5%  premium to fair value",
+        "  FAIRLY VALUED             -5% to +5%  of fair value",
+        "  SLIGHTLY UNDERVALUED      < -5%  below fair value",
+        "  UNDERVALUED               < -15% below fair value",
+        "  SIGNIFICANTLY UNDERVALUED < -35% below fair value",
+        "",
+        "  Composite weights:  P/E 25% + DCF 25% + PEG 20% + P/B 15% + Graham 15%",
+        "",
+        "  ⚠  Valuation models are estimates based on available data.",
+        "     Growth assumptions are key drivers of DCF and PEG results.",
+        "     Use as ONE input — not the only input — in investment decisions.",
+        "=" * 65,
+    ]
+
+    return "\n".join(lines)
