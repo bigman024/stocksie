@@ -1653,6 +1653,20 @@ def _filter_screener_results_by_action(results: list, action_tab: str) -> list:
     return list(results)
 
 
+def _filter_screener_results_by_fair_value(results: list, fv_filter: str) -> list:
+    """Filter screener results by fair value verdict: No filter / Undervalued only / Overvalued only / Fair value only."""
+    if not results or not fv_filter or fv_filter == "No filter":
+        return list(results)
+    fv_filter = fv_filter.strip()
+    if fv_filter == "Undervalued only":
+        return [r for r in results if (r.valuation_verdict or "").strip() == "Undervalued"]
+    if fv_filter == "Overvalued only":
+        return [r for r in results if (r.valuation_verdict or "").strip() == "Overvalued"]
+    if fv_filter == "Fair value only":
+        return [r for r in results if (r.valuation_verdict or "").strip() == "Fair"]
+    return list(results)
+
+
 def _filter_screener_results_by_asset_type(results: list, type_tab: str) -> list:
     """Filter screener results by asset type tab: All / Stocks / Crypto / Forex / etc."""
     if not results or not type_tab or type_tab == "All":
@@ -4063,7 +4077,7 @@ class StockPredictorApp(tk.Tk):
         self._screen_show_entry.pack(side="left", padx=2, ipady=2)
         self._screen_show_entry.bind("<Return>", lambda e: self._apply_screener_show_limit())
         self._screen_show_entry.bind("<FocusOut>", lambda e: self._apply_screener_show_limit())
-        tk.Label(ctrl_opts, text="stocks", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 12))
+        tk.Label(ctrl_opts, text="assets", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 12))
 
         # Filter: None | Long/Short term safe/risky | Fast | Slow | Dividend focused
         tk.Label(ctrl_opts, text="Filter:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
@@ -4092,6 +4106,36 @@ class StockPredictorApp(tk.Tk):
                 command=self._on_volume_sort_change)
         self._screener_volume_btn["menu"] = self._screener_volume_menu
         self._screener_volume_btn.pack(side="left", padx=2)
+
+        # Price sort: No filter | Lowest to highest | Highest to lowest
+        tk.Label(ctrl_opts, text="Price:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_price_sort_var = tk.StringVar(value="No filter")
+        self._screener_price_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_price_sort_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_price_menu = tk.Menu(self._screener_price_btn, tearoff=0)
+        for opt in ("No filter", "Lowest to highest", "Highest to lowest"):
+            self._screener_price_menu.add_radiobutton(
+                label=opt, variable=self._screener_price_sort_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_price_btn["menu"] = self._screener_price_menu
+        self._screener_price_btn.pack(side="left", padx=2)
+
+        # Fair value filter: No filter | Undervalued only | Overvalued only | Fair value only
+        tk.Label(ctrl_opts, text="Fair value:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_fair_value_filter_var = tk.StringVar(value="No filter")
+        self._screener_fv_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_fair_value_filter_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_fv_menu = tk.Menu(self._screener_fv_btn, tearoff=0)
+        for opt in ("No filter", "Undervalued only", "Overvalued only", "Fair value only"):
+            self._screener_fv_menu.add_radiobutton(
+                label=opt, variable=self._screener_fair_value_filter_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_fv_btn["menu"] = self._screener_fv_menu
+        self._screener_fv_btn.pack(side="left", padx=2)
 
         # Auto-refresh toggle
         self._screen_auto_var = tk.BooleanVar(value=False)
@@ -4338,7 +4382,7 @@ class StockPredictorApp(tk.Tk):
         self._div_show_entry.pack(side="left", padx=2, ipady=2)
         self._div_show_entry.bind("<Return>", lambda e: self._apply_dividend_show_limit())
         self._div_show_entry.bind("<FocusOut>", lambda e: self._apply_dividend_show_limit())
-        tk.Label(ctrl_opts, text="stocks", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 12))
+        tk.Label(ctrl_opts, text="assets", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 12))
 
         _, info_card = _make_card(f, title=None, padx=12, pady=6,
                                    margin_x=12, margin_y=(2, 2))
@@ -5076,6 +5120,10 @@ class StockPredictorApp(tk.Tk):
         """User changed volume sort dropdown; re-sort and redraw table."""
         self._apply_screener_show_limit()
 
+    def _on_screener_sort_or_filter_change(self):
+        """User changed price sort or fair value filter; re-apply and redraw table."""
+        self._apply_screener_show_limit()
+
     def _apply_screener_show_limit(self):
         """When user changes 'Show N', filter, or volume sort, redraw the table from filtered results."""
         if not getattr(self, "_live_results", None):
@@ -5086,12 +5134,21 @@ class StockPredictorApp(tk.Tk):
             show_limit = 10
         show_limit = max(1, show_limit)
         sorted_results = self._sort_screener_by_volume(list(self._live_results))
+        # Apply price sort if set
+        price_sort = (getattr(self, "_screener_price_sort_var", None) or tk.StringVar(value="No filter")).get()
+        price_sort = (price_sort or "No filter").strip()
+        if price_sort == "Lowest to highest":
+            sorted_results = sorted(sorted_results, key=lambda r: r.last_price)
+        elif price_sort == "Highest to lowest":
+            sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
         action_tab = (self._screener_action_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_action(filtered, action_tab)
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
+        fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
         self._populate_screener_table(filtered[:show_limit])
 
     def _finalize_screener(self, results: list, failed: list, total: int, elapsed: float):
@@ -5117,12 +5174,20 @@ class StockPredictorApp(tk.Tk):
             show_limit = 10
         show_limit = max(1, show_limit)
         sorted_results = self._sort_screener_by_volume(results)
+        price_sort = (getattr(self, "_screener_price_sort_var", None) or tk.StringVar(value="No filter")).get()
+        price_sort = (price_sort or "No filter").strip()
+        if price_sort == "Lowest to highest":
+            sorted_results = sorted(sorted_results, key=lambda r: r.last_price)
+        elif price_sort == "Highest to lowest":
+            sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
         action_tab = (self._screener_action_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_action(filtered, action_tab)
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
+        fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
         results_to_show = filtered[:show_limit]
         self._populate_screener_table(results_to_show)
 
