@@ -14,6 +14,7 @@ Everything is in this single file — no package imports needed.
 # =====================================================================
 #  IMPORTS
 # =====================================================================
+import concurrent.futures
 import datetime as dt
 import logging
 import os
@@ -124,6 +125,15 @@ def fetch_company_info(ticker: str) -> dict:
 
 # ── Market & sector sentiment ────────────────────────────────────────
 MARKET_INDEX = "SPY"
+BOND_MARKET_INDEX = "AGG"
+# Options for stock vs bond comparison (label, ticker)
+STOCK_MARKET_OPTIONS = [
+    ("S&P 500", "SPY"), ("NASDAQ 100", "QQQ"), ("Dow Jones", "DIA"), ("Russell 2000", "IWM"),
+]
+BOND_MARKET_OPTIONS = [
+    ("Aggregate Bonds", "AGG"), ("Long-Term Treasury", "TLT"), ("Intermediate Treasury", "IEF"),
+    ("Short-Term Treasury", "SHY"), ("Investment Grade Corp", "LQD"), ("High Yield", "HYG"),
+]
 SECTOR_ETFS = [
     ("Technology", "XLK"), ("Financials", "XLF"), ("Healthcare", "XLV"),
     ("Energy", "XLE"), ("Industrials", "XLI"), ("Consumer Staples", "XLP"),
@@ -132,13 +142,12 @@ SECTOR_ETFS = [
 ]
 
 
-BOND_MARKET_INDEX = "AGG"  # Aggregate bond ETF (proxy for bond market)
-
-def fetch_market_sentiment() -> Tuple[str, float]:
-    """Overall stock market (SPY) sentiment. Returns (sentiment, pct_change)."""
+def fetch_market_sentiment(ticker: Optional[str] = None) -> Tuple[str, float]:
+    """Stock market sentiment for given ticker. Returns (sentiment, pct_change). Default SPY."""
+    sym = ticker or MARKET_INDEX
     try:
-        spy = yf.Ticker(MARKET_INDEX)
-        hist = spy.history(period="5d")
+        t = yf.Ticker(sym)
+        hist = t.history(period="5d")
         if hist is None or len(hist) < 2:
             return "—", 0.0
         hist.index = pd.to_datetime(hist.index).tz_localize(None)
@@ -149,11 +158,12 @@ def fetch_market_sentiment() -> Tuple[str, float]:
         return "—", 0.0
 
 
-def fetch_bond_market_sentiment() -> Tuple[str, float]:
-    """Bond market (AGG) sentiment. Returns (sentiment, pct_change). When bonds are up, stocks often down and vice versa."""
+def fetch_bond_market_sentiment(ticker: Optional[str] = None) -> Tuple[str, float]:
+    """Bond market sentiment for given ticker. Returns (sentiment, pct_change). Default AGG."""
+    sym = ticker or BOND_MARKET_INDEX
     try:
-        agg = yf.Ticker(BOND_MARKET_INDEX)
-        hist = agg.history(period="5d")
+        t = yf.Ticker(sym)
+        hist = t.history(period="5d")
         if hist is None or len(hist) < 2:
             return "—", 0.0
         hist.index = pd.to_datetime(hist.index).tz_localize(None)
@@ -194,49 +204,11 @@ class Alert:
 def generate_market_alerts() -> List[Alert]:
     """
     Generate alerts from sector/market price moves and news catalysts.
-    Returns list of Alert (trending moves + news-driven suggestions).
+    Returns list of Alert (trending moves + news-driven suggestions). Uses parallel fetches.
     """
     alerts: List[Alert] = []
     ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    # ── Price-based: significant market or sector move ─────────────────
-    try:
-        stock_sent, stock_pct = fetch_market_sentiment()
-        if stock_sent != "—" and abs(stock_pct) >= ALERT_MOVE_THRESHOLD_PCT:
-            action = "BUY" if stock_sent == "Bullish" else "SHORT"
-            alerts.append(Alert(
-                level="ALERT",
-                title=f"Market trending {stock_sent}: SPY {stock_pct:+.2f}%",
-                body=f"The broad market (S&P 500) is moving {stock_sent.lower()} with a {stock_pct:+.2f}% move. Consider {action} exposure to equities.",
-                scope="Market",
-                scope_name="S&P 500",
-                suggested_action=action,
-                reason="Significant price move",
-                timestamp=ts,
-            ))
-    except Exception:
-        pass
-
-    try:
-        sectors = fetch_sector_sentiment()
-        for name, ticker, pct, sent in sectors:
-            if sent == "—" or abs(pct) < ALERT_MOVE_THRESHOLD_PCT:
-                continue
-            action = "BUY" if sent == "Bullish" else "SHORT"
-            alerts.append(Alert(
-                level="WARNING",
-                title=f"{name} sector trending {sent}: {ticker} {pct:+.2f}%",
-                body=f"{name} sector is moving {sent.lower()}. News or business operations may be driving the move. Consider {action} sector exposure.",
-                scope="Sector",
-                scope_name=name,
-                suggested_action=action,
-                reason="Sector price move",
-                timestamp=ts,
-            ))
-    except Exception:
-        pass
-
-    # ── News-based: scan market + key sectors for catalysts ────────────
     def _scan_news_for_alerts(ticker: str, scope: str, scope_name: str) -> None:
         try:
             items = fetch_news(ticker, scope_name)
@@ -273,10 +245,52 @@ def generate_market_alerts() -> List[Alert]:
         except Exception as exc:
             logger.debug("Alert news scan failed for %s: %s", ticker, exc)
 
-    _scan_news_for_alerts(MARKET_INDEX, "Market", "S&P 500")
-    _scan_news_for_alerts("XLK", "Sector", "Technology")
-    _scan_news_for_alerts("XLV", "Sector", "Healthcare")
-    _scan_news_for_alerts("XLE", "Sector", "Energy")
+    # ── Price-based + sector in parallel; then news scans in parallel ──
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        fut_market = ex.submit(fetch_market_sentiment)
+        fut_sectors = ex.submit(fetch_sector_sentiment)
+        stock_sent, stock_pct = "—", 0.0
+        try:
+            stock_sent, stock_pct = fut_market.result(timeout=15)
+        except Exception:
+            pass
+        if stock_sent != "—" and abs(stock_pct) >= ALERT_MOVE_THRESHOLD_PCT:
+            action = "BUY" if stock_sent == "Bullish" else "SHORT"
+            alerts.append(Alert(
+                level="ALERT",
+                title=f"Market trending {stock_sent}: SPY {stock_pct:+.2f}%",
+                body=f"The broad market (S&P 500) is moving {stock_sent.lower()} with a {stock_pct:+.2f}% move. Consider {action} exposure to equities.",
+                scope="Market",
+                scope_name="S&P 500",
+                suggested_action=action,
+                reason="Significant price move",
+                timestamp=ts,
+            ))
+        try:
+            sectors = fut_sectors.result(timeout=20)
+            for name, ticker, pct, sent in sectors:
+                if sent == "—" or abs(pct) < ALERT_MOVE_THRESHOLD_PCT:
+                    continue
+                action = "BUY" if sent == "Bullish" else "SHORT"
+                alerts.append(Alert(
+                    level="WARNING",
+                    title=f"{name} sector trending {sent}: {ticker} {pct:+.2f}%",
+                    body=f"{name} sector is moving {sent.lower()}. News or business operations may be driving the move. Consider {action} sector exposure.",
+                    scope="Sector",
+                    scope_name=name,
+                    suggested_action=action,
+                    reason="Sector price move",
+                    timestamp=ts,
+                ))
+        except Exception:
+            pass
+
+        # News scans in parallel
+        ex.submit(_scan_news_for_alerts, MARKET_INDEX, "Market", "S&P 500")
+        ex.submit(_scan_news_for_alerts, "XLK", "Sector", "Technology")
+        ex.submit(_scan_news_for_alerts, "XLV", "Sector", "Healthcare")
+        ex.submit(_scan_news_for_alerts, "XLE", "Sector", "Energy")
+    # executor context waits for all submitted tasks
 
     # Deduplicate by (title, scope_name, suggested_action) and sort by level
     seen = set()
@@ -291,93 +305,25 @@ def generate_market_alerts() -> List[Alert]:
     return unique
 
 
-def fetch_sector_sentiment() -> List[Tuple[str, str, float, str]]:
-    """Sector ETF sentiment. Returns list of (sector_name, ticker, pct_change, sentiment)."""
-    out = []
-    for name, ticker in SECTOR_ETFS:
-        try:
-            t = yf.Ticker(ticker)
-            hist = t.history(period="5d")
-            if hist is None or len(hist) < 2:
-                out.append((name, ticker, 0.0, "—"))
-                continue
-            hist.index = pd.to_datetime(hist.index).tz_localize(None)
-            pct = (hist["Close"].iloc[-1] / hist["Close"].iloc[-2] - 1) * 100
-            out.append((name, ticker, round(pct, 2), "Bullish" if pct >= 0 else "Bearish"))
-        except Exception:
-            out.append((name, ticker, 0.0, "—"))
-    return out
-
-
-# ── Federal Reserve & interest rates ─────────────────────────────────
-FRED_FEDFUNDS_URL = "https://api.stlouisfed.org/fred/series/observations"
-TREASURY_SYMBOLS = [
-    ("13-Week T-Bill", "^IRX"),
-    ("5-Year Treasury", "^FVX"),
-    ("10-Year Treasury", "^TNX"),
-    ("30-Year Treasury", "^TYX"),
-]
-
-
-def fetch_fed_funds_rate(api_key: Optional[str] = None) -> Tuple[Optional[float], List[Tuple[str, float]]]:
-    """
-    Fetch Effective Federal Funds Rate from FRED. Returns (latest_rate, [(date_str, rate), ...]).
-    Requires FRED_API_KEY in environment for API key. Free at https://fred.stlouisfed.org/docs/api/api_key.html
-    """
-    key = api_key or os.environ.get("FRED_API_KEY", "").strip()
-    if not key:
-        return None, []
+def _fetch_one_sector_sentiment(name: str, ticker: str) -> Tuple[str, str, float, str]:
+    """Fetch sentiment for one sector (for parallel execution)."""
     try:
-        resp = requests.get(
-            FRED_FEDFUNDS_URL,
-            params={
-                "series_id": "FEDFUNDS",
-                "api_key": key,
-                "file_type": "json",
-                "sort_order": "desc",
-                "limit": 24,
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        obs = data.get("observations", [])
-        if not obs:
-            return None, []
-        history = []
-        latest_val = None
-        for o in obs:
-            val_str = o.get("value", ".")
-            if val_str == ".":
-                continue
-            try:
-                v = float(val_str)
-            except (TypeError, ValueError):
-                continue
-            date_str = o.get("observation_date", "")
-            history.append((date_str, v))
-            if latest_val is None:
-                latest_val = v
-        return latest_val, history
-    except Exception as exc:
-        logger.warning("FRED Fed Funds Rate fetch failed: %s", exc)
-        return None, []
+        t = yf.Ticker(ticker)
+        hist = t.history(period="5d")
+        if hist is None or len(hist) < 2:
+            return (name, ticker, 0.0, "—")
+        hist.index = pd.to_datetime(hist.index).tz_localize(None)
+        pct = (hist["Close"].iloc[-1] / hist["Close"].iloc[-2] - 1) * 100
+        return (name, ticker, round(pct, 2), "Bullish" if pct >= 0 else "Bearish")
+    except Exception:
+        return (name, ticker, 0.0, "—")
 
 
-def fetch_treasury_yields() -> List[Tuple[str, str, Optional[float]]]:
-    """Fetch current Treasury yields from Yahoo Finance. Returns [(name, symbol, yield_pct), ...]."""
-    out = []
-    for name, symbol in TREASURY_SYMBOLS:
-        try:
-            t = yf.Ticker(symbol)
-            hist = t.history(period="5d")
-            if hist is not None and len(hist) > 0:
-                val = float(hist["Close"].iloc[-1])
-                out.append((name, symbol, val))
-            else:
-                out.append((name, symbol, None))
-        except Exception:
-            out.append((name, symbol, None))
+def fetch_sector_sentiment() -> List[Tuple[str, str, float, str]]:
+    """Sector ETF sentiment. Returns list of (sector_name, ticker, pct_change, sentiment). Parallel fetch."""
+    max_workers = min(6, len(SECTOR_ETFS))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        out = list(ex.map(lambda x: _fetch_one_sector_sentiment(x[0], x[1]), SECTOR_ETFS))
     return out
 
 
@@ -3292,13 +3238,11 @@ class StockPredictorApp(tk.Tk):
         self._tab_screener = tk.Frame(self._nb, bg=BG)
         self._tab_dividend_screener = tk.Frame(self._nb, bg=BG)
         self._tab_market_sectors = tk.Frame(self._nb, bg=BG)
-        self._tab_fed_rates = tk.Frame(self._nb, bg=BG)
         self._tab_alerts = tk.Frame(self._nb, bg=BG)
         self._tab_valuation = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_dividend_screener, text="  Dividend Screener  ")
         self._nb.add(self._tab_market_sectors, text="  Market & Sectors  ")
-        self._nb.add(self._tab_fed_rates, text="  Fed & Rates  ")
         self._nb.add(self._tab_alerts, text="  Alerts  ")
         self._nb.add(self._tab_dash, text="  Dashboard  ")
         self._nb.add(self._tab_news, text="  News & Analysis  ")
@@ -3313,7 +3257,6 @@ class StockPredictorApp(tk.Tk):
         self._build_screener()
         self._build_dividend_screener()
         self._build_market_sectors()
-        self._build_fed_rates()
         self._build_alerts()
         self._build_dashboard()
         self._build_news()
@@ -4331,25 +4274,43 @@ class StockPredictorApp(tk.Tk):
             relief="flat", padx=12, cursor="hand2", command=self._refresh_market_sectors)
         self._market_refresh_btn.pack(side="right")
 
+        # Choose stock and bond markets to compare
+        choose_row = tk.Frame(f, bg=BG)
+        choose_row.pack(fill="x", padx=12, pady=(4, 0))
+        tk.Label(choose_row, text="Stock market:", font=FONT_SM, bg=BG, fg=DIM).pack(side="left", padx=(0, 4))
+        stock_display = [f"{label} ({ticker})" for label, ticker in STOCK_MARKET_OPTIONS]
+        self._stock_market_var = tk.StringVar(value=stock_display[0])
+        self._stock_market_combo = ttk.Combobox(
+            choose_row, textvariable=self._stock_market_var, values=stock_display,
+            width=22, state="readonly", font=FONT_SM)
+        self._stock_market_combo.pack(side="left", padx=(0, 16))
+        tk.Label(choose_row, text="Bond market:", font=FONT_SM, bg=BG, fg=DIM).pack(side="left", padx=(0, 4))
+        bond_display = [f"{label} ({ticker})" for label, ticker in BOND_MARKET_OPTIONS]
+        self._bond_market_var = tk.StringVar(value=bond_display[0])
+        self._bond_market_combo = ttk.Combobox(
+            choose_row, textvariable=self._bond_market_var, values=bond_display,
+            width=24, state="readonly", font=FONT_SM)
+        self._bond_market_combo.pack(side="left", padx=(0, 8))
+
         # Stock vs Bond comparison (side by side) — when bonds up, stocks often down and vice versa
         comparison_row = tk.Frame(f, bg=BG)
         comparison_row.pack(fill="x", padx=12, pady=(4, 0))
-        _, stock_card = _make_card(comparison_row, title="Stock Market (S&P 500)", padx=16, pady=12,
+        _, stock_card = _make_card(comparison_row, title="Stock Market", padx=16, pady=12,
                                     margin_x=(0, 6), margin_y=0, fill="both", expand=True, side="left")
         self._market_overall_label = tk.Label(
             stock_card, text="Loading...", font=("Segoe UI", 16, "bold"), bg=BG_CARD, fg=DIM)
         self._market_overall_label.pack(anchor="w")
         self._market_overall_detail = tk.Label(
-            stock_card, text="SPY — equity market direction.", font=FONT_SM, bg=BG_CARD, fg=DIM)
+            stock_card, text="Select index above (SPY, QQQ, etc.).", font=FONT_SM, bg=BG_CARD, fg=DIM)
         self._market_overall_detail.pack(anchor="w", pady=(4, 0))
 
-        _, bond_card = _make_card(comparison_row, title="Bond Market (Aggregate)", padx=16, pady=12,
+        _, bond_card = _make_card(comparison_row, title="Bond Market", padx=16, pady=12,
                                    margin_x=(6, 0), margin_y=0, fill="both", expand=True, side="left")
         self._bond_overall_label = tk.Label(
             bond_card, text="Loading...", font=("Segoe UI", 16, "bold"), bg=BG_CARD, fg=DIM)
         self._bond_overall_label.pack(anchor="w")
         self._bond_overall_detail = tk.Label(
-            bond_card, text="AGG — bond market direction. Compare: bonds up often means stocks down.", font=FONT_SM, bg=BG_CARD, fg=DIM)
+            bond_card, text="Select index above (AGG, TLT, etc.). Compare: bonds up often means stocks down.", font=FONT_SM, bg=BG_CARD, fg=DIM)
         self._bond_overall_detail.pack(anchor="w", pady=(4, 0))
 
         _, hint_card = _make_card(f, title=None, padx=12, pady=6, margin_x=12, margin_y=(4, 4))
@@ -4379,15 +4340,32 @@ class StockPredictorApp(tk.Tk):
         threading.Thread(target=self._market_sentiment_worker, daemon=True).start()
 
     def _market_sentiment_worker(self):
-        """Background: fetch stock market, bond market, and sector sentiment."""
-        stock_sent, stock_pct = fetch_market_sentiment()
-        bond_sent, bond_pct = fetch_bond_market_sentiment()
+        """Background: fetch stock market, bond market, and sector sentiment for selected indices."""
+        def _parse_ticker(display_val: str, options: list) -> str:
+            for label, ticker in options:
+                if f"{label} ({ticker})" == display_val:
+                    return ticker
+            if "(" in display_val and ")" in display_val:
+                return display_val.split("(")[-1].rstrip(")")
+            return display_val.strip() or (options[0][1] if options else "SPY")
+        stock_sel = self._stock_market_var.get()
+        if not stock_sel and STOCK_MARKET_OPTIONS:
+            stock_sel = f"{STOCK_MARKET_OPTIONS[0][0]} ({STOCK_MARKET_OPTIONS[0][1]})"
+        bond_sel = self._bond_market_var.get()
+        if not bond_sel and BOND_MARKET_OPTIONS:
+            bond_sel = f"{BOND_MARKET_OPTIONS[0][0]} ({BOND_MARKET_OPTIONS[0][1]})"
+        stock_ticker = _parse_ticker(stock_sel or "", STOCK_MARKET_OPTIONS)
+        bond_ticker = _parse_ticker(bond_sel or "", BOND_MARKET_OPTIONS)
+        stock_sent, stock_pct = fetch_market_sentiment(stock_ticker)
+        bond_sent, bond_pct = fetch_bond_market_sentiment(bond_ticker)
         sectors = fetch_sector_sentiment()
-        self.after(0, lambda: self._update_market_sentiment_ui(stock_sent, stock_pct, bond_sent, bond_pct, sectors))
+        self.after(0, lambda: self._update_market_sentiment_ui(
+            stock_sent, stock_pct, bond_sent, bond_pct, sectors, stock_ticker, bond_ticker))
 
     def _update_market_sentiment_ui(self, market_sentiment: str, market_pct: float,
                                     bond_sentiment: str, bond_pct: float,
-                                    sector_list: List[Tuple[str, str, float, str]]):
+                                    sector_list: List[Tuple[str, str, float, str]],
+                                    stock_ticker: str = "SPY", bond_ticker: str = "AGG"):
         """Update status bar (Stocks + Bonds) and Market & Sectors tab (side-by-side comparison)."""
         self._sector_sentiment_list = sector_list
         # Status bar: Stocks and Bonds side by side for comparison
@@ -4403,19 +4381,19 @@ class StockPredictorApp(tk.Tk):
         # Market tab — Stock card
         if market_sentiment == "Bullish":
             self._market_overall_label.config(
-                text=f"BULLISH ▲  (SPY {market_pct:+.2f}% today)", fg=GREEN_C)
+                text=f"BULLISH ▲  ({stock_ticker} {market_pct:+.2f}% today)", fg=GREEN_C)
         elif market_sentiment == "Bearish":
             self._market_overall_label.config(
-                text=f"BEARISH ▼  (SPY {market_pct:.2f}% today)", fg=RED_C)
+                text=f"BEARISH ▼  ({stock_ticker} {market_pct:.2f}% today)", fg=RED_C)
         else:
             self._market_overall_label.config(text="—", fg=DIM)
         # Market tab — Bond card (side by side for comparison)
         if bond_sentiment == "Bullish":
             self._bond_overall_label.config(
-                text=f"BULLISH ▲  (AGG {bond_pct:+.2f}% today)", fg=GREEN_C)
+                text=f"BULLISH ▲  ({bond_ticker} {bond_pct:+.2f}% today)", fg=GREEN_C)
         elif bond_sentiment == "Bearish":
             self._bond_overall_label.config(
-                text=f"BEARISH ▼  (AGG {bond_pct:.2f}% today)", fg=RED_C)
+                text=f"BEARISH ▼  ({bond_ticker} {bond_pct:.2f}% today)", fg=RED_C)
         else:
             self._bond_overall_label.config(text="—", fg=DIM)
         for row in self._sector_tree.get_children():
@@ -4423,91 +4401,6 @@ class StockPredictorApp(tk.Tk):
         for name, ticker, pct, sent in sector_list:
             tag = "bull" if sent == "Bullish" else "bear"
             self._sector_tree.insert("", "end", values=(name, ticker, f"{pct:+.2f}%", sent), tags=(tag,))
-
-    def _build_fed_rates(self):
-        """Build Federal Reserve / interest rates tab."""
-        f = self._tab_fed_rates
-
-        _, hdr = _make_card(f, title=None, border_color="#7c3aed", padx=16, pady=10, margin_y=(8, 4))
-        tk.Label(hdr, text="Federal Reserve & Interest Rates", font=FONT_H2, bg=BG_CARD, fg="#7c3aed").pack(side="left")
-        self._fed_refresh_btn = tk.Button(
-            hdr, text="Refresh", font=FONT_SM, bg=ACCENT, fg="#000",
-            relief="flat", padx=12, cursor="hand2", command=self._refresh_fed_rates)
-        self._fed_refresh_btn.pack(side="right")
-
-        _, fed_card = _make_card(f, title="Effective Federal Funds Rate", padx=16, pady=12,
-                                  margin_x=12, margin_y=(4, 4))
-        self._fed_funds_label = tk.Label(
-            fed_card, text="Loading...",
-            font=("Segoe UI", 20, "bold"), bg=BG_CARD, fg=ACCENT)
-        self._fed_funds_label.pack(anchor="w")
-        self._fed_funds_detail = tk.Label(
-            fed_card, text="Set FRED_API_KEY in environment for live Fed Funds Rate (free key at fred.stlouisfed.org).",
-            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=700, justify="left")
-        self._fed_funds_detail.pack(anchor="w", pady=(4, 0))
-
-        _, fed_history_frame = _make_card(f, title="Recent Fed Funds Rate (FRED)", padx=12, pady=8,
-                                           margin_x=12, margin_y=(2, 2))
-        fed_cols = ("Date", "Rate (%)")
-        self._fed_history_tree = ttk.Treeview(fed_history_frame, columns=fed_cols, show="headings", height=8)
-        for c in fed_cols:
-            self._fed_history_tree.heading(c, text=c)
-            self._fed_history_tree.column(c, width=120 if c == "Date" else 100, anchor="center")
-        vsb_fed = ttk.Scrollbar(fed_history_frame, orient="vertical", command=self._fed_history_tree.yview)
-        self._fed_history_tree.configure(yscrollcommand=vsb_fed.set)
-        self._fed_history_tree.pack(side="left", fill="both", expand=True)
-        vsb_fed.pack(side="right", fill="y")
-
-        _, treasury_card = _make_card(f, title="Treasury Yields (market rates)", padx=16, pady=12,
-                                       margin_x=12, margin_y=(4, 8))
-        self._treasury_label = tk.Label(
-            treasury_card, text="Loading Treasury yields...", font=FONT_SM, bg=BG_CARD, fg=DIM)
-        self._treasury_label.pack(anchor="w")
-        ty_cols = ("Rate", "Symbol", "Yield (%)")
-        self._treasury_tree = ttk.Treeview(treasury_card, columns=ty_cols, show="headings", height=6)
-        for c in ty_cols:
-            self._treasury_tree.heading(c, text=c)
-            self._treasury_tree.column(c, width=140 if c == "Rate" else 100, anchor="center")
-        self._treasury_tree.pack(anchor="w", pady=(8, 0))
-
-        self.after(400, lambda: threading.Thread(target=self._fed_rates_worker, daemon=True).start())
-
-    def _refresh_fed_rates(self):
-        """Refresh Fed and Treasury rates (run in background)."""
-        self._fed_funds_label.config(text="Updating...", fg=DIM)
-        self._treasury_label.config(text="Updating...", fg=DIM)
-        threading.Thread(target=self._fed_rates_worker, daemon=True).start()
-
-    def _fed_rates_worker(self):
-        """Background: fetch Fed Funds Rate (FRED) and Treasury yields (Yahoo), then update UI."""
-        api_key = os.environ.get("FRED_API_KEY", "").strip()
-        latest_fed, fed_history = fetch_fed_funds_rate(api_key)
-        treasury = fetch_treasury_yields()
-        self.after(0, lambda: self._update_fed_rates_ui(latest_fed, fed_history, treasury))
-
-    def _update_fed_rates_ui(self, latest_fed: Optional[float], fed_history: List[Tuple[str, float]],
-                             treasury: List[Tuple[str, str, Optional[float]]]):
-        """Update Fed & Rates tab with fetched data."""
-        if latest_fed is not None:
-            self._fed_funds_label.config(text=f"Federal Funds Rate: {latest_fed:.2f}%", fg=ACCENT)
-            self._fed_funds_detail.config(
-                text="Source: FRED (Federal Reserve Economic Data). Updated periodically by the Fed.")
-        else:
-            self._fed_funds_label.config(text="Federal Funds Rate: —", fg=DIM)
-            self._fed_funds_detail.config(
-                text="Set FRED_API_KEY in environment for live Fed Funds Rate. Free key: https://fred.stlouisfed.org/docs/api/api_key.html")
-        for row in self._fed_history_tree.get_children():
-            self._fed_history_tree.delete(row)
-        for date_str, rate in fed_history[:20]:
-            self._fed_history_tree.insert("", "end", values=(date_str, f"{rate:.2f}"))
-        for row in self._treasury_tree.get_children():
-            self._treasury_tree.delete(row)
-        for name, symbol, val in treasury:
-            ystr = f"{val:.2f}%" if val is not None else "—"
-            self._treasury_tree.insert("", "end", values=(name, symbol, ystr))
-        self._treasury_label.config(
-            text="Treasury yields from Yahoo Finance (short- and long-term rates that track Fed policy).",
-            fg=DIM)
 
     def _build_alerts(self):
         """Build Alerts tab: market/sector/industry trends and suggested actions (Buy/Short)."""
@@ -4619,22 +4512,34 @@ class StockPredictorApp(tk.Tk):
         threading.Thread(target=self._dividend_screener_worker, daemon=True).start()
 
     def _dividend_screener_worker(self):
-        """Background: scan DIVIDEND_SCREENER_SEED (or custom), rank by dividend score."""
+        """Background: scan DIVIDEND_SCREENER_SEED (or custom) in parallel, rank by dividend score."""
         results: List[DividendScreenerResult] = []
         universe = list(DIVIDEND_SCREENER_SEED)
         total = len(universe)
         start = time.time()
-        for i, ticker in enumerate(universe):
-            self.after(0, lambda t=ticker, n=i+1, tot=total:
-                       self._div_progress.config(text=f"Scanning {n}/{tot}: {t}..."))
+        max_workers = min(4, total)
+        completed = 0
+
+        def scan_one_div(ticker: str):
             try:
                 r = screen_single_dividend_stock(ticker)
-                if r is not None and r.dividend_yield_pct > 0:
-                    results.append(r)
+                return (ticker, r)
             except Exception:
-                pass
-            if i > 0 and i % 3 == 0:
-                time.sleep(0.3)
+                return (ticker, None)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futures = {ex.submit(scan_one_div, t): t for t in universe}
+            for fut in concurrent.futures.as_completed(futures):
+                ticker = futures[fut]
+                try:
+                    t, r = fut.result()
+                    if r is not None and r.dividend_yield_pct > 0:
+                        results.append(r)
+                except Exception:
+                    pass
+                completed += 1
+                self.after(0, lambda c=completed, tot=total, tkr=ticker:
+                           self._div_progress.config(text=f"Scanning {c}/{tot}: {tkr}..."))
         results.sort(key=lambda x: (-x.dividend_score, -x.dividend_yield_pct))
         self._dividend_results = results
         elapsed = time.time() - start
@@ -4860,38 +4765,49 @@ class StockPredictorApp(tk.Tk):
         self._schedule_screener_refresh()
 
     def _screener_worker(self, universe: list):
-        """Background worker: scans stocks silently, then swaps table atomically."""
+        """Background worker: scans stocks in parallel, then swaps table atomically."""
         results: List[ScreenerResult] = []
         total = len(universe)
-        failed = []
+        failed: List[str] = []
         start_time = time.time()
+        max_workers = min(4, total)
+        results_lock = threading.Lock()
 
-        for i, ticker in enumerate(universe):
-            # Check for stop signal
-            if self._screener_stop_flag:
-                failed += universe[i:]
-                break
-
-            # Update progress label only (table stays untouched)
-            elapsed = time.time() - start_time
-            rate = (i + 1) / max(elapsed, 0.1)
-            remaining = (total - i - 1) / max(rate, 0.01)
-            done = len(results)
-            self.after(0, lambda t=ticker, n=i+1, tot=total, rem=remaining, d=done:
-                       self._screen_progress_label.config(
-                           text=f"LIVE: Scanning {n}/{tot}: {t}... "
-                                f"({d} found | ~{int(rem/60)}m {int(rem%60)}s left)"))
+        def scan_one(ticker: str):
             try:
-                result = screen_single_stock(ticker)
-                if result is not None:
-                    results.append(result)
+                return (ticker, screen_single_stock(ticker))
             except Exception as exc:
-                failed.append(ticker)
                 logger.debug("Screener skip %s: %s", ticker, exc)
+                return (ticker, None)
 
-            # Rate-limit delay
-            if i > 0 and i % 5 == 0:
-                time.sleep(0.5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futures = {ex.submit(scan_one, t): t for t in universe}
+            for fut in concurrent.futures.as_completed(futures):
+                if self._screener_stop_flag:
+                    for f in futures:
+                        f.cancel()
+                    failed.extend(futures[f] for f in futures if not f.done())
+                    break
+                ticker = futures[fut]
+                try:
+                    t, result = fut.result()
+                    if result is not None:
+                        with results_lock:
+                            results.append(result)
+                    else:
+                        failed.append(ticker)
+                except Exception:
+                    failed.append(ticker)
+                elapsed = time.time() - start_time
+                completed = sum(1 for f in futures if f.done())
+                rate = completed / max(elapsed, 0.1)
+                remaining = (total - completed) / max(rate, 0.01)
+                with results_lock:
+                    dc = len(results)
+                self.after(0, lambda c=completed, tot=total, rem=remaining, d=dc:
+                           self._screen_progress_label.config(
+                               text=f"LIVE: Scanning {c}/{tot}... "
+                                    f"({d} found | ~{int(rem/60)}m {int(rem%60)}s left)"))
 
         # Sort by current volume sort option, then store
         volume_sort = (self._screener_volume_sort_var.get() or "High volume first").strip()
@@ -5128,18 +5044,24 @@ class StockPredictorApp(tk.Tk):
             period = self._period_var.get()
             horizon = self._horizon_var.get()
 
-            self._set_status(f"Downloading {ticker} price history ({period})...")
-            price_df = fetch_stock_data(ticker, period=period)
+            self._set_status(f"Fetching data for {ticker} (price, info, insider)...")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                fut_price = ex.submit(fetch_stock_data, ticker, period)
+                fut_info = ex.submit(fetch_company_info, ticker)
+                fut_insider = ex.submit(fetch_all_insider_data, ticker)
+                try:
+                    price_df = fut_price.result(timeout=60)
+                except Exception:
+                    raise
+                try:
+                    info = fut_info.result(timeout=30)
+                except Exception:
+                    info = {"name": ticker, "sector": "N/A", "industry": "N/A"}
+                try:
+                    insider_df = fut_insider.result(timeout=45)
+                except Exception:
+                    insider_df = _empty_insider_df()
             self._price_df = price_df
-
-            self._set_status(f"Fetching company info for {ticker}...")
-            try:
-                info = fetch_company_info(ticker)
-            except Exception:
-                info = {"name": ticker, "sector": "N/A", "industry": "N/A"}
-
-            self._set_status(f"Scanning insider trades for {ticker}...")
-            insider_df = fetch_all_insider_data(ticker)
             self._insider_df = insider_df
 
             self._set_status("Analyzing insider trading patterns...")
