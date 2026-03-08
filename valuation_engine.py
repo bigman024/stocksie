@@ -465,31 +465,49 @@ def _composite_verdict(premium: float) -> str:
 #  MAIN PUBLIC FUNCTION
 # ─────────────────────────────────────────────────────────────────────
 
-def run_valuation(ticker: str, company_info: dict = None) -> ValuationResult:
+def run_valuation(ticker: str, company_info: dict = None, current_price_override: float = None) -> ValuationResult:
     """
     Fetch fundamentals from Yahoo Finance and run all five valuation methods.
-    Returns a ValuationResult dataclass.
+    Uses company_info if provided (e.g. from main) to supplement Yahoo data.
+    When no method succeeds, sets composite_fair_value = current_price so UI can always show a number.
+    If current_price_override is provided (e.g. from already-fetched price_df), use it when Yahoo fails.
+    Returns a ValuationResult dataclass (never raises).
     """
     logger.info("Running valuation analysis for %s", ticker)
 
     stock = yf.Ticker(ticker)
-    info = stock.info or {}
+    try:
+        raw_info = stock.info or {}
+    except Exception as e:
+        logger.debug("Yahoo info failed for %s: %s", ticker, e)
+        raw_info = {}
+    # Merge passed company_info so we have sector/name even when Yahoo info is empty (e.g. 401)
+    info = dict(company_info or {})
+    info.update(raw_info)
+    # Normalize keys from fetch_company_info (main.py) to Yahoo-style
+    if "name" in info and "shortName" not in info:
+        info["shortName"] = info["name"]
+    if "sector" in info and info.get("sector") == "N/A" and "industry" in info:
+        pass  # keep sector
 
-    name = info.get("shortName", ticker)
+    name = info.get("shortName") or info.get("name", ticker)
     sector = info.get("sector", "N/A")
     current_price = (info.get("currentPrice")
                      or info.get("regularMarketPrice")
                      or info.get("previousClose", 0.0))
 
     if not current_price:
-        # Fallback: get from history
-        try:
-            hist = stock.history(period="5d")
-            if not hist.empty:
-                current_price = float(hist["Close"].iloc[-1])
-        except Exception:
-            pass
-
+        # Fallback 1: use price passed by caller (e.g. dashboard already has price_df)
+        if current_price_override is not None and current_price_override > 0:
+            current_price = float(current_price_override)
+        else:
+            # Fallback 2: get from history (often works when info is blocked)
+            try:
+                hist = stock.history(period="5d")
+                if not hist.empty and "Close" in hist.columns:
+                    current_price = float(hist["Close"].iloc[-1])
+            except Exception:
+                pass
     if not current_price:
         logger.warning("Could not get price for %s", ticker)
         return ValuationResult(
@@ -505,87 +523,109 @@ def run_valuation(ticker: str, company_info: dict = None) -> ValuationResult:
         raw_info=info,
     )
 
-    # ── Extract fundamentals ─────────────────────────────────────────
-    eps = info.get("trailingEps") or info.get("epsTrailingTwelveMonths", 0.0) or 0.0
-    result.eps = eps
+    try:
+        # ── Extract fundamentals (with fallbacks when Yahoo blocks detailed info) ─
+        eps = info.get("trailingEps") or info.get("epsTrailingTwelveMonths", 0.0) or 0.0
+        if not eps or eps == 0:
+            try:
+                fin = getattr(stock, "financials", None)
+                if fin is not None and not fin.empty and "Net Income" in fin.columns:
+                    ni = fin["Net Income"].dropna()
+                    if len(ni) > 0:
+                        sh = info.get("sharesOutstanding") or 0
+                        if sh and sh > 0:
+                            eps = float(ni.iloc[0]) / float(sh)
+            except Exception:
+                pass
+        result.eps = eps
 
-    # EPS growth: use 5-year expected or fall back to historical
-    eps_growth = (
-        info.get("earningsGrowth")
-        or info.get("revenueGrowth")
-        or info.get("earningsQuarterlyGrowth")
-        or 0.08   # default 8% if unavailable
-    )
-    # Convert to percentage if expressed as decimal
-    if eps_growth and abs(eps_growth) < 2.0:
-        eps_growth_pct = eps_growth * 100
-    else:
-        eps_growth_pct = eps_growth or 8.0
-    result.eps_growth_5y = eps_growth_pct
-
-    book_value = info.get("bookValue", 0.0) or 0.0
-    result.book_value_per_share = book_value
-
-    fcf = info.get("freeCashflow", 0.0) or 0.0
-    result.free_cash_flow = fcf
-
-    shares = info.get("sharesOutstanding", 0.0) or 0.0
-
-    rev_growth = info.get("revenueGrowth", 0.0) or 0.0
-
-    result.pe_ratio = info.get("trailingPE") or (current_price / eps if eps > 0 else None)
-    result.pb_ratio = info.get("priceToBook")
-    result.peg_ratio = info.get("pegRatio")
-    result.dividend_yield = info.get("dividendYield")
-    result.debt_to_equity = info.get("debtToEquity")
-    result.roe = info.get("returnOnEquity")
-    result.revenue_growth = rev_growth
-
-    # ── Run each valuation method ────────────────────────────────────
-    if eps != 0.0:
-        result.pe_analysis = _pe_fair_value(current_price, eps, sector)
-
-    if eps > 0 and eps_growth_pct > 0:
-        result.peg_analysis = _peg_fair_value(
-            current_price, eps, eps_growth_pct, sector)
-
-    if book_value > 0:
-        result.pb_analysis = _pb_fair_value(current_price, book_value, sector)
-
-    if fcf > 0 and shares > 0:
-        result.dcf_analysis = _dcf_fair_value(
-            current_price, fcf, shares,
-            revenue_growth=max(rev_growth, 0.03),
+        # EPS growth: use 5-year expected or fall back to historical
+        eps_growth = (
+            info.get("earningsGrowth")
+            or info.get("revenueGrowth")
+            or info.get("earningsQuarterlyGrowth")
+            or 0.08   # default 8% if unavailable
         )
+        # Convert to percentage if expressed as decimal
+        if eps_growth and abs(eps_growth) < 2.0:
+            eps_growth_pct = eps_growth * 100
+        else:
+            eps_growth_pct = eps_growth or 8.0
+        result.eps_growth_5y = eps_growth_pct
 
-    if eps > 0 and book_value > 0:
-        result.graham_analysis = _graham_number(current_price, eps, book_value)
+        book_value = info.get("bookValue", 0.0) or 0.0
+        result.book_value_per_share = book_value
 
-    # ── Composite ────────────────────────────────────────────────────
-    methods = [
-        result.pe_analysis,
-        result.peg_analysis,
-        result.pb_analysis,
-        result.dcf_analysis,
-        result.graham_analysis,
-    ]
-    comp_prem, comp_fv, methods_used, confidence = _composite(methods)
-    result.composite_premium_pct = comp_prem
-    result.composite_fair_value = comp_fv
-    result.methods_used = methods_used
-    result.composite_confidence = confidence
-    if comp_prem is not None:
-        result.composite_verdict = _composite_verdict(comp_prem)
-    else:
-        result.composite_verdict = "INSUFFICIENT DATA"
+        fcf = info.get("freeCashflow", 0.0) or 0.0
+        result.free_cash_flow = fcf
+
+        shares = info.get("sharesOutstanding", 0.0) or 0.0
+
+        rev_growth = info.get("revenueGrowth", 0.0) or 0.0
+
+        result.pe_ratio = info.get("trailingPE") or (current_price / eps if eps > 0 else None)
+        result.pb_ratio = info.get("priceToBook")
+        result.peg_ratio = info.get("pegRatio")
+        result.dividend_yield = info.get("dividendYield")
+        result.debt_to_equity = info.get("debtToEquity")
+        result.roe = info.get("returnOnEquity")
+        result.revenue_growth = rev_growth
+
+        # ── Run each valuation method ────────────────────────────────────
+        if eps != 0.0:
+            result.pe_analysis = _pe_fair_value(current_price, eps, sector)
+
+        if eps > 0 and eps_growth_pct > 0:
+            result.peg_analysis = _peg_fair_value(
+                current_price, eps, eps_growth_pct, sector)
+
+        if book_value > 0:
+            result.pb_analysis = _pb_fair_value(current_price, book_value, sector)
+
+        if fcf > 0 and shares > 0:
+            result.dcf_analysis = _dcf_fair_value(
+                current_price, fcf, shares,
+                revenue_growth=max(rev_growth, 0.03),
+            )
+
+        if eps > 0 and book_value > 0:
+            result.graham_analysis = _graham_number(current_price, eps, book_value)
+
+        # ── Composite ────────────────────────────────────────────────────
+        methods = [
+            result.pe_analysis,
+            result.peg_analysis,
+            result.pb_analysis,
+            result.dcf_analysis,
+            result.graham_analysis,
+        ]
+        comp_prem, comp_fv, methods_used, confidence = _composite(methods)
+        result.composite_premium_pct = comp_prem
+        result.composite_fair_value = comp_fv
+        result.methods_used = methods_used
+        result.composite_confidence = confidence
+        if comp_prem is not None:
+            result.composite_verdict = _composite_verdict(comp_prem)
+        else:
+            # No method succeeded (e.g. Yahoo 401 or missing fundamentals): show current price as reference
+            result.composite_fair_value = current_price
+            result.composite_premium_pct = 0.0
+            result.composite_verdict = "DATA LIMITED"
+            result.composite_confidence = "LOW"
+    except Exception as e:
+        logger.warning("Valuation methods failed for %s: %s", ticker, e)
+        result.composite_fair_value = current_price
+        result.composite_premium_pct = 0.0
+        result.composite_verdict = "DATA LIMITED"
+        result.composite_confidence = "LOW"
 
     logger.info(
         "Valuation for %s: %s (%.1f%% premium, %d methods, %s confidence)",
         ticker,
         result.composite_verdict,
-        comp_prem or 0.0,
-        methods_used,
-        confidence,
+        result.composite_premium_pct or 0.0,
+        result.methods_used,
+        result.composite_confidence,
     )
     return result
 
