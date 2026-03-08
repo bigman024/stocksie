@@ -1403,6 +1403,11 @@ class ScreenerResult:
     valuation_verdict: str = "N/A"         # "Undervalued" / "Fair" / "Overvalued" / "N/A"
     dividend_yield: float = 0.0            # trailing dividend yield % (for Dividend focused filter)
     asset_type: str = "stock"              # stock | crypto | forex | commodity | etf | bond | cd
+    # Price returns % for performance filter (today = 1d, week = 5d, month = 21d, year = 252d)
+    return_1d_pct: Optional[float] = None
+    return_1w_pct: Optional[float] = None
+    return_1m_pct: Optional[float] = None
+    return_1y_pct: Optional[float] = None
 
 
 def _score_insider_activity(insider_df: pd.DataFrame, price_df: pd.DataFrame) -> dict:
@@ -1587,6 +1592,22 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         combined = round(np.clip(combined, 0, 100), 1)
 
         last_price = price_df["Close"].iloc[-1]
+        closes = price_df["Close"]
+        n = len(closes)
+
+        # Returns % for performance filter (today, week, month, year)
+        return_1d_pct: Optional[float] = None
+        return_1w_pct: Optional[float] = None
+        return_1m_pct: Optional[float] = None
+        return_1y_pct: Optional[float] = None
+        if n >= 2:
+            return_1d_pct = round((float(closes.iloc[-1]) / float(closes.iloc[-2]) - 1) * 100, 2)
+        if n >= 6:
+            return_1w_pct = round((float(closes.iloc[-1]) / float(closes.iloc[-6]) - 1) * 100, 2)
+        if n >= 22:
+            return_1m_pct = round((float(closes.iloc[-1]) / float(closes.iloc[-22]) - 1) * 100, 2)
+        if n >= 2:
+            return_1y_pct = round((float(closes.iloc[-1]) / float(closes.iloc[0]) - 1) * 100, 2)
 
         # Trade frequency (volume) metrics
         vol_metrics = _compute_trade_frequency(price_df)
@@ -1634,6 +1655,10 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             valuation_verdict=valuation_verdict,
             dividend_yield=float(info.get("dividend_yield") or 0),
             asset_type=asset_type,
+            return_1d_pct=return_1d_pct,
+            return_1w_pct=return_1w_pct,
+            return_1m_pct=return_1m_pct,
+            return_1y_pct=return_1y_pct,
         )
     except Exception as exc:
         logger.warning("Screener failed for %s: %s", ticker, exc)
@@ -1665,6 +1690,47 @@ def _filter_screener_results_by_fair_value(results: list, fv_filter: str) -> lis
     if fv_filter == "Fair value only":
         return [r for r in results if (r.valuation_verdict or "").strip() == "Fair"]
     return list(results)
+
+
+# Neutral band for performance filter: within ±0.3% counts as neutral
+_PERFORMANCE_NEUTRAL_THRESHOLD_PCT = 0.3
+
+
+def _filter_screener_results_by_volume_trend(results: list, trend_filter: str) -> list:
+    """Filter screener results by volume trend: No filter / Rising volume / Falling volume / No change."""
+    if not results or not trend_filter or trend_filter == "No filter":
+        return list(results)
+    trend_filter = trend_filter.strip()
+    # Map UI labels to ScreenerResult.volume_trend values ("Up", "Down", "Flat")
+    want = {"Rising volume": "Up", "Falling volume": "Down", "No change": "Flat"}.get(trend_filter)
+    if want is None:
+        return list(results)
+    return [r for r in results if (r.volume_trend or "—").strip() == want]
+
+
+def _filter_screener_results_by_performance(
+    results: list, performance: str, timeframe: str
+) -> list:
+    """Filter by performance (Up / Down / Neutral) over timeframe (Today / Week / Month / Year)."""
+    if not results or not performance or performance == "No filter":
+        return list(results)
+    performance = performance.strip()
+    timeframe = (timeframe or "Today").strip()
+    # Map timeframe to attribute
+    attr = {"Today": "return_1d_pct", "Week": "return_1w_pct", "Month": "return_1m_pct", "Year": "return_1y_pct"}.get(timeframe, "return_1d_pct")
+    lo, hi = -_PERFORMANCE_NEUTRAL_THRESHOLD_PCT, _PERFORMANCE_NEUTRAL_THRESHOLD_PCT
+    out = []
+    for r in results:
+        val = getattr(r, attr, None)
+        if val is None:
+            continue
+        if performance == "Up" and val > hi:
+            out.append(r)
+        elif performance == "Down" and val < lo:
+            out.append(r)
+        elif performance == "Neutral" and lo <= val <= hi:
+            out.append(r)
+    return out
 
 
 def _filter_screener_results_by_asset_type(results: list, type_tab: str) -> list:
@@ -4068,7 +4134,7 @@ class StockPredictorApp(tk.Tk):
 
         # Show N stocks (user types number, no limit)
         tk.Label(ctrl_opts, text="Show", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._screen_show_count_var = tk.StringVar(value="10")
+        self._screen_show_count_var = tk.StringVar(value="100")
         self._screen_show_entry = tk.Entry(
             ctrl_opts, textvariable=self._screen_show_count_var,
             font=FONT_MONO_SM, width=5, bg=BG_SECTION, fg=FG,
@@ -4136,6 +4202,51 @@ class StockPredictorApp(tk.Tk):
                 command=self._on_screener_sort_or_filter_change)
         self._screener_fv_btn["menu"] = self._screener_fv_menu
         self._screener_fv_btn.pack(side="left", padx=2)
+
+        # Performance filter: No filter | Up | Down | Neutral (over selected timeframe)
+        tk.Label(ctrl_opts, text="Performance:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_performance_var = tk.StringVar(value="No filter")
+        self._screener_perf_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_performance_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_perf_menu = tk.Menu(self._screener_perf_btn, tearoff=0)
+        for opt in ("No filter", "Up", "Down", "Neutral"):
+            self._screener_perf_menu.add_radiobutton(
+                label=opt, variable=self._screener_performance_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_perf_btn["menu"] = self._screener_perf_menu
+        self._screener_perf_btn.pack(side="left", padx=2)
+
+        # Timeframe for performance: Today | Week | Month | Year
+        tk.Label(ctrl_opts, text="Over:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_timeframe_var = tk.StringVar(value="Today")
+        self._screener_tf_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_timeframe_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_tf_menu = tk.Menu(self._screener_tf_btn, tearoff=0)
+        for opt in ("Today", "Week", "Month", "Year"):
+            self._screener_tf_menu.add_radiobutton(
+                label=opt, variable=self._screener_timeframe_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_tf_btn["menu"] = self._screener_tf_menu
+        self._screener_tf_btn.pack(side="left", padx=2)
+
+        # Volume trend filter: No filter | Rising volume | Falling volume | No change
+        tk.Label(ctrl_opts, text="Vol trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_volume_trend_var = tk.StringVar(value="No filter")
+        self._screener_vol_trend_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_volume_trend_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_vol_trend_menu = tk.Menu(self._screener_vol_trend_btn, tearoff=0)
+        for opt in ("No filter", "Rising volume", "Falling volume", "No change"):
+            self._screener_vol_trend_menu.add_radiobutton(
+                label=opt, variable=self._screener_volume_trend_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_vol_trend_btn["menu"] = self._screener_vol_trend_menu
+        self._screener_vol_trend_btn.pack(side="left", padx=2)
 
         # Auto-refresh toggle
         self._screen_auto_var = tk.BooleanVar(value=False)
@@ -4373,7 +4484,7 @@ class StockPredictorApp(tk.Tk):
         ctrl_opts = tk.Frame(ctrl, bg=BG_CARD)
         ctrl_opts.pack(fill="x", pady=(8, 0))
         tk.Label(ctrl_opts, text="Show", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
-        self._div_show_count_var = tk.StringVar(value="10")
+        self._div_show_count_var = tk.StringVar(value="100")
         self._div_show_entry = tk.Entry(
             ctrl_opts, textvariable=self._div_show_count_var,
             font=FONT_MONO_SM, width=5, bg=BG_SECTION, fg=FG,
@@ -4765,9 +4876,9 @@ class StockPredictorApp(tk.Tk):
         if not getattr(self, "_dividend_results", None):
             return
         try:
-            show_limit = int(self._div_show_count_var.get() or 10)
+            show_limit = int(self._div_show_count_var.get() or 100)
         except (ValueError, TypeError):
-            show_limit = 10
+            show_limit = 100
         show_limit = max(1, show_limit)
         self._populate_dividend_table(self._dividend_results[:show_limit])
 
@@ -4799,9 +4910,9 @@ class StockPredictorApp(tk.Tk):
         self._div_progress.config(text=f"Done at {ts} — {len(results)} dividend stocks in {int(elapsed)}s")
 
         try:
-            show_limit = int(self._div_show_count_var.get() or 10)
+            show_limit = int(self._div_show_count_var.get() or 100)
         except (ValueError, TypeError):
-            show_limit = 10
+            show_limit = 100
         show_limit = max(1, show_limit)
         self._populate_dividend_table(results[:show_limit])
 
@@ -5129,9 +5240,9 @@ class StockPredictorApp(tk.Tk):
         if not getattr(self, "_live_results", None):
             return
         try:
-            show_limit = int(self._screen_show_count_var.get() or 10)
+            show_limit = int(self._screen_show_count_var.get() or 100)
         except (ValueError, TypeError):
-            show_limit = 10
+            show_limit = 100
         show_limit = max(1, show_limit)
         sorted_results = self._sort_screener_by_volume(list(self._live_results))
         # Apply price sort if set
@@ -5149,6 +5260,11 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
         fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
+        perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
+        tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
+        filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
+        vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
         self._populate_screener_table(filtered[:show_limit])
 
     def _finalize_screener(self, results: list, failed: list, total: int, elapsed: float):
@@ -5169,9 +5285,9 @@ class StockPredictorApp(tk.Tk):
 
         # Re-build table: sort by volume option, apply filter, then show first N stocks
         try:
-            show_limit = int(self._screen_show_count_var.get() or 10)
+            show_limit = int(self._screen_show_count_var.get() or 100)
         except (ValueError, TypeError):
-            show_limit = 10
+            show_limit = 100
         show_limit = max(1, show_limit)
         sorted_results = self._sort_screener_by_volume(results)
         price_sort = (getattr(self, "_screener_price_sort_var", None) or tk.StringVar(value="No filter")).get()
@@ -5188,6 +5304,11 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
         fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
+        perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
+        tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
+        filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
+        vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
         results_to_show = filtered[:show_limit]
         self._populate_screener_table(results_to_show)
 
