@@ -1116,6 +1116,31 @@ DIVIDEND_SCREENER_SEED = [
     "GD", "RTX", "LMT", "HII", "BDX", "SYY", "CL", "KMB", "GIS", "K", "STAG", "OHI", "MAIN", "ARCC",
 ]
 
+# S&P 500 representative constituents (subset for index filter; built after SCREENER_SEED/NASDAQ_100)
+SP_500_TICKERS = (
+    set(SCREENER_SEED) | set(DOW_JONES_30) | set(NASDAQ_100) | {
+        "ABT", "ACN", "AIG", "ALL", "APD", "APH", "AVB", "AVY", "BBY", "BDX", "BIIB", "BK", "BKNG", "BR",
+        "C", "CAG", "CAH", "CB", "CCI", "CL", "CMCSA", "CME", "COF", "CVS", "DD", "DE", "DHI", "DHR", "DOV",
+        "DRE", "DUK", "ECL", "ED", "EMR", "EOG", "EQIX", "EQR", "EQT", "ESS", "ETN", "ETR", "EVRG", "EW",
+        "EXC", "EXPD", "EXPE", "F", "FAST", "FCX", "FDS", "FDX", "FE", "FFIV", "FIS", "FITB", "FLT", "FMC",
+        "FOX", "FOXA", "FRT", "FTNT", "GD", "GE", "GIS", "GLW", "GM", "GNRC", "GPC", "GPN", "GRMN", "HAS",
+        "HBAN", "HCA", "HES", "HIG", "HOLX", "HPQ", "HRL", "HSIC", "HST", "HSY", "HUM", "ICE", "IDXX", "IFF",
+        "ILMN", "INCY", "INFO", "IP", "IPG", "IQV", "IR", "IRM", "IT", "ITW", "IVZ", "J", "JBHT", "JCI", "JKHY",
+        "JNPR", "K", "KEY", "KEYS", "KIM", "KMB", "KMI", "KMX", "KR", "KVUE", "L", "LDOS", "LEN", "LH", "LIN",
+        "LKQ", "LNT", "LUMN", "LUV", "LW", "LYB", "LYV", "MAA", "MAR", "MAS", "MCK", "MCO", "MDT", "MET", "MGM",
+        "MHK", "MKC", "MKTX", "MLM", "MMC", "MOH", "MOS", "MPC", "MPWR", "MRO", "MSCI", "MSI", "MTB", "MTD",
+        "NCLH", "NDAQ", "NEM", "NI", "NOC", "NOV", "NRG", "NSC", "NTAP", "NTRS", "NUE", "NVR", "NWSA", "O",
+        "ODFL", "OKE", "OMC", "ORLY", "OTIS", "OXY", "PAYC", "PCAR", "PCG", "PEAK", "PEG", "PFG", "PGR", "PH",
+        "PHM", "PKG", "PLD", "PNC", "PNR", "PNW", "PODD", "PPG", "PPL", "PRU", "PSA", "PSX", "PTC", "PWR",
+        "QRVO", "RCL", "REG", "RF", "RJF", "RL", "RMD", "ROK", "ROL", "ROP", "RSG", "RVTY", "SBAC", "SJM",
+        "SNA", "SO", "STE", "STT", "STX", "STZ", "SW", "SWK", "SWKS", "SYF", "SYK", "T", "TAP", "TDG", "TDY",
+        "TECH", "TEL", "TER", "TFC", "TFX", "TGT", "TJX", "TMO", "TPR", "TRGP", "TRMB", "TROW", "TSCO", "TSN",
+        "TT", "TTWO", "TXT", "TYL", "UAL", "UDR", "UHS", "ULTA", "UNP", "UPS", "URI", "VFC", "VLO", "VMC",
+        "VRSK", "VRSN", "VTR", "VTRS", "WAB", "WAT", "WDC", "WELL", "WM", "WRB", "WRK", "WST", "WY", "WYNN",
+        "XEL", "XLNX", "XYL", "YUM", "ZBH", "ZBRA", "ZTS",
+    }
+)
+
 SCREENER_LOOKBACK_DAYS = 90  # Research-backed: 90-day window
 
 # ── EDGAR EFTS: free full-text search for Form 4 filings ────────────
@@ -1706,6 +1731,30 @@ def _filter_screener_results_by_volume_trend(results: list, trend_filter: str) -
     if want is None:
         return list(results)
     return [r for r in results if (r.volume_trend or "—").strip() == want]
+
+
+def _filter_screener_results_by_index(
+    results: list,
+    show_all_three: bool,
+    show_dow: bool,
+    show_sp500: bool,
+    show_nasdaq: bool,
+) -> list:
+    """Filter screener results by stock index: Show all three (no filter) or Dow / S&P 500 / Nasdaq (any combination)."""
+    if not results:
+        return []
+    if show_all_three:
+        return list(results)
+    if not show_dow and not show_sp500 and not show_nasdaq:
+        return list(results)
+    allowed = set()
+    if show_dow:
+        allowed |= set(DOW_JONES_30)
+    if show_sp500:
+        allowed |= SP_500_TICKERS
+    if show_nasdaq:
+        allowed |= set(NASDAQ_100)
+    return [r for r in results if r.ticker in allowed]
 
 
 def _filter_screener_results_by_performance(
@@ -4115,7 +4164,7 @@ class StockPredictorApp(tk.Tk):
         self._screen_stop_btn.pack(side="right", padx=(0, 8))
         self._screen_stop_btn.pack_forget()  # hidden initially
 
-        # Auto-refresh controls
+        # Auto-refresh controls (row 1). If adding more filters and space is tight, put them on ctrl_opts2 below.
         ctrl_opts = tk.Frame(ctrl, bg=BG_CARD)
         ctrl_opts.pack(fill="x", pady=(8, 0))
 
@@ -4203,11 +4252,30 @@ class StockPredictorApp(tk.Tk):
         self._screener_fv_btn["menu"] = self._screener_fv_menu
         self._screener_fv_btn.pack(side="left", padx=2)
 
+        # Second row of filters (below Fair value): overflow filters go here so they wrap below instead of off-screen
+        ctrl_opts2 = tk.Frame(ctrl, bg=BG_CARD)
+        ctrl_opts2.pack(fill="x", pady=(4, 0))
+
+        # Volume trend filter: directly below Fair value row
+        tk.Label(ctrl_opts2, text="Vol trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        self._screener_volume_trend_var = tk.StringVar(value="No filter")
+        self._screener_vol_trend_btn = tk.Menubutton(
+            ctrl_opts2, textvariable=self._screener_volume_trend_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_vol_trend_menu = tk.Menu(self._screener_vol_trend_btn, tearoff=0)
+        for opt in ("No filter", "Rising volume", "Falling volume", "No change"):
+            self._screener_vol_trend_menu.add_radiobutton(
+                label=opt, variable=self._screener_volume_trend_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_vol_trend_btn["menu"] = self._screener_vol_trend_menu
+        self._screener_vol_trend_btn.pack(side="left", padx=2)
+
         # Performance filter: No filter | Up | Down | Neutral (over selected timeframe)
-        tk.Label(ctrl_opts, text="Performance:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        tk.Label(ctrl_opts2, text="Performance:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_performance_var = tk.StringVar(value="No filter")
         self._screener_perf_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_performance_var,
+            ctrl_opts2, textvariable=self._screener_performance_var,
             font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
             padx=8, pady=2, cursor="hand2")
         self._screener_perf_menu = tk.Menu(self._screener_perf_btn, tearoff=0)
@@ -4219,10 +4287,10 @@ class StockPredictorApp(tk.Tk):
         self._screener_perf_btn.pack(side="left", padx=2)
 
         # Timeframe for performance: Today | Week | Month | Year
-        tk.Label(ctrl_opts, text="Over:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        tk.Label(ctrl_opts2, text="Over:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_timeframe_var = tk.StringVar(value="Today")
         self._screener_tf_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_timeframe_var,
+            ctrl_opts2, textvariable=self._screener_timeframe_var,
             font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
             padx=8, pady=2, cursor="hand2")
         self._screener_tf_menu = tk.Menu(self._screener_tf_btn, tearoff=0)
@@ -4233,20 +4301,47 @@ class StockPredictorApp(tk.Tk):
         self._screener_tf_btn["menu"] = self._screener_tf_menu
         self._screener_tf_btn.pack(side="left", padx=2)
 
-        # Volume trend filter: No filter | Rising volume | Falling volume | No change
-        tk.Label(ctrl_opts, text="Vol trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._screener_volume_trend_var = tk.StringVar(value="No filter")
-        self._screener_vol_trend_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_volume_trend_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_vol_trend_menu = tk.Menu(self._screener_vol_trend_btn, tearoff=0)
-        for opt in ("No filter", "Rising volume", "Falling volume", "No change"):
-            self._screener_vol_trend_menu.add_radiobutton(
-                label=opt, variable=self._screener_volume_trend_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_vol_trend_btn["menu"] = self._screener_vol_trend_menu
-        self._screener_vol_trend_btn.pack(side="left", padx=2)
+        # Index filter: Show all three (checkbox) | Dow | S&P 500 | Nasdaq (checkboxes; when "all three" off, can pick multiple)
+        ctrl_index = tk.Frame(ctrl, bg=BG_CARD)
+        ctrl_index.pack(fill="x", pady=(6, 0))
+        tk.Label(ctrl_index, text="Index:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 8))
+        self._screener_show_all_three_var = tk.BooleanVar(value=True)
+        self._screener_dow_var = tk.BooleanVar(value=False)
+        self._screener_sp500_var = tk.BooleanVar(value=False)
+        self._screener_nasdaq_var = tk.BooleanVar(value=False)
+
+        def _on_index_check():
+            if self._screener_show_all_three_var.get():
+                for cb in (self._screener_dow_cb, self._screener_sp500_cb, self._screener_nasdaq_cb):
+                    cb.config(state="disabled")
+            else:
+                for cb in (self._screener_dow_cb, self._screener_sp500_cb, self._screener_nasdaq_cb):
+                    cb.config(state="normal")
+            self._apply_screener_show_limit()
+
+        self._screener_all_three_cb = tk.Checkbutton(
+            ctrl_index, text="Show all three", variable=self._screener_show_all_three_var,
+            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+            activebackground=BG_CARD, activeforeground=ACCENT, command=_on_index_check)
+        self._screener_all_three_cb.pack(side="left", padx=(0, 16))
+        self._screener_dow_cb = tk.Checkbutton(
+            ctrl_index, text="Dow", variable=self._screener_dow_var,
+            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+            activebackground=BG_CARD, activeforeground=ACCENT, state="disabled",
+            command=self._on_screener_sort_or_filter_change)
+        self._screener_dow_cb.pack(side="left", padx=(0, 12))
+        self._screener_sp500_cb = tk.Checkbutton(
+            ctrl_index, text="S&P 500", variable=self._screener_sp500_var,
+            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+            activebackground=BG_CARD, activeforeground=ACCENT, state="disabled",
+            command=self._on_screener_sort_or_filter_change)
+        self._screener_sp500_cb.pack(side="left", padx=(0, 12))
+        self._screener_nasdaq_cb = tk.Checkbutton(
+            ctrl_index, text="Nasdaq", variable=self._screener_nasdaq_var,
+            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+            activebackground=BG_CARD, activeforeground=ACCENT, state="disabled",
+            command=self._on_screener_sort_or_filter_change)
+        self._screener_nasdaq_cb.pack(side="left", padx=(0, 4))
 
         # Auto-refresh toggle
         self._screen_auto_var = tk.BooleanVar(value=False)
@@ -5265,6 +5360,11 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
         vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
+        show_all_three = getattr(self, "_screener_show_all_three_var", None) and self._screener_show_all_three_var.get()
+        show_dow = getattr(self, "_screener_dow_var", None) and self._screener_dow_var.get()
+        show_sp500 = getattr(self, "_screener_sp500_var", None) and self._screener_sp500_var.get()
+        show_nasdaq = getattr(self, "_screener_nasdaq_var", None) and self._screener_nasdaq_var.get()
+        filtered = _filter_screener_results_by_index(filtered, show_all_three, show_dow, show_sp500, show_nasdaq)
         self._populate_screener_table(filtered[:show_limit])
 
     def _finalize_screener(self, results: list, failed: list, total: int, elapsed: float):
@@ -5309,6 +5409,11 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
         vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
+        show_all_three = getattr(self, "_screener_show_all_three_var", None) and self._screener_show_all_three_var.get()
+        show_dow = getattr(self, "_screener_dow_var", None) and self._screener_dow_var.get()
+        show_sp500 = getattr(self, "_screener_sp500_var", None) and self._screener_sp500_var.get()
+        show_nasdaq = getattr(self, "_screener_nasdaq_var", None) and self._screener_nasdaq_var.get()
+        filtered = _filter_screener_results_by_index(filtered, show_all_three, show_dow, show_sp500, show_nasdaq)
         results_to_show = filtered[:show_limit]
         self._populate_screener_table(results_to_show)
 
