@@ -1143,6 +1143,40 @@ SP_500_TICKERS = (
 
 SCREENER_LOOKBACK_DAYS = 90  # Research-backed: 90-day window
 
+
+def _load_index_universe() -> List[str]:
+    """
+    Load the default screener universe: all S&P 500 + Dow 30 + Nasdaq 100 (unique).
+    Fetches S&P 500 from Wikipedia; falls back to SP_500_TICKERS if fetch fails.
+    """
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+    sp500 = list(SP_500_TICKERS)  # fallback
+    try:
+        # Fetch HTML with requests (supports timeout); older pandas read_html() may not support timeout
+        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0 (compatible; StockPredictor/1.0)"})
+        resp.raise_for_status()
+        tables = pd.read_html(resp.text)
+        if tables and not tables[0].empty and "Symbol" in tables[0].columns:
+            sp500 = (
+                tables[0]["Symbol"]
+                .astype(str)
+                .str.replace(".", "-", regex=False)
+                .str.strip()
+                .tolist()
+            )
+            sp500 = [t for t in sp500 if 1 <= len(t) <= 6 and t != "nan"]
+    except Exception as exc:
+        logger.warning("Could not fetch S&P 500 list from Wikipedia: %s", exc)
+    if len(sp500) < 400:
+        sp500 = list(SP_500_TICKERS)  # use embedded list if fetch returned too few
+    universe = sorted(set(sp500) | set(DOW_JONES_30) | set(NASDAQ_100))
+    logger.info(
+        "Index universe loaded: %d tickers (S&P 500 + Dow 30 + Nasdaq 100)",
+        len(universe),
+    )
+    return universe
+
+
 # ── EDGAR EFTS: free full-text search for Form 4 filings ────────────
 EDGAR_EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
 
@@ -1564,10 +1598,10 @@ def _quick_ml_prediction(price_df: pd.DataFrame, insider_df: pd.DataFrame) -> fl
 
 
 def _classify_signal(combined_score: float) -> str:
-    """Map a 0-100 combined score to a human-readable signal."""
-    if combined_score >= 78:
+    """Map a 0-100 combined score to a human-readable signal. Middle band shows as Mixed signals (NEUTRAL). Stricter thresholds so STRONG BUY/BUY are reserved for clear conviction."""
+    if combined_score >= 86:
         return "STRONG BUY"
-    elif combined_score >= 62:
+    elif combined_score >= 72:
         return "BUY"
     elif combined_score >= 45:
         return "NEUTRAL"
@@ -1691,15 +1725,33 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
 
 
 def _filter_screener_results_by_action(results: list, action_tab: str) -> list:
-    """Filter screener results by action tab: All / Buy / Short / Ignore (by signal)."""
+    """Filter screener results by action tab: All / Buy / Short / Mixed/Unknown (by signal)."""
     if not results or not action_tab or action_tab == "All":
         return list(results)
     if action_tab == "Buy":
         return [r for r in results if r.signal in ("STRONG BUY", "BUY")]
     if action_tab == "Short":
         return [r for r in results if r.signal in ("SELL", "STRONG SELL")]
-    if action_tab == "Ignore":
+    if action_tab == "Mixed/Unknown":
         return [r for r in results if r.signal == "NEUTRAL"]
+    return list(results)
+
+
+def _filter_screener_results_by_dashboard_verdict(
+    results: list, verdict_tab: str, cache: dict
+) -> list:
+    """Filter by dashboard action verdict (from full analysis). cache: ticker -> BUY | SHORT | IGNORE. Rows with no cached verdict only pass when verdict_tab is All."""
+    if not results or not verdict_tab or verdict_tab == "All":
+        return list(results)
+    if not cache:
+        return list(results)
+    verdict_tab = (verdict_tab or "All").strip()
+    if verdict_tab == "Buy":
+        return [r for r in results if cache.get((r.ticker or "").strip()) == "BUY"]
+    if verdict_tab == "Short":
+        return [r for r in results if cache.get((r.ticker or "").strip()) == "SHORT"]
+    if verdict_tab == "Mixed/Unknown":
+        return [r for r in results if cache.get((r.ticker or "").strip()) == "IGNORE"]
     return list(results)
 
 
@@ -1740,28 +1792,36 @@ def _filter_screener_results_by_index(
     show_sp500: bool,
     show_nasdaq: bool,
 ) -> list:
-    """Filter screener results by stock index: Show all three (no filter) or Dow / S&P 500 / Nasdaq (any combination)."""
+    """Filter screener results by stock index. When Show all three is checked: only stocks in Dow, S&P 500, or Nasdaq. Else: Dow / S&P 500 / Nasdaq (any combination)."""
     if not results:
         return []
-    if show_all_three:
-        return list(results)
-    if not show_dow and not show_sp500 and not show_nasdaq:
-        return list(results)
     allowed = set()
-    if show_dow:
-        allowed |= set(DOW_JONES_30)
-    if show_sp500:
-        allowed |= SP_500_TICKERS
-    if show_nasdaq:
-        allowed |= set(NASDAQ_100)
-    return [r for r in results if r.ticker in allowed]
+    if show_all_three:
+        # Show only tickers that are in at least one of the three indexes
+        allowed |= {t.upper() for t in DOW_JONES_30}
+        allowed |= {t.upper() if isinstance(t, str) else t for t in SP_500_TICKERS}
+        allowed |= {t.upper() for t in NASDAQ_100}
+    else:
+        if not show_dow and not show_sp500 and not show_nasdaq:
+            return list(results)
+        if show_dow:
+            allowed |= {t.upper() for t in DOW_JONES_30}
+        if show_sp500:
+            allowed |= {t.upper() if isinstance(t, str) else t for t in SP_500_TICKERS}
+        if show_nasdaq:
+            allowed |= {t.upper() for t in NASDAQ_100}
+    if not allowed:
+        return list(results)
+    return [r for r in results if (r.ticker or "").strip().upper() in allowed]
 
 
 def _filter_screener_results_by_performance(
     results: list, performance: str, timeframe: str
 ) -> list:
-    """Filter by performance (Up / Down / Neutral) over timeframe (Today / Week / Month / Year)."""
+    """Filter by performance (Up / Down / Neutral) over timeframe (Today / Week / Month / Year). No filter when Over is No filter."""
     if not results or not performance or performance == "No filter":
+        return list(results)
+    if not timeframe or (timeframe or "").strip() == "No filter":
         return list(results)
     performance = performance.strip()
     timeframe = (timeframe or "Today").strip()
@@ -1870,6 +1930,16 @@ class DividendScreenerResult:
     ml_bullish_pct: float = 0.0
     fair_value: Optional[float] = None
     valuation_verdict: str = "N/A"
+    # For same filters as main screener
+    last_price: float = 0.0        # same as price
+    volume_trend: str = "—"        # Up / Down / Flat
+    trade_frequency_label: str = "—"
+    return_1d_pct: Optional[float] = None
+    return_1w_pct: Optional[float] = None
+    return_1m_pct: Optional[float] = None
+    return_1y_pct: Optional[float] = None
+    trade_frequency_adv: float = 0.0  # for volume sort (main screener compat)
+    dividend_yield: float = 0.0       # same as dividend_yield_pct (for "Dividend focused" filter)
 
 
 def _dividend_yield_stability(ticker: str) -> tuple:
@@ -1957,17 +2027,20 @@ def screen_single_dividend_stock(ticker: str) -> Optional[DividendScreenerResult
         else:
             verdict = "Bad dividend"
 
+        p = round(price, 2)
         return DividendScreenerResult(
             ticker=ticker,
             company_name=name,
             sector=sector,
-            price=round(price, 2),
+            price=p,
             dividend_yield_pct=round(div_yield, 2),
             yield_stability=yield_stability,
             price_volatility_pct=round(price_vol, 1),
             payout_ratio_pct=round(payout_pct, 1) if payout_pct is not None else None,
             dividend_score=score,
             verdict=verdict,
+            last_price=p,
+            dividend_yield=round(div_yield, 2),
         )
     except Exception as exc:
         logger.warning("Dividend screener failed for %s: %s", ticker, exc)
@@ -2037,11 +2110,12 @@ def build_dividend_result_from_screener(sr: ScreenerResult) -> Optional[Dividend
         else:
             verdict = "Bad dividend"
 
+        p = round(price, 2)
         return DividendScreenerResult(
             ticker=ticker,
             company_name=sr.company_name,
             sector=sr.sector,
-            price=round(price, 2),
+            price=p,
             dividend_yield_pct=round(div_yield, 2),
             yield_stability=yield_stability,
             price_volatility_pct=round(price_vol, 1),
@@ -2054,6 +2128,15 @@ def build_dividend_result_from_screener(sr: ScreenerResult) -> Optional[Dividend
             ml_bullish_pct=sr.ml_bullish_pct,
             fair_value=sr.fair_value,
             valuation_verdict=getattr(sr, "valuation_verdict", "N/A") or "N/A",
+            last_price=p,
+            volume_trend=getattr(sr, "volume_trend", "—") or "—",
+            trade_frequency_label=getattr(sr, "trade_frequency_label", "—") or "—",
+            return_1d_pct=getattr(sr, "return_1d_pct", None),
+            return_1w_pct=getattr(sr, "return_1w_pct", None),
+            return_1m_pct=getattr(sr, "return_1m_pct", None),
+            return_1y_pct=getattr(sr, "return_1y_pct", None),
+            trade_frequency_adv=getattr(sr, "trade_frequency_adv", 0.0) or 0.0,
+            dividend_yield=round(div_yield, 2),
         )
     except Exception as exc:
         logger.debug("build_dividend_result_from_screener %s: %s", ticker, exc)
@@ -2317,8 +2400,22 @@ def _news_stance_and_summary(news_items: list) -> tuple:
     return stance, summary
 
 
+def _signal_to_action_verdict(signal: str) -> str:
+    """Map screener signal to Action Verdict for display: BUY, SHORT, or Mixed signals/Unknown."""
+    if not signal:
+        return "Mixed signals/Unknown"
+    s = (signal or "").strip()
+    if s in ("STRONG BUY", "BUY"):
+        return "BUY"
+    if s in ("SELL", "STRONG SELL"):
+        return "SHORT"
+    return "Mixed signals/Unknown"
+
+
 def _holding_period_text(action: str, term: str) -> str:
-    """Return recommended holding/short duration for BUY or SHORT when term is set. Else empty."""
+    """Return recommended time horizon for any verdict: BUY/SHORT holding or short duration, IGNORE reassess. Used for all assets."""
+    if action == "IGNORE":
+        return "Recommended: No position; reassess in 2–4 weeks."
     if action not in ("BUY", "SHORT") or not term:
         return ""
     if term == "Long-term":
@@ -2344,20 +2441,21 @@ def _action_verdict(
     """
     Based on all analysis inputs, return (action, term).
     action: "BUY" | "SHORT" | "IGNORE"
-    term: "Long-term" | "Short-term" (only when action is BUY or SHORT)
+    term: "Long-term" | "Short-term" for BUY/SHORT; "Reassess in 2-4 weeks" for IGNORE (so recommended time is shown for all).
     """
     strong_conviction = conviction in ("VERY HIGH", "HIGH")
     mixed = conviction == "LOW (mixed signals)" or (num_bull_factors > 0 and num_bear_factors > 0 and abs(num_bull_factors - num_bear_factors) <= 1)
+    ignore_term = "Reassess in 2-4 weeks"
 
-    # IGNORE: low confidence, mixed signals, or strong conflicts
+    # IGNORE: low confidence, mixed signals, or strong conflicts (return term so UI can show recommended reassess time)
     if confidence < 0.52:
-        return "IGNORE", ""
+        return "IGNORE", ignore_term
     if mixed and not strong_conviction:
-        return "IGNORE", ""
+        return "IGNORE", ignore_term
     if direction == 1 and news_stance == "BEARISH" and valuation_overvalued:
-        return "IGNORE", ""
+        return "IGNORE", ignore_term
     if direction == 0 and news_stance == "BULLISH" and valuation_undervalued:
-        return "IGNORE", ""
+        return "IGNORE", ignore_term
 
     if direction == 1:
         # Bullish: BUY
@@ -3358,7 +3456,7 @@ class StockPredictorApp(tk.Tk):
         self._screener_interval = 5           # minutes between refreshes
         self._prev_screener = {}              # {ticker: ScreenerResult} from last scan
         self._screener_scan_count = 0         # how many scans completed
-        self._current_universe = []
+        self._current_universe = _load_index_universe()  # S&P 500 + Dow 30 + Nasdaq 100 at load
         self._live_results = []
         self._valuation_result = None   # latest ValuationResult
 
@@ -3380,6 +3478,7 @@ class StockPredictorApp(tk.Tk):
         self._selected_screener_ticker = ""   # currently selected in screener
         self._analyzed_from_screener = ""     # last analyzed from screener
         self._screener_fair_value_cache = None  # (ticker, fair_value, last_price, verdict) when analyzing from screener
+        self._dashboard_verdict_cache = {}    # ticker -> "BUY" | "SHORT" | "IGNORE" (from dashboard analysis)
 
         self._build_ui()
         self._start_clock()                   # start the live clock
@@ -3405,7 +3504,7 @@ class StockPredictorApp(tk.Tk):
         entry_frame.pack(side="right")
 
         tk.Label(entry_frame, text="Search stock:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 4))
-        self._ticker_var = tk.StringVar(value="")
+        self._ticker_var = tk.StringVar(value="SPY")
         e = tk.Entry(entry_frame, textvariable=self._ticker_var,
                      font=("Consolas", 13, "bold"), width=10,
                      bg=BG_SECTION, fg=ACCENT, insertbackground=ACCENT,
@@ -3592,13 +3691,13 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
         self._news_stance_summary.pack(anchor="w", pady=(4, 0))
 
-        # ── ACTION VERDICT (Buy / Short / Ignore + Long/Short term) ────
+        # ── ACTION VERDICT (Buy / Short / Mixed signals/Unknown + Long/Short term) ────
         _, verdict_card = _make_card(f, title="Action Verdict",
                                       border_color=BLUE_C, padx=16, pady=12,
                                       margin_x=16, margin_y=(2, 4))
         self._action_verdict_label = tk.Label(
             verdict_card,
-            text="Run analysis to see whether to BUY, SHORT, or IGNORE — and Long-term vs Short-term.",
+            text="Run analysis to see whether to BUY, SHORT, or Mixed signals/Unknown — and Long-term vs Short-term.",
             font=("Segoe UI", 14, "bold"), bg=BG_CARD, fg=DIM)
         self._action_verdict_label.pack(anchor="w")
         self._action_verdict_detail = tk.Label(
@@ -3608,7 +3707,7 @@ class StockPredictorApp(tk.Tk):
         self._action_holding_label = tk.Label(
             verdict_card, text="",
             font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=ACCENT, wraplength=800, justify="left")
-        # Packed only when analysis returns BUY/SHORT with a term (see _update_ui)
+        # Always shown after analysis with recommended time for BUY/SHORT/Mixed (see _update_ui)
 
         # ── LIVE PRICE TICKER BOX ────────────────────────────────────
         _, live_card = _make_card(f, title=None, border_color="#1a2535",
@@ -4045,7 +4144,7 @@ class StockPredictorApp(tk.Tk):
             vals = list(self._screen_tree.item(iid, "values"))
             if len(vals) < 7:
                 continue
-            # Ticker column may be "▲ AAPL" / "▼ TSLA" / "— NEO"
+            # Ticker column (Rank=0, Signal=1, Ticker=2, ...)
             ticker_cell = str(vals[2])
             ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
             data = self._live_prices.get(ticker)
@@ -4207,15 +4306,15 @@ class StockPredictorApp(tk.Tk):
         self._screener_filter_combo.pack(side="left", padx=2)
         self._screener_filter_var.trace_add("write", lambda *a: self._apply_screener_show_limit())
 
-        # Volume sort: No filter | High volume first | Low freq first (dropdown with menu)
+        # Volume sort: No filter | Highest to lowest | Lowest to highest (by volume number)
         tk.Label(ctrl_opts, text="Volume:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._screener_volume_sort_var = tk.StringVar(value="High volume first")
+        self._screener_volume_sort_var = tk.StringVar(value="No filter")
         self._screener_volume_btn = tk.Menubutton(
             ctrl_opts, textvariable=self._screener_volume_sort_var,
             font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
             padx=8, pady=2, cursor="hand2")
         self._screener_volume_menu = tk.Menu(self._screener_volume_btn, tearoff=0)
-        for opt in ("No filter", "High volume first", "Low freq first"):
+        for opt in ("No filter", "Highest to lowest", "Lowest to highest"):
             self._screener_volume_menu.add_radiobutton(
                 label=opt, variable=self._screener_volume_sort_var, value=opt,
                 command=self._on_volume_sort_change)
@@ -4286,62 +4385,20 @@ class StockPredictorApp(tk.Tk):
         self._screener_perf_btn["menu"] = self._screener_perf_menu
         self._screener_perf_btn.pack(side="left", padx=2)
 
-        # Timeframe for performance: Today | Week | Month | Year
+        # Timeframe for performance: No filter | Today | Week | Month | Year
         tk.Label(ctrl_opts2, text="Over:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._screener_timeframe_var = tk.StringVar(value="Today")
+        self._screener_timeframe_var = tk.StringVar(value="No filter")
         self._screener_tf_btn = tk.Menubutton(
             ctrl_opts2, textvariable=self._screener_timeframe_var,
             font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
             padx=8, pady=2, cursor="hand2")
         self._screener_tf_menu = tk.Menu(self._screener_tf_btn, tearoff=0)
-        for opt in ("Today", "Week", "Month", "Year"):
+        for opt in ("No filter", "Today", "Week", "Month", "Year"):
             self._screener_tf_menu.add_radiobutton(
                 label=opt, variable=self._screener_timeframe_var, value=opt,
                 command=self._on_screener_sort_or_filter_change)
         self._screener_tf_btn["menu"] = self._screener_tf_menu
         self._screener_tf_btn.pack(side="left", padx=2)
-
-        # Index filter: Show all three (checkbox) | Dow | S&P 500 | Nasdaq (checkboxes; when "all three" off, can pick multiple)
-        ctrl_index = tk.Frame(ctrl, bg=BG_CARD)
-        ctrl_index.pack(fill="x", pady=(6, 0))
-        tk.Label(ctrl_index, text="Index:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 8))
-        self._screener_show_all_three_var = tk.BooleanVar(value=True)
-        self._screener_dow_var = tk.BooleanVar(value=False)
-        self._screener_sp500_var = tk.BooleanVar(value=False)
-        self._screener_nasdaq_var = tk.BooleanVar(value=False)
-
-        def _on_index_check():
-            if self._screener_show_all_three_var.get():
-                for cb in (self._screener_dow_cb, self._screener_sp500_cb, self._screener_nasdaq_cb):
-                    cb.config(state="disabled")
-            else:
-                for cb in (self._screener_dow_cb, self._screener_sp500_cb, self._screener_nasdaq_cb):
-                    cb.config(state="normal")
-            self._apply_screener_show_limit()
-
-        self._screener_all_three_cb = tk.Checkbutton(
-            ctrl_index, text="Show all three", variable=self._screener_show_all_three_var,
-            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
-            activebackground=BG_CARD, activeforeground=ACCENT, command=_on_index_check)
-        self._screener_all_three_cb.pack(side="left", padx=(0, 16))
-        self._screener_dow_cb = tk.Checkbutton(
-            ctrl_index, text="Dow", variable=self._screener_dow_var,
-            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
-            activebackground=BG_CARD, activeforeground=ACCENT, state="disabled",
-            command=self._on_screener_sort_or_filter_change)
-        self._screener_dow_cb.pack(side="left", padx=(0, 12))
-        self._screener_sp500_cb = tk.Checkbutton(
-            ctrl_index, text="S&P 500", variable=self._screener_sp500_var,
-            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
-            activebackground=BG_CARD, activeforeground=ACCENT, state="disabled",
-            command=self._on_screener_sort_or_filter_change)
-        self._screener_sp500_cb.pack(side="left", padx=(0, 12))
-        self._screener_nasdaq_cb = tk.Checkbutton(
-            ctrl_index, text="Nasdaq", variable=self._screener_nasdaq_var,
-            font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
-            activebackground=BG_CARD, activeforeground=ACCENT, state="disabled",
-            command=self._on_screener_sort_or_filter_change)
-        self._screener_nasdaq_cb.pack(side="left", padx=(0, 4))
 
         # Auto-refresh toggle
         self._screen_auto_var = tk.BooleanVar(value=False)
@@ -4376,18 +4433,18 @@ class StockPredictorApp(tk.Tk):
         _, tree_card = _make_card(f, title=None, padx=4, pady=4,
                                    fill="both", expand=True,
                                    margin_x=12, margin_y=(2, 2))
-        # Tabs: All | Buy | Short | Ignore (filter table by action)
+        # Signal filter: filter by screener signal (STRONG BUY/BUY, SELL/STRONG SELL, NEUTRAL)
         tab_bar = tk.Frame(tree_card, bg=BG_CARD)
         tab_bar.pack(fill="x", pady=(0, 4))
-        tk.Label(tab_bar, text="View:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 6))
-        self._screener_action_tab_var = tk.StringVar(value="All")
-        for label, value in [("All", "All"), ("Buy", "Buy"), ("Short", "Short"), ("Ignore", "Ignore")]:
+        tk.Label(tab_bar, text="Signal:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 6))
+        self._screener_signal_tab_var = tk.StringVar(value="All")
+        for label, value in [("All", "All"), ("Buy", "Buy"), ("Short", "Short"), ("Mixed/Unknown", "Mixed/Unknown")]:
             tk.Radiobutton(
-                tab_bar, text=label, variable=self._screener_action_tab_var, value=value,
+                tab_bar, text=label, variable=self._screener_signal_tab_var, value=value,
                 font=FONT_SM, bg=BG_CARD, fg=DIM, selectcolor=BG_SECTION,
                 activebackground=BG_CARD, activeforeground=ACCENT,
             ).pack(side="left", padx=(0, 8))
-        self._screener_action_tab_var.trace_add("write", lambda *a: self._apply_screener_show_limit())
+        self._screener_signal_tab_var.trace_add("write", lambda *a: self._apply_screener_show_limit())
 
         # Asset type tabs: All | Stocks | Crypto | Forex | Commodities | ETFs | Bonds | CDs
         type_bar = tk.Frame(tree_card, bg=BG_CARD)
@@ -4424,7 +4481,7 @@ class StockPredictorApp(tk.Tk):
                    background=[("selected", "#2a3050")])
 
         scr_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price",
-                    "Day %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
+                    "Day %", "1w %", "1m %", "1y %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
                     "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Vol Δ",
                     "Valuation", "Fair $", "Alerts", "Type")
         self._screen_tree = ttk.Treeview(tree_frame, columns=scr_cols,
@@ -4434,7 +4491,7 @@ class StockPredictorApp(tk.Tk):
         # Column widths
         col_widths = {
             "Rank": 45, "Signal": 95, "Ticker": 65, "Company": 130, "Sector": 90,
-            "Price": 80, "Day %": 65, "Score": 55, "Insider": 55, "ML %": 50,
+            "Price": 80, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
             "Buys": 42, "Sells": 42, "Net": 42, "Key Insiders": 160, "Last Trade": 85,
             "Since Buy %": 80, "Vol": 58, "Vol Δ": 52, "Valuation": 95, "Fair $": 72, "Alerts": 45,
             "Type": 72,
@@ -4590,6 +4647,104 @@ class StockPredictorApp(tk.Tk):
         self._div_show_entry.bind("<FocusOut>", lambda e: self._apply_dividend_show_limit())
         tk.Label(ctrl_opts, text="assets", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 12))
 
+        # Filter (same options as main screener)
+        tk.Label(ctrl_opts, text="Filter:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._div_filter_var = tk.StringVar(value="None")
+        div_filter_opts = [
+            "None", "Long term safe", "Short term safe", "Long term risky", "Short term risky",
+            "Fast", "Slow", "Dividend focused",
+        ]
+        self._div_filter_combo = ttk.Combobox(
+            ctrl_opts, textvariable=self._div_filter_var,
+            values=div_filter_opts, width=18, state="readonly")
+        self._div_filter_combo.pack(side="left", padx=2)
+        self._div_filter_var.trace_add("write", lambda *a: self._apply_dividend_show_limit())
+
+        # Volume sort
+        tk.Label(ctrl_opts, text="Volume:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._div_volume_sort_var = tk.StringVar(value="No filter")
+        self._div_volume_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._div_volume_sort_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
+        self._div_volume_menu = tk.Menu(self._div_volume_btn, tearoff=0)
+        for opt in ("No filter", "Highest to lowest", "Lowest to highest"):
+            self._div_volume_menu.add_radiobutton(
+                label=opt, variable=self._div_volume_sort_var, value=opt,
+                command=self._apply_dividend_show_limit)
+        self._div_volume_btn["menu"] = self._div_volume_menu
+        self._div_volume_btn.pack(side="left", padx=2)
+
+        # Price sort
+        tk.Label(ctrl_opts, text="Price:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._div_price_sort_var = tk.StringVar(value="No filter")
+        self._div_price_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._div_price_sort_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
+        self._div_price_menu = tk.Menu(self._div_price_btn, tearoff=0)
+        for opt in ("No filter", "Lowest to highest", "Highest to lowest"):
+            self._div_price_menu.add_radiobutton(
+                label=opt, variable=self._div_price_sort_var, value=opt,
+                command=self._apply_dividend_show_limit)
+        self._div_price_btn["menu"] = self._div_price_menu
+        self._div_price_btn.pack(side="left", padx=2)
+
+        # Fair value filter
+        tk.Label(ctrl_opts, text="Fair value:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._div_fair_value_filter_var = tk.StringVar(value="No filter")
+        self._div_fv_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._div_fair_value_filter_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
+        self._div_fv_menu = tk.Menu(self._div_fv_btn, tearoff=0)
+        for opt in ("No filter", "Undervalued only", "Overvalued only", "Fair value only"):
+            self._div_fv_menu.add_radiobutton(
+                label=opt, variable=self._div_fair_value_filter_var, value=opt,
+                command=self._apply_dividend_show_limit)
+        self._div_fv_btn["menu"] = self._div_fv_menu
+        self._div_fv_btn.pack(side="left", padx=2)
+
+        # Second row of filters (wrap below)
+        ctrl_opts2_div = tk.Frame(ctrl, bg=BG_CARD)
+        ctrl_opts2_div.pack(fill="x", pady=(4, 0))
+
+        tk.Label(ctrl_opts2_div, text="Vol trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        self._div_volume_trend_var = tk.StringVar(value="No filter")
+        self._div_vol_trend_btn = tk.Menubutton(
+            ctrl_opts2_div, textvariable=self._div_volume_trend_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
+        self._div_vol_trend_menu = tk.Menu(self._div_vol_trend_btn, tearoff=0)
+        for opt in ("No filter", "Rising volume", "Falling volume", "No change"):
+            self._div_vol_trend_menu.add_radiobutton(
+                label=opt, variable=self._div_volume_trend_var, value=opt,
+                command=self._apply_dividend_show_limit)
+        self._div_vol_trend_btn["menu"] = self._div_vol_trend_menu
+        self._div_vol_trend_btn.pack(side="left", padx=2)
+
+        tk.Label(ctrl_opts2_div, text="Performance:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._div_performance_var = tk.StringVar(value="No filter")
+        self._div_perf_btn = tk.Menubutton(
+            ctrl_opts2_div, textvariable=self._div_performance_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
+        self._div_perf_menu = tk.Menu(self._div_perf_btn, tearoff=0)
+        for opt in ("No filter", "Up", "Down", "Neutral"):
+            self._div_perf_menu.add_radiobutton(
+                label=opt, variable=self._div_performance_var, value=opt,
+                command=self._apply_dividend_show_limit)
+        self._div_perf_btn["menu"] = self._div_perf_menu
+        self._div_perf_btn.pack(side="left", padx=2)
+
+        tk.Label(ctrl_opts2_div, text="Over:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._div_timeframe_var = tk.StringVar(value="No filter")
+        self._div_tf_btn = tk.Menubutton(
+            ctrl_opts2_div, textvariable=self._div_timeframe_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
+        self._div_tf_menu = tk.Menu(self._div_tf_btn, tearoff=0)
+        for opt in ("No filter", "Today", "Week", "Month", "Year"):
+            self._div_tf_menu.add_radiobutton(
+                label=opt, variable=self._div_timeframe_var, value=opt,
+                command=self._apply_dividend_show_limit)
+        self._div_tf_btn["menu"] = self._div_tf_menu
+        self._div_tf_btn.pack(side="left", padx=2)
+
         _, info_card = _make_card(f, title=None, padx=12, pady=6,
                                    margin_x=12, margin_y=(2, 2))
         self._div_status = tk.Label(
@@ -4613,11 +4768,12 @@ class StockPredictorApp(tk.Tk):
                         font=("Segoe UI", 8, "bold"))
         style.map("Div.Treeview", background=[("selected", "#1a3d2e")])
 
-        div_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price", "Score",
-                    "Div Yield %", "Stability", "Payout %", "Div Score", "Verdict")
+        div_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price",
+                    "1d %", "1w %", "1m %", "1y %", "Score", "Div Yield %", "Stability", "Payout %", "Div Score", "Verdict")
         self._div_tree = ttk.Treeview(tree_frame, columns=div_cols,
                                        show="headings", height=18, style="Div.Treeview")
         col_widths = {"Rank": 45, "Signal": 95, "Ticker": 65, "Company": 120, "Sector": 85, "Price": 65,
+                      "1d %": 52, "1w %": 52, "1m %": 52, "1y %": 52,
                       "Score": 52, "Div Yield %": 75, "Stability": 75, "Payout %": 60,
                       "Div Score": 65, "Verdict": 110}
         for c in div_cols:
@@ -4966,8 +5122,40 @@ class StockPredictorApp(tk.Tk):
         elapsed = time.time() - start
         self.after(0, lambda: self._finalize_dividend_screener(results, total, elapsed))
 
+    def _sort_dividend_by_volume(self, results: list) -> list:
+        """Sort dividend results by volume: No filter, Highest to lowest, or Lowest to highest (uses _div_* vars)."""
+        mode = (getattr(self, "_div_volume_sort_var", None) or tk.StringVar(value="No filter")).get()
+        mode = (mode or "No filter").strip()
+        if mode == "No filter":
+            return sorted(results, key=lambda r: (-getattr(r, "combined_score", 0), -getattr(r, "dividend_score", 0)))
+        if mode == "Lowest to highest":
+            return sorted(results, key=lambda r: (getattr(r, "trade_frequency_adv", 0), -getattr(r, "combined_score", 0)))
+        return sorted(results, key=lambda r: (-getattr(r, "trade_frequency_adv", 0), -getattr(r, "combined_score", 0)))
+
+    def _get_filtered_dividend_results(self, results: list) -> list:
+        """Apply same filter/sort pipeline as main screener to dividend results (uses _div_* vars)."""
+        if not results:
+            return []
+        sorted_results = self._sort_dividend_by_volume(list(results))
+        price_sort = (getattr(self, "_div_price_sort_var", None) or tk.StringVar(value="No filter")).get()
+        price_sort = (price_sort or "No filter").strip()
+        if price_sort == "Lowest to highest":
+            sorted_results = sorted(sorted_results, key=lambda r: getattr(r, "last_price", None) or getattr(r, "price", 0) or 0)
+        elif price_sort == "Highest to lowest":
+            sorted_results = sorted(sorted_results, key=lambda r: -(getattr(r, "last_price", None) or getattr(r, "price", 0) or 0))
+        filter_name = (getattr(self, "_div_filter_var", None) or tk.StringVar(value="None")).get()
+        filtered = _filter_screener_results(sorted_results, (filter_name or "None").strip())
+        fv_filter = (getattr(self, "_div_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
+        perf = (getattr(self, "_div_performance_var", None) or tk.StringVar(value="No filter")).get()
+        tf = (getattr(self, "_div_timeframe_var", None) or tk.StringVar(value="Today")).get()
+        filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
+        vol_trend = (getattr(self, "_div_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
+        return filtered
+
     def _apply_dividend_show_limit(self):
-        """When user changes 'Show N', redraw dividend table from _dividend_results."""
+        """When user changes 'Show N' or any filter, redraw dividend table from _dividend_results."""
         if not getattr(self, "_dividend_results", None):
             return
         try:
@@ -4975,15 +5163,21 @@ class StockPredictorApp(tk.Tk):
         except (ValueError, TypeError):
             show_limit = 100
         show_limit = max(1, show_limit)
-        self._populate_dividend_table(self._dividend_results[:show_limit])
+        filtered = self._get_filtered_dividend_results(self._dividend_results)
+        self._populate_dividend_table(filtered[:show_limit])
 
     def _populate_dividend_table(self, results_to_show: list):
         """Fill the dividend tree with the given list (already limited by show count)."""
         for row in self._div_tree.get_children():
             self._div_tree.delete(row)
+        def _fmt_pct(v):
+            if v is None:
+                return "—"
+            return f"{'+' if v >= 0 else ''}{v:.2f}%"
         for rank, r in enumerate(results_to_show, 1):
             tag = "good" if r.verdict == "Good dividend" else "bad"
             signal = getattr(r, "signal", "NEUTRAL")
+            signal_display = signal if signal != "NEUTRAL" else "Mixed signals"
             score = getattr(r, "combined_score", 0)
             payout_str = f"{r.payout_ratio_pct:.0f}%" if r.payout_ratio_pct is not None else "—"
             div_sign = "✓" if r.verdict == "Good dividend" else "✗"
@@ -4991,14 +5185,18 @@ class StockPredictorApp(tk.Tk):
             sig_tag = signal.replace(" ", "_").lower() if signal else "neutral"
             if sig_tag not in ("strong_buy", "buy", "neutral", "sell", "strong_sell"):
                 sig_tag = "neutral"
+            d1 = _fmt_pct(getattr(r, "return_1d_pct", None))
+            d2 = _fmt_pct(getattr(r, "return_1w_pct", None))
+            d3 = _fmt_pct(getattr(r, "return_1m_pct", None))
+            d4 = _fmt_pct(getattr(r, "return_1y_pct", None))
             self._div_tree.insert("", "end", values=(
-                rank, signal, ticker_display, r.company_name[:20], r.sector[:12], f"${r.price:,.2f}",
-                f"{score:.0f}", f"{r.dividend_yield_pct:.2f}%", r.yield_stability, payout_str,
+                rank, signal_display, ticker_display, r.company_name[:20], r.sector[:12], f"${r.price:,.2f}",
+                d1, d2, d3, d4, f"{score:.0f}", f"{r.dividend_yield_pct:.2f}%", r.yield_stability, payout_str,
                 f"{r.dividend_score:.0f}", r.verdict,
             ), tags=(tag, sig_tag))
 
     def _finalize_dividend_screener(self, results: list, total: int, elapsed: float):
-        """Populate dividend table and re-enable button."""
+        """Populate dividend table and re-enable button. Applies same filters as main screener."""
         self._dividend_screener_running = False
         self._div_scan_btn.config(state="normal", text="  Scan for Dividend Stocks")
         ts = dt.datetime.now().strftime("%H:%M:%S")
@@ -5009,13 +5207,14 @@ class StockPredictorApp(tk.Tk):
         except (ValueError, TypeError):
             show_limit = 100
         show_limit = max(1, show_limit)
-        self._populate_dividend_table(results[:show_limit])
+        filtered = self._get_filtered_dividend_results(results)
+        self._populate_dividend_table(filtered[:show_limit])
 
         self._div_detail.delete("1.0", "end")
         self._div_detail.insert("1.0",
             f"Scan complete. {len(results)} dividend stocks (from {total} scanned). Ranked by combined score + dividend quality. "
             f"Good dividend = BUY/STRONG BUY company + stable sustainable yield.\n\n"
-            f"Top 5: " + ", ".join(r.ticker for r in results[:5]) + ".")
+            f"Top 5: " + ", ".join(r.ticker for r in filtered[:5]) + ".")
 
     # ── Screener row interaction ─────────────────────────────────────
     def _on_screener_select(self, event=None):
@@ -5026,18 +5225,18 @@ class StockPredictorApp(tk.Tk):
         vals = self._screen_tree.item(sel[0], "values")
         if len(vals) < 6:
             return
-        ticker_cell = str(vals[2])
+        ticker_cell = str(vals[2])   # Ticker column (Rank=0, Signal=1, Ticker=2)
         ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
         signal = str(vals[1])
         price = str(vals[5])
-        score = str(vals[7]) if len(vals) > 7 else ""
+        score = str(vals[10]) if len(vals) > 10 else ""
         company = str(vals[3]) if len(vals) > 3 else ""
 
         self._selected_screener_ticker = ticker
 
         # Show selection info and Analyze button
         self._screen_sel_label.config(
-            text=f"Selected:  {ticker}  {company}  {price}  {signal}  Score: {score}",
+            text=f"Selected:  {ticker}  {company}  {price}  Signal: {signal}  Score: {score}",
             fg=ACCENT)
 
         # Show Analyze button; show jump buttons only if already analyzed
@@ -5055,7 +5254,7 @@ class StockPredictorApp(tk.Tk):
         vals = self._screen_tree.item(sel[0], "values")
         if len(vals) < 3:
             return
-        ticker_cell = str(vals[2])
+        ticker_cell = str(vals[2])   # Ticker column
         ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
         self._selected_screener_ticker = ticker
         self._analyze_selected_stock()
@@ -5125,21 +5324,26 @@ class StockPredictorApp(tk.Tk):
             args=(custom_list,), daemon=True).start()
 
     def _screener_discover_and_scan(self, custom_list: list):
-        """Background thread: first discover tickers, then scan them all."""
-        # ── Phase 1: Discover all tickers with insider activity ──────
+        """Background thread: use index universe (S&P 500 + Dow 30 + Nasdaq 100) or discover tickers, then scan."""
         def progress_cb(msg):
             self.after(0, lambda m=msg: self._screen_progress_label.config(text=f"LIVE: {m}"))
 
-        try:
-            discovered = discover_insider_tickers(
-                lookback_days=SCREENER_LOOKBACK_DAYS, progress_cb=progress_cb)
-        except Exception as exc:
-            logger.warning("Discovery failed, falling back to seed + Dow + NASDAQ: %s", exc)
-            discovered = list(
-                set(SCREENER_SEED) | set(DOW_JONES_30) | set(NASDAQ_100)
-                | set(CRYPTO_SEED) | set(FOREX_SEED) | set(COMMODITIES_SEED)
-                | set(ETF_SEED) | set(BONDS_SEED) | set(CD_SEED)
-            )
+        # When no custom tickers, use pre-loaded index universe (S&P 500 + Dow 30 + Nasdaq 100)
+        if not custom_list and getattr(self, "_current_universe", None) and len(self._current_universe) > 0:
+            discovered = list(self._current_universe)
+            if progress_cb:
+                progress_cb(f"Using index universe: {len(discovered)} stocks (S&P 500 + Dow 30 + Nasdaq 100)")
+        else:
+            try:
+                discovered = discover_insider_tickers(
+                    lookback_days=SCREENER_LOOKBACK_DAYS, progress_cb=progress_cb)
+            except Exception as exc:
+                logger.warning("Discovery failed, falling back to seed + Dow + NASDAQ: %s", exc)
+                discovered = list(
+                    set(SCREENER_SEED) | set(DOW_JONES_30) | set(NASDAQ_100)
+                    | set(CRYPTO_SEED) | set(FOREX_SEED) | set(COMMODITIES_SEED)
+                    | set(ETF_SEED) | set(BONDS_SEED) | set(CD_SEED)
+                )
 
         # Prepend custom tickers, deduplicate
         seen = set()
@@ -5245,10 +5449,10 @@ class StockPredictorApp(tk.Tk):
                                     f"({d} found | ~{int(rem/60)}m {int(rem%60)}s left)"))
 
         # Sort by current volume sort option, then store
-        volume_sort = (self._screener_volume_sort_var.get() or "High volume first").strip()
+        volume_sort = (self._screener_volume_sort_var.get() or "No filter").strip()
         if volume_sort == "No filter":
             results.sort(key=lambda r: -r.combined_score)
-        elif volume_sort == "Low freq first":
+        elif volume_sort == "Lowest to highest":
             results.sort(key=lambda r: (r.trade_frequency_adv, -r.combined_score))
         else:
             results.sort(key=lambda r: (-r.trade_frequency_adv, -r.combined_score))
@@ -5281,13 +5485,20 @@ class StockPredictorApp(tk.Tk):
                     extra_tag = "score_down"
             sign = "+" if r.price_change_since >= 0 else ""
             tags = (tag,) if not extra_tag else (tag, extra_tag)
+            def _fmt_pct(v):
+                if v is None:
+                    return "—"
+                return f"{'+' if v >= 0 else ''}{v:.2f}%"
             live_data = self._live_prices.get(r.ticker)
             if live_data:
                 _, day_pct, _ = live_data
                 day_sign = "+" if day_pct >= 0 else ""
                 day_str = f"{day_sign}{day_pct:.2f}%"
             else:
-                day_str = "--"
+                day_str = _fmt_pct(getattr(r, "return_1d_pct", None))
+            w_str = _fmt_pct(getattr(r, "return_1w_pct", None))
+            m_str = _fmt_pct(getattr(r, "return_1m_pct", None))
+            y_str = _fmt_pct(getattr(r, "return_1y_pct", None))
             if r.trade_frequency_adv >= 1_000_000:
                 vol_str = f"{r.trade_frequency_adv / 1_000_000:.1f}M"
             elif r.trade_frequency_adv >= 1_000:
@@ -5297,13 +5508,14 @@ class StockPredictorApp(tk.Tk):
             vol_trend_str = {"Up": "▲▲", "Down": "▼▼", "Flat": "──"}.get(r.volume_trend, "—")
             val_str = r.valuation_verdict if r.valuation_verdict else "N/A"
             fair_str = f"${r.fair_value:,.2f}" if r.fair_value is not None else "—"
-            # Action sign left of ticker: ▲ Buy, ▼ Short, — Ignore
+            # Action sign left of ticker: ▲ Buy, ▼ Short, — Mixed/Unknown
             action_sign = "▲" if r.signal in ("STRONG BUY", "BUY") else ("▼" if r.signal in ("SELL", "STRONG SELL") else "—")
             ticker_display = f"{action_sign} {r.ticker}"
+            signal_display = (r.signal if r.signal != "NEUTRAL" else "Mixed signals") + change_indicator
             asset_type_display = getattr(r, "asset_type", "stock").capitalize()
             self._screen_tree.insert("", "end", values=(
-                rank, r.signal + change_indicator, ticker_display, r.company_name[:20], r.sector[:15],
-                f"${r.last_price:,.2f}", day_str, f"{r.combined_score:.0f}", f"{r.insider_score:.0f}",
+                rank, signal_display, ticker_display, r.company_name[:20], r.sector[:15],
+                f"${r.last_price:,.2f}", day_str, w_str, m_str, y_str, f"{r.combined_score:.0f}", f"{r.insider_score:.0f}",
                 f"{r.ml_bullish_pct:.0f}", r.total_buys, r.total_sells,
                 f"{'+' if r.net_insider >= 0 else ''}{r.net_insider}", r.notable_insiders[:25],
                 r.most_recent_trade, f"{sign}{r.price_change_since:.1f}%", vol_str, vol_trend_str,
@@ -5312,14 +5524,14 @@ class StockPredictorApp(tk.Tk):
             self._screener_base_prices[r.ticker] = r.last_price
 
     def _sort_screener_by_volume(self, results: list) -> list:
-        """Sort results by current volume sort option (No filter / High volume first / Low freq first)."""
-        mode = (getattr(self, "_screener_volume_sort_var", None) or tk.StringVar(value="High volume first")).get()
-        mode = (mode or "High volume first").strip()
+        """Sort results by volume: No filter (by score), Highest to lowest, or Lowest to highest (by volume number)."""
+        mode = (getattr(self, "_screener_volume_sort_var", None) or tk.StringVar(value="No filter")).get()
+        mode = (mode or "No filter").strip()
         if mode == "No filter":
             return sorted(results, key=lambda r: -r.combined_score)
-        if mode == "Low freq first":
+        if mode == "Lowest to highest":
             return sorted(results, key=lambda r: (r.trade_frequency_adv, -r.combined_score))
-        # High volume first (default)
+        # Highest to lowest (volume number)
         return sorted(results, key=lambda r: (-r.trade_frequency_adv, -r.combined_score))
 
     def _on_volume_sort_change(self):
@@ -5349,8 +5561,8 @@ class StockPredictorApp(tk.Tk):
             sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
-        action_tab = (self._screener_action_tab_var.get() or "All").strip()
-        filtered = _filter_screener_results_by_action(filtered, action_tab)
+        signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
+        filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
         fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
@@ -5360,11 +5572,6 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
         vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
-        show_all_three = getattr(self, "_screener_show_all_three_var", None) and self._screener_show_all_three_var.get()
-        show_dow = getattr(self, "_screener_dow_var", None) and self._screener_dow_var.get()
-        show_sp500 = getattr(self, "_screener_sp500_var", None) and self._screener_sp500_var.get()
-        show_nasdaq = getattr(self, "_screener_nasdaq_var", None) and self._screener_nasdaq_var.get()
-        filtered = _filter_screener_results_by_index(filtered, show_all_three, show_dow, show_sp500, show_nasdaq)
         self._populate_screener_table(filtered[:show_limit])
 
     def _finalize_screener(self, results: list, failed: list, total: int, elapsed: float):
@@ -5398,8 +5605,8 @@ class StockPredictorApp(tk.Tk):
             sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
-        action_tab = (self._screener_action_tab_var.get() or "All").strip()
-        filtered = _filter_screener_results_by_action(filtered, action_tab)
+        signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
+        filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
         fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
@@ -5409,11 +5616,6 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
         vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
-        show_all_three = getattr(self, "_screener_show_all_three_var", None) and self._screener_show_all_three_var.get()
-        show_dow = getattr(self, "_screener_dow_var", None) and self._screener_dow_var.get()
-        show_sp500 = getattr(self, "_screener_sp500_var", None) and self._screener_sp500_var.get()
-        show_nasdaq = getattr(self, "_screener_nasdaq_var", None) and self._screener_nasdaq_var.get()
-        filtered = _filter_screener_results_by_index(filtered, show_all_three, show_dow, show_sp500, show_nasdaq)
         results_to_show = filtered[:show_limit]
         self._populate_screener_table(results_to_show)
 
@@ -5425,10 +5627,10 @@ class StockPredictorApp(tk.Tk):
 
         # Build detail summary
         self._screen_detail.delete("1.0", "end")
-        vol_mode = (self._screener_volume_sort_var.get() or "High volume first").strip()
+        vol_mode = (self._screener_volume_sort_var.get() or "No filter").strip()
         rank_desc = {"No filter": "RANKED BY COMBINED SCORE ONLY",
-                     "Low freq first": "RANKED BY TRADE FREQUENCY (low first), THEN COMBINED SCORE",
-                     "High volume first": "RANKED BY TRADE FREQUENCY (high first), THEN COMBINED SCORE"}.get(vol_mode, "RANKED BY TRADE FREQUENCY (high first), THEN COMBINED SCORE")
+                     "Lowest to highest": "RANKED BY VOLUME (lowest first), THEN COMBINED SCORE",
+                     "Highest to lowest": "RANKED BY VOLUME (highest first), THEN COMBINED SCORE"}.get(vol_mode, "RANKED BY COMBINED SCORE ONLY")
         lines = [
             "=" * 75,
             f"  INSIDER SCREENER — SCAN #{self._screener_scan_count} at {timestamp}",
@@ -5458,8 +5660,9 @@ class StockPredictorApp(tk.Tk):
                 old = self._prev_screener[r.ticker]
                 if abs(r.combined_score - old.combined_score) > 0.5:
                     delta = f"  (was {old.combined_score:.0f})"
+            verdict = _signal_to_action_verdict(r.signal)
             lines.append(
-                f"  #{i:2d}  {r.signal:<12s}  {r.ticker:<7s}  "
+                f"  #{i:2d}  {verdict:<22s}  {r.ticker:<7s}  "
                 f"Score:{r.combined_score:5.1f}{delta}  Insider:{r.insider_score:5.1f}  "
                 f"ML:{r.ml_bullish_pct:5.1f}%  {insider_detail}"
             )
@@ -5476,8 +5679,9 @@ class StockPredictorApp(tk.Tk):
         if len(sorted_results) > 3:
             lines += ["", "  -- LOWEST RANKED --", ""]
             for r in sorted_results[-3:]:
+                verdict = _signal_to_action_verdict(r.signal)
                 lines.append(
-                    f"  {r.signal:<12s}  {r.ticker:<7s}  "
+                    f"  {verdict:<22s}  {r.ticker:<7s}  "
                     f"Score:{r.combined_score:5.1f}  Insider:{r.insider_score:5.1f}  "
                     f"ML:{r.ml_bullish_pct:5.1f}%"
                 )
@@ -5506,8 +5710,8 @@ class StockPredictorApp(tk.Tk):
     def _run_analysis(self):
         ticker = self._ticker_var.get().strip().upper()
         if not ticker:
-            messagebox.showwarning("Input required", "Please enter a ticker symbol.")
-            return
+            ticker = "SPY"
+            self._ticker_var.set(ticker)
         self._ticker = ticker
         self._run_btn.config(state="disabled", text="Running...")
         self._progress.start(12)
@@ -5927,16 +6131,16 @@ class StockPredictorApp(tk.Tk):
             av_detail = "Analysis supports shorting. " + ("Overvalued + strong conviction → short long-term." if term == "Long-term" else "Consider as a shorter-term trade.")
         else:
             av_color = ORANGE_C
-            av_text = "IGNORE"
+            av_text = "Mixed signals/Unknown"
             av_detail = "Mixed or conflicting signals; no clear edge. Stay on the sidelines."
+        cache = getattr(self, "_dashboard_verdict_cache", None)
+        if cache is not None:
+            cache[ticker] = action  # BUY | SHORT | IGNORE
         self._action_verdict_label.config(text=f"{ticker}  →  {av_text}", fg=av_color)
         self._action_verdict_detail.config(text=av_detail, fg=FG)
         holding_text = _holding_period_text(action, term)
         self._action_holding_label.config(text=holding_text)
-        if holding_text:
-            self._action_holding_label.pack(anchor="w", pady=(4, 0))
-        else:
-            self._action_holding_label.pack_forget()
+        self._action_holding_label.pack(anchor="w", pady=(4, 0))
 
         holding_line = _holding_period_text(action, term)
         lines = [
@@ -6801,6 +7005,4 @@ if __name__ == "__main__":
             root.destroy()
         except Exception:
             print(err_msg, file=sys.stderr)
-            if sys.platform == "win32":
-                input("Press Enter to close...")
         sys.exit(1)
