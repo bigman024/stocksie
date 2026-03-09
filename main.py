@@ -134,12 +134,17 @@ class DataFetcher:
                 dy = dy * 100
         except (TypeError, ValueError):
             dy = 0
+        # Map Yahoo exchange to Google Finance exchange (required for quote URL to load)
+        yahoo_ex = (info.get("exchange") or "").strip().upper()
+        exchange_map = {"NMS": "NASDAQ", "NGM": "NASDAQ", "NCM": "NASDAQ", "NYQ": "NYSE", "NYS": "NYSE", "PCX": "NYSEARCA"}
+        exchange = exchange_map.get(yahoo_ex, "NASDAQ")
         out = {
             "name": info.get("shortName", ticker),
             "sector": info.get("sector", "N/A"),
             "industry": info.get("industry", "N/A"),
             "market_cap": info.get("marketCap", 0),
             "dividend_yield": dy,
+            "exchange": exchange,
         }
         if key:
             self._company_info_cache[key] = (out, now)
@@ -3519,6 +3524,12 @@ class StockPredictorApp(tk.Tk):
         self._start_live_prices()             # start price polling thread
         # Force window to front when run from background (e.g. terminal)
         self.after(100, self._bring_to_front)
+        self.protocol("WM_DELETE_WINDOW", self._on_app_close)
+
+    def _on_app_close(self):
+        """Handle window close: shutdown CEF if used, then destroy."""
+        self._shutdown_cef()
+        self.destroy()
 
     def _bring_to_front(self):
         self.lift()
@@ -3621,8 +3632,6 @@ class StockPredictorApp(tk.Tk):
         self._nb.pack(fill="both", expand=True, padx=8, pady=(4, 0))
 
         self._tab_dash = tk.Frame(self._nb, bg=BG)
-        self._tab_news = tk.Frame(self._nb, bg=BG)
-        self._tab_charts = tk.Frame(self._nb, bg=BG)
         self._tab_insider = tk.Frame(self._nb, bg=BG)
         self._tab_models = tk.Frame(self._nb, bg=BG)
         self._tab_screener = tk.Frame(self._nb, bg=BG)
@@ -3633,8 +3642,6 @@ class StockPredictorApp(tk.Tk):
         self._nb.add(self._tab_market_sectors, text="  Market & Sectors  ")
         self._nb.add(self._tab_alerts, text="  Alerts  ")
         self._nb.add(self._tab_dash, text="  Dashboard  ")
-        self._nb.add(self._tab_news, text="  News & Analysis  ")
-        self._nb.add(self._tab_charts, text="  Charts  ")
         self._nb.add(self._tab_insider, text="  Insider Intel  ")
         self._nb.add(self._tab_models, text="  Model Results  ")
         self._nb.add(self._tab_valuation, text="  Valuation  ")
@@ -3643,8 +3650,6 @@ class StockPredictorApp(tk.Tk):
         self._build_market_sectors()
         self._build_alerts()
         self._build_dashboard()
-        self._build_news()
-        self._build_charts()
         self._build_insider()
         self._build_models()
         self._build_valuation()
@@ -3788,11 +3793,22 @@ class StockPredictorApp(tk.Tk):
         self._back_to_screener_btn.pack(side="right", padx=(0, 12))
 
         self._why_btn = tk.Button(
-            live_card, text="Why? → News & Analysis", font=("Segoe UI", 9, "bold"),
+            live_card, text="Why? → Alerts", font=("Segoe UI", 9, "bold"),
             bg="#ff6d00", fg="#fff", activebackground="#e65100",
             relief="flat", padx=10, pady=1, cursor="hand2",
-            command=lambda: self._jump_to_tab(4))
+            command=lambda: self._jump_to_tab(2))
         self._why_btn.pack(side="right", padx=(0, 8))
+
+        # ── View [asset] graph on Google Finance (link block) ───
+        _, gf_card = _make_card(f, title=None, border_color=BLUE_C, padx=16, pady=10,
+                                 margin_x=16, margin_y=(2, 4))
+        self._dash_google_finance_inner = tk.Frame(gf_card, bg=BG_CARD)
+        self._dash_google_finance_inner.pack(fill="x")
+        tk.Label(
+            self._dash_google_finance_inner,
+            text="Run analysis on a stock to see a link to its graph on Google Finance.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+        ).pack(anchor="w")
 
         # ── News Affecting [TICKER] (relevance + why-it-affects only) ───
         _, mi_card = _make_card(f, title=None, border_color=ORANGE_C, padx=16, pady=10,
@@ -3840,153 +3856,17 @@ class StockPredictorApp(tk.Tk):
             "    (bullish/bearish/neutral), and full analysis. You can also use the Screener tab\n"
             "    to discover stocks with insider activity and double-click to analyze.\n")
 
-    def _build_news(self):
-        # Header card
-        _, hdr_card = _make_card(self._tab_news, title=None,
-                                  border_color=ORANGE_C, padx=16, pady=10,
-                                  margin_y=(8, 4))
-        hdr_inner = tk.Frame(hdr_card, bg=BG_CARD)
-        hdr_inner.pack(fill="x")
-        self._news_title_label = tk.Label(
-            hdr_inner, text="News & Analysis — Select a stock from the Screener",
-            font=FONT_H2, bg=BG_CARD, fg=DIM)
-        self._news_title_label.pack(side="left")
-        self._news_refresh_btn = tk.Button(
-            hdr_inner, text="⟳ Refresh News", font=FONT_SM, bg=ACCENT, fg="#000",
-            activebackground="#00b894", relief="flat", padx=10, cursor="hand2",
-            command=self._refresh_news)
-        self._news_refresh_btn.pack(side="right")
+    def _embed_chart_url(self, ticker: str, exchange: str = "NASDAQ") -> str:
+        """Return Google Finance quote/chart URL for this stock (exchange required for page to load)."""
+        t = (ticker or "").strip().upper()
+        if not t:
+            return "https://www.google.com/finance/"
+        ex = (exchange or "NASDAQ").strip().upper() or "NASDAQ"
+        return f"https://www.google.com/finance/quote/{t}:{ex}"
 
-        # Scrollable analysis text in its own card
-        _, text_card = _make_card(self._tab_news, title=None,
-                                   padx=8, pady=8, fill="both", expand=True,
-                                   margin_y=(2, 8))
-        self._news_text = scrolledtext.ScrolledText(
-            text_card, font=FONT_MONO_SM, bg=BG_SECTION, fg=FG,
-            insertbackground=FG, relief="flat", wrap="word",
-            highlightthickness=1, highlightbackground=BG_CARD_BORDER,
-            highlightcolor=BG_CARD_BORDER)
-        self._news_text.pack(fill="both", expand=True)
-        self._news_text.insert("1.0",
-            "\n\n    Select a stock from the Screener and double-click to analyze.\n\n"
-            "    This tab will show:\n"
-            "      • Current news headlines with sentiment analysis\n"
-            "      • Insider trading patterns and what they mean\n"
-            "      • Technical indicator signals\n"
-            "      • ML model reasoning and top features\n"
-            "      • A combined bull/bear case with overall signal strength\n")
-
-        # Configure text tags for colored sections
-        self._news_text.tag_configure("bull", foreground=GREEN_C)
-        self._news_text.tag_configure("bear", foreground=RED_C)
-        self._news_text.tag_configure("header", foreground=ACCENT, font=("Consolas", 11, "bold"))
-        self._news_text.tag_configure("accent", foreground=ACCENT)
-
-        # Store last analysis data for refresh
-        self._last_news_data = None
-
-    def _refresh_news(self):
-        """Re-fetch news for the current ticker and regenerate analysis."""
-        if not self._ticker:
-            return
-        self._news_title_label.config(
-            text=f"Refreshing news for {self._ticker}...", fg=ORANGE_C)
-        threading.Thread(target=self._refresh_news_worker, daemon=True).start()
-
-    def _refresh_news_worker(self):
-        """Background worker to refresh news."""
-        try:
-            ticker = self._ticker
-            info = getattr(self, "_last_info", {"name": ticker})
-            news_items = fetch_news(ticker, info.get("name", ticker))
-            self._news_items = news_items
-
-            # ── Valuation Analysis ───────────────────────────────────
-            self._set_status(f"Running valuation analysis for {ticker}...")
-            try:
-                valuation = run_valuation(ticker, info)
-            except Exception as exc:
-                logger.warning("Valuation analysis failed: %s", exc)
-                valuation = None
-
-            if self._last_news_data:
-                d = self._last_news_data
-                narrative = generate_analysis_narrative(
-                    ticker, d["info"], d["price_df"], d["insider_df"],
-                    d["flags"], news_items, d["direction"],
-                    d["confidence"], d["results"], d["feature_df"],
-                    d["horizon"])
-                self.after(0, lambda n=narrative: self._populate_news_tab(
-                    ticker, news_items, n))
-            else:
-                self.after(0, lambda: self._news_title_label.config(
-                    text=f"News for {ticker} — run full analysis for complete report",
-                    fg=ACCENT))
-        except Exception as exc:
-            logger.warning("News refresh failed: %s", exc)
-            self.after(0, lambda: self._news_title_label.config(
-                text=f"News refresh failed: {str(exc)[:50]}", fg=RED_C))
-
-    def _populate_news_tab(self, ticker, news_items, narrative):
-        """Fill the news tab with the analysis narrative and news stance."""
-        pos_n = sum(1 for n in news_items if _simple_sentiment(
-            n["title"] + " " + n.get("summary", "")) == "POSITIVE")
-        neg_n = sum(1 for n in news_items if _simple_sentiment(
-            n["title"] + " " + n.get("summary", "")) == "NEGATIVE")
-        sentiment = "Positive" if pos_n > neg_n else "Negative" if neg_n > pos_n else "Mixed"
-        stance, stance_summary = _news_stance_and_summary(news_items)
-        if stance == "BULLISH":
-            stance_label = "News is BULLISH"
-            stance_fg = GREEN_C
-        elif stance == "BEARISH":
-            stance_label = "News is BEARISH"
-            stance_fg = RED_C
-        else:
-            stance_label = "News is NEUTRAL"
-            stance_fg = ORANGE_C
-        self._news_title_label.config(
-            text=f"{ticker} — {len(news_items)} headlines | "
-                 f"{stance_label} about this stock ({pos_n}▲ {neg_n}▼) | "
-                 f"Updated: {dt.datetime.now().strftime('%H:%M:%S')}",
-            fg=stance_fg)
-
-        self._news_text.delete("1.0", "end")
-        # Prepend a clear news sentiment summary at the top
-        header = (
-            f"{'='*70}\n"
-            f"  NEWS SENTIMENT: {stance_label} about {ticker}\n"
-            f"  {stance_summary}\n"
-            f"{'='*70}\n\n"
-        )
-        self._news_text.insert("1.0", header + narrative)
-
-    def _build_charts(self):
-        # Chart card
-        _, chart_card = _make_card(self._tab_charts, title="Price & Technical Analysis",
-                                    padx=4, pady=4, fill="both", expand=True,
-                                    margin_x=12, margin_y=(8, 4))
-        self._chart_fig = Figure(figsize=(12, 7), facecolor=BG, dpi=100)
-        self._chart_canvas = FigureCanvasTkAgg(self._chart_fig, master=chart_card)
-
-        # Toolbar card
-        _, toolbar_card = _make_card(self._tab_charts, title=None,
-                                      padx=4, pady=2, margin_x=12, margin_y=(2, 8))
-        toolbar = NavigationToolbar2Tk(self._chart_canvas, toolbar_card)
-        toolbar.update()
-        toolbar.pack(side="bottom", fill="x")
-
-        self._chart_canvas.get_tk_widget().pack(fill="both", expand=True)
-        # Draw placeholder text
-        ax = self._chart_fig.add_subplot(111)
-        ax.set_facecolor(BG)
-        ax.text(0.5, 0.5, "Select a stock from the Screener\nto view charts here",
-                ha="center", va="center", fontsize=16, color="#555",
-                transform=ax.transAxes)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for spine in ax.spines.values():
-            spine.set_visible(False)
-        self._chart_canvas.draw()
+    def _shutdown_cef(self):
+        """Shutdown CEF on app destroy (no-op when Charts/CEF removed)."""
+        pass
 
     def _build_insider(self):
         # Header card
@@ -4346,6 +4226,34 @@ class StockPredictorApp(tk.Tk):
             tk.Label(r, text=f"${targets.stop_loss:,.2f}{_pct_loss(targets.stop_loss)}", font=FONT_SM, bg=BG_CARD, fg=RED_C).pack(side="left")
         # Current position context
         tk.Label(inner, text=f"📍 {targets.current_position_context}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(anchor="w", pady=(10, 0))
+
+    # ── Dashboard: View [asset] graph on Google Finance ───
+    def _update_dashboard_google_finance_link(self, ticker: str, company_name: str = "", exchange: str = "NASDAQ"):
+        """Update the Dashboard block with a link to this stock's graph on Google Finance."""
+        inner = getattr(self, "_dash_google_finance_inner", None)
+        if not inner:
+            return
+        for w in inner.winfo_children():
+            w.destroy()
+        if not (ticker or "").strip():
+            tk.Label(
+                inner,
+                text="Run analysis on a stock to see a link to its graph on Google Finance.",
+                font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+            ).pack(anchor="w")
+            return
+        t = (ticker or "").strip().upper()
+        display_name = (company_name or t).strip() or t
+        tk.Label(
+            inner, text=f"Graph link for {display_name}.",
+            font=FONT_H2, bg=BG_CARD, fg=BLUE_C,
+        ).pack(anchor="w")
+        url = self._embed_chart_url(ticker, exchange)
+        btn = tk.Button(
+            inner, text="Open Google Finance (chart for this asset) →", font=FONT_SM, bg=ACCENT, fg="#000",
+            relief="flat", padx=12, pady=6, cursor="hand2",
+            command=(lambda u=url: webbrowser.open(u, new=2)))
+        btn.pack(anchor="w", pady=(6, 0))
 
     # ── Dashboard: News Affecting [TICKER] (relevance + why-it-affects) ───
     def _request_dashboard_market_intel(self, ticker: str, sector: str, company_name: str):
@@ -4786,27 +4694,18 @@ class StockPredictorApp(tk.Tk):
             self._sel_btn_frame, text="Dashboard", bg="#3d5afe", fg="#fff",
             activebackground="#304ffe",
             command=lambda: self._jump_to_tab(3), **btn_style)
-        self._sel_news_btn = tk.Button(
-            self._sel_btn_frame, text="News & Analysis", bg="#ff6d00", fg="#fff",
-            activebackground="#e65100",
-            command=lambda: self._jump_to_tab(4), **btn_style)
-        self._sel_charts_btn = tk.Button(
-            self._sel_btn_frame, text="Charts", bg="#3d5afe", fg="#fff",
-            activebackground="#304ffe",
-            command=lambda: self._jump_to_tab(5), **btn_style)
         self._sel_insider_btn = tk.Button(
             self._sel_btn_frame, text="Insider Intel", bg="#3d5afe", fg="#fff",
             activebackground="#304ffe",
-            command=lambda: self._jump_to_tab(6), **btn_style)
+            command=lambda: self._jump_to_tab(4), **btn_style)
         self._sel_models_btn = tk.Button(
             self._sel_btn_frame, text="Models", bg="#3d5afe", fg="#fff",
             activebackground="#304ffe",
-            command=lambda: self._jump_to_tab(7), **btn_style)
+            command=lambda: self._jump_to_tab(5), **btn_style)
 
         # Pack all buttons but hide jump buttons until analysis runs
         self._sel_analyze_btn.pack(side="left", padx=2)
-        for b in (self._sel_dash_btn, self._sel_news_btn, self._sel_charts_btn,
-                  self._sel_insider_btn, self._sel_models_btn):
+        for b in (self._sel_dash_btn, self._sel_insider_btn, self._sel_models_btn):
             b.pack(side="left", padx=2)
             b.pack_forget()
 
@@ -5203,8 +5102,7 @@ class StockPredictorApp(tk.Tk):
         # Show Analyze button; show jump buttons only if already analyzed
         self._sel_analyze_btn.pack(side="left", padx=2)
         if self._analyzed_from_screener == ticker:
-            for b in (self._sel_dash_btn, self._sel_news_btn, self._sel_charts_btn,
-                      self._sel_insider_btn, self._sel_models_btn):
+            for b in (self._sel_dash_btn, self._sel_insider_btn, self._sel_models_btn):
                 b.pack(side="left", padx=2)
 
     def _on_screener_double_click(self, event=None):
@@ -6182,17 +6080,16 @@ class StockPredictorApp(tk.Tk):
             f"{price_df.index[-1].strftime('%Y-%m-%d')} ({len(price_df):,} days)  |  "
             f"Features: {feature_df.shape[1]}",
             "",
-            "  → Click 'Why? → News & Analysis' tab above for the FULL deep-dive:",
-            "    categorized news with impact explanations, insider pattern analysis,",
-            "    news × insider connections, technicals, and ML model reasoning.",
+            "  → Click 'Why? → Alerts' above for market-moving news; Dashboard shows news affecting this stock.",
             "",
             "  ⚠ For educational purposes only. Not financial advice.",
             f"{'='*70}",
         ]
         self._summary_text.insert("1.0", "\n".join(lines))
 
-        # Charts
-        self._draw_charts(price_df, insider_df)
+        # Dashboard: Google Finance graph link (exchange needed so URL opens the asset's page)
+        self._update_dashboard_google_finance_link(
+            ticker, info.get("name", ticker), info.get("exchange", "NASDAQ"))
         # Insider report
         self._insider_text.delete("1.0", "end")
         self._insider_text.insert("1.0", generate_insider_report(flags))
@@ -6210,7 +6107,7 @@ class StockPredictorApp(tk.Tk):
         self._valuation_result = valuation
         self._draw_valuation(valuation)
 
-        # ── Populate News & Analysis tab ─────────────────────────────
+        # Store analysis context for Dashboard / valuation
         if news_items is None:
             news_items = []
         self._last_info = info
@@ -6222,7 +6119,6 @@ class StockPredictorApp(tk.Tk):
         narrative = generate_analysis_narrative(
             ticker, info, price_df, insider_df, flags, news_items,
             direction, confidence, results, feature_df, horizon)
-        self._populate_news_tab(ticker, news_items, narrative)
 
         # Load News Affecting [TICKER] for this asset
         self._request_dashboard_market_intel(
@@ -6245,8 +6141,7 @@ class StockPredictorApp(tk.Tk):
             self._screen_sel_label.config(
                 text=f"Viewing: {ticker}  |  Click tabs below or use the tab bar above",
                 fg=GREEN_C)
-            for b in (self._sel_dash_btn, self._sel_news_btn, self._sel_charts_btn,
-                      self._sel_insider_btn, self._sel_models_btn):
+            for b in (self._sel_dash_btn, self._sel_insider_btn, self._sel_models_btn):
                 b.pack(side="left", padx=2)
 
     def _on_error(self, msg):
@@ -6265,6 +6160,8 @@ class StockPredictorApp(tk.Tk):
         self.update_idletasks()
 
     def _draw_charts(self, price_df, insider_df):
+        if not getattr(self, "_chart_fig", None):
+            return
         fig = self._chart_fig
         fig.clear()
         fig.set_facecolor(BG)
