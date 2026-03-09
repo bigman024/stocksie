@@ -1,6 +1,7 @@
 /**
  * API client for Stock Predictor backend.
  * Base URL: VITE_API_URL (empty in dev = same origin, proxy /api to backend).
+ * In production (e.g. Netlify), set VITE_API_URL to your Render backend URL at build time.
  */
 
 const baseUrl = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
@@ -9,10 +10,12 @@ function url(path) {
   return path.startsWith('http') ? path : `${baseUrl}${path.startsWith('/') ? path : '/' + path}`
 }
 
+const BACKEND_MISCONFIG_MSG = 'Backend not reached (got HTML). In Netlify, set VITE_API_URL to your Render API URL (e.g. https://your-app.onrender.com), then redeploy.'
+
 export async function apiGet(path) {
   const res = await fetch(url(path))
+  const text = await res.text()
   if (!res.ok) {
-    const text = await res.text()
     let detail = text
     try {
       const j = JSON.parse(text)
@@ -20,7 +23,14 @@ export async function apiGet(path) {
     } catch (_) {}
     throw new Error(detail)
   }
-  return res.json()
+  if (text.trimStart().startsWith('<')) {
+    throw new Error(BACKEND_MISCONFIG_MSG)
+  }
+  try {
+    return JSON.parse(text)
+  } catch (_) {
+    throw new Error(BACKEND_MISCONFIG_MSG)
+  }
 }
 
 export async function startScreener() {
@@ -42,14 +52,22 @@ export function subscribeScreenerStream(taskId, onEvent) {
   const es = new EventSource(u)
   es.onmessage = (e) => {
     try {
-      const data = JSON.parse(e.data)
+      const raw = e.data
+      if (raw.trimStart().startsWith('<')) {
+        onEvent({ error: 'Backend returned HTML. Set VITE_API_URL to your Render API URL and redeploy.', status: 'done' })
+        es.close()
+        return
+      }
+      const data = JSON.parse(raw)
       onEvent(data)
       if (data.status === 'done') es.close()
     } catch (err) {
-      console.warn('SSE parse error', err)
+      onEvent({ error: err.message || 'Invalid stream response', status: 'done' })
+      es.close()
     }
   }
   es.onerror = () => {
+    onEvent({ error: 'Stream connection failed. Check VITE_API_URL points to your backend.', status: 'done' })
     es.close()
   }
   return () => es.close()

@@ -158,8 +158,8 @@ Open http://localhost:5173. Set `VITE_API_URL=http://127.0.0.1:8000` in `fronten
 ### Deploy to Netlify (frontend)
 1. Connect the GitHub repo to Netlify.
 2. Set **Base directory** to `frontend`, **Build command** to `npm run build`, **Publish directory** to `frontend/dist`.
-3. Add environment variable **VITE_API_URL** = your Render backend URL (e.g. `https://stock-predictor-xxxx.onrender.com`).
-4. Deploy.
+3. Add environment variable **VITE_API_URL** = your Render backend URL (e.g. `https://stock-predictor-xxxx.onrender.com`). This is baked in at build time—if you add or change it, trigger a new deploy.
+4. Deploy. If the scanner stays loading or you see "Backend not reached (got HTML)", VITE_API_URL is missing or wrong; set it and redeploy.
 
 ### Deploy to Render (backend)
 1. Connect the GitHub repo to Render and create a **Web Service**.
