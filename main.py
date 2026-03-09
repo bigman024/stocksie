@@ -97,12 +97,21 @@ SEC_HEADERS = {
 # ═══════════════════════════════════════════════════════════════════
 class DataFetcher:
     """Single entry point for stock data, company info (cached), insider data, and news. Reuse one instance for shared cache."""
-    def __init__(self, company_info_ttl: float = 300.0):
+    def __init__(self, company_info_ttl: float = 300.0, data_cache_ttl: float = 120.0):
         self._company_info_cache: Dict[str, Tuple[dict, float]] = {}
         self._company_info_ttl = company_info_ttl
+        self._price_cache: Dict[Tuple[str, str], Tuple[pd.DataFrame, float]] = {}
+        self._insider_cache: Dict[str, Tuple[pd.DataFrame, float]] = {}
+        self._data_cache_ttl = data_cache_ttl
 
     def fetch_stock_data(self, ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
-        """Return OHLCV DataFrame for ticker from Yahoo Finance."""
+        """Return OHLCV DataFrame for ticker from Yahoo Finance. Cached per (ticker, period) with short TTL."""
+        now = time.time()
+        cache_key = (ticker.strip().upper(), period)
+        entry = self._price_cache.get(cache_key)
+        if entry is not None and (now - entry[1]) < self._data_cache_ttl:
+            logger.info("Price cache hit for %s period=%s", ticker, period)
+            return entry[0].copy()
         logger.info("Fetching stock data for %s  period=%s", ticker, period)
         stock = yf.Ticker(ticker)
         df = stock.history(period=period, interval=interval)
@@ -114,7 +123,20 @@ class DataFetcher:
         df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
         df.dropna(inplace=True)
         logger.info("Fetched %d rows for %s", len(df), ticker)
+        self._price_cache[cache_key] = (df.copy(), now)
         return df
+
+    def fetch_all_insider_data(self, ticker: str) -> pd.DataFrame:
+        """Merge SEC + Yahoo insider data. Delegates to module-level fetchers. Cached per ticker with short TTL."""
+        now = time.time()
+        cache_key = ticker.strip().upper()
+        entry = self._insider_cache.get(cache_key)
+        if entry is not None and (now - entry[1]) < self._data_cache_ttl:
+            logger.info("Insider cache hit for %s", ticker)
+            return entry[0].copy()
+        result = fetch_all_insider_data_impl(ticker)
+        self._insider_cache[cache_key] = (result.copy(), now)
+        return result
 
     def fetch_company_info(self, ticker: str) -> dict:
         """Return company metadata from Yahoo. Cached per ticker (TTL 5 min)."""
@@ -149,10 +171,6 @@ class DataFetcher:
         if key:
             self._company_info_cache[key] = (out, now)
         return out
-
-    def fetch_all_insider_data(self, ticker: str) -> pd.DataFrame:
-        """Merge SEC + Yahoo insider data. Delegates to module-level fetchers."""
-        return fetch_all_insider_data_impl(ticker)
 
     def fetch_news(self, ticker: str, company_name: str = "") -> List[dict]:
         """Fetch news for ticker. Delegates to module-level fetch_news."""
@@ -907,36 +925,49 @@ def _extract_importances(model, feature_names):
     return None
 
 
+def _train_single_model(name, model, X_train, X_test, y_train, y_test, feature_names):
+    """Train one model, evaluate it, and return (name, ModelResult)."""
+    logger.info("Training %s ...", name)
+    model.fit(X_train, y_train)
+    preds = model.predict(X_test)
+    probs = model.predict_proba(X_test)[:, 1]
+    fi = _extract_importances(model, feature_names)
+    n_splits = min(5, max(2, len(X_train) // 20))
+    tscv = TimeSeriesSplit(n_splits=n_splits)
+    cv = cross_val_score(model, X_train, y_train, cv=tscv, scoring="accuracy", n_jobs=-1)
+    result = ModelResult(
+        name=name,
+        accuracy=accuracy_score(y_test, preds),
+        precision=precision_score(y_test, preds, zero_division=0),
+        recall=recall_score(y_test, preds, zero_division=0),
+        f1=f1_score(y_test, preds, zero_division=0),
+        roc_auc=roc_auc_score(y_test, probs) if len(set(y_test)) > 1 else 0.0,
+        predictions=preds, probabilities=probs,
+        feature_importances=fi, cv_scores=cv,
+    )
+    logger.info("  %s -- Acc %.3f  F1 %.3f  AUC %.3f", name,
+                result.accuracy, result.f1, result.roc_auc)
+    return name, result
+
+
 def train_and_evaluate(X_train, X_test, y_train, y_test, feature_names):
-    """Train all models + ensemble, return results dict."""
-    models = {
-        "Random Forest": _build_random_forest(),
-        "Gradient Boosting": _build_gradient_boosting(),
-        "Logistic Regression": _build_logistic(),
-        "Ensemble (Voting)": build_ensemble(),
-    }
+    """Train all models + ensemble in parallel, return results dict."""
+    model_specs = [
+        ("Random Forest", _build_random_forest()),
+        ("Gradient Boosting", _build_gradient_boosting()),
+        ("Logistic Regression", _build_logistic()),
+        ("Ensemble (Voting)", build_ensemble()),
+    ]
     results = {}
-    for name, model in models.items():
-        logger.info("Training %s ...", name)
-        model.fit(X_train, y_train)
-        preds = model.predict(X_test)
-        probs = model.predict_proba(X_test)[:, 1]
-        fi = _extract_importances(model, feature_names)
-        n_splits = min(5, max(2, len(X_train) // 20))
-        tscv = TimeSeriesSplit(n_splits=n_splits)
-        cv = cross_val_score(model, X_train, y_train, cv=tscv, scoring="accuracy")
-        results[name] = ModelResult(
-            name=name,
-            accuracy=accuracy_score(y_test, preds),
-            precision=precision_score(y_test, preds, zero_division=0),
-            recall=recall_score(y_test, preds, zero_division=0),
-            f1=f1_score(y_test, preds, zero_division=0),
-            roc_auc=roc_auc_score(y_test, probs) if len(set(y_test)) > 1 else 0.0,
-            predictions=preds, probabilities=probs,
-            feature_importances=fi, cv_scores=cv,
-        )
-        logger.info("  %s -- Acc %.3f  F1 %.3f  AUC %.3f", name,
-                     results[name].accuracy, results[name].f1, results[name].roc_auc)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futures = [
+            ex.submit(_train_single_model, name, model,
+                       X_train, X_test, y_train, y_test, feature_names)
+            for name, model in model_specs
+        ]
+        for fut in futures:
+            name, result = fut.result()
+            results[name] = result
     return results
 
 
@@ -969,12 +1000,17 @@ class MLPipeline:
         direction, confidence = predict_next(full_model, feature_df[feat_cols])
         return results, best_name, direction, float(confidence)
 
-    def multi_horizon_predict(self, price_df: pd.DataFrame, insider_df: pd.DataFrame) -> dict:
+    def multi_horizon_predict(self, price_df: pd.DataFrame, insider_df: pd.DataFrame,
+                               prebuilt_feature_df: Optional[pd.DataFrame] = None,
+                               prebuilt_horizon: Optional[int] = None) -> dict:
         """Return dict of 1W, 2W, 1M horizon predictions: {label: {direction, confidence, est_return, days}}."""
         multi = {}
         for h_label, h_days in [("1W", 5), ("2W", 10), ("1M", 21)]:
             try:
-                h_feat = self.build_features(price_df, insider_df, target_horizon=h_days)
+                if prebuilt_feature_df is not None and prebuilt_horizon == h_days:
+                    h_feat = prebuilt_feature_df
+                else:
+                    h_feat = self.build_features(price_df, insider_df, target_horizon=h_days)
                 h_cols = [c for c in h_feat.columns if c not in self._META_COLS]
                 h_model = build_ensemble()
                 h_model.fit(h_feat[h_cols], h_feat["Target"])
@@ -1806,17 +1842,61 @@ def _quick_ml_prediction(price_df: pd.DataFrame, insider_df: pd.DataFrame) -> fl
 
 
 def _classify_signal(combined_score: float) -> str:
-    """Map a 0-100 combined score to a human-readable signal. Middle band shows as Mixed signals (NEUTRAL). Stricter thresholds so STRONG BUY/BUY are reserved for clear conviction."""
-    if combined_score >= 86:
+    """Map a 0-100 composite score to a signal string."""
+    if combined_score >= 82:
         return "STRONG BUY"
-    elif combined_score >= 72:
+    elif combined_score >= 68:
         return "BUY"
-    elif combined_score >= 45:
+    elif combined_score >= 40:
         return "NEUTRAL"
-    elif combined_score >= 30:
+    elif combined_score >= 25:
         return "SELL"
     else:
         return "STRONG SELL"
+
+
+_ANALYST_SIGNAL_SCORE = {
+    "STRONG BUY": 90, "BUY": 78,
+    "NEUTRAL": 50, "No analyst rating": 50,
+    "SELL": 22, "STRONG SELL": 10,
+}
+_VALUATION_SCORE = {"Undervalued": 80, "Fair": 50, "Overvalued": 20}
+
+
+def _composite_signal(
+    combined_score: float,
+    valuation_verdict: str,
+    expert_signal: Optional[str],
+) -> str:
+    """Blend analyst consensus, ML+insider combined score, and valuation into one signal.
+
+    Weights adapt to data availability:
+      analyst + valuation : 35% analyst, 40% combined, 25% valuation
+      analyst only        : 50% analyst, 50% combined
+      valuation only      : 55% combined, 45% valuation
+      neither             : 100% combined
+    """
+    have_analyst = expert_signal and expert_signal in _ANALYST_SIGNAL_SCORE
+    have_valuation = valuation_verdict in _VALUATION_SCORE
+
+    if have_analyst and have_valuation:
+        score = (
+            0.35 * _ANALYST_SIGNAL_SCORE[expert_signal]
+            + 0.40 * combined_score
+            + 0.25 * _VALUATION_SCORE[valuation_verdict]
+        )
+    elif have_analyst:
+        score = 0.50 * _ANALYST_SIGNAL_SCORE[expert_signal] + 0.50 * combined_score
+    elif have_valuation:
+        score = 0.55 * combined_score + 0.45 * _VALUATION_SCORE[valuation_verdict]
+    else:
+        score = combined_score
+
+    return _classify_signal(score)
+
+
+_valuation_cache: Dict[str, Tuple[Any, float]] = {}
+_VALUATION_CACHE_TTL = 300.0
 
 
 def screen_single_stock(ticker: str, progress_callback=None) -> Optional[ScreenerResult]:
@@ -1883,21 +1963,29 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         fair_value: Optional[float] = None
         valuation_verdict = "N/A"
         if asset_type == "stock":
-            try:
-                val_result = run_valuation(ticker, info)
-                if val_result and val_result.composite_fair_value is not None:
-                    fair_value = val_result.composite_fair_value
-                    curr = val_result.current_price
-                    fv = val_result.composite_fair_value
-                    if curr > 0 and fv > 0:
-                        if curr < fv * 0.90:
-                            valuation_verdict = "Undervalued"
-                        elif curr > fv * 1.10:
-                            valuation_verdict = "Overvalued"
-                        else:
-                            valuation_verdict = "Fair"
-            except Exception as val_exc:
-                logger.debug("Screener valuation skip %s: %s", ticker, val_exc)
+            cache_key = ticker.strip().upper()
+            now_v = time.time()
+            cached = _valuation_cache.get(cache_key)
+            if cached and (now_v - cached[1]) < _VALUATION_CACHE_TTL:
+                val_result = cached[0]
+            else:
+                try:
+                    val_result = run_valuation(ticker, info)
+                    _valuation_cache[cache_key] = (val_result, now_v)
+                except Exception as val_exc:
+                    logger.debug("Screener valuation skip %s: %s", ticker, val_exc)
+                    val_result = None
+            if val_result and val_result.composite_fair_value is not None:
+                fair_value = val_result.composite_fair_value
+                curr = val_result.current_price
+                fv = val_result.composite_fair_value
+                if curr > 0 and fv > 0:
+                    if curr < fv * 0.90:
+                        valuation_verdict = "Undervalued"
+                    elif curr > fv * 1.10:
+                        valuation_verdict = "Overvalued"
+                    else:
+                        valuation_verdict = "Fair"
 
         # Short-term fair value (10-day average) for screener column + filter
         short_term_fv: Optional[float] = None
@@ -1909,11 +1997,11 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         elif st.get("verdict"):
             short_term_verdict = st["verdict"]  # e.g. "Need at least 10 days of data"
 
-        # Action signal = real analyst consensus only (Yahoo Finance); no app opinion
+        # Composite signal: blends analyst consensus, ML+insider score, and valuation
         expert_signal: Optional[str] = None
         if asset_type == "stock":
             expert_signal, _ = _get_data_fetcher().fetch_analyst_signal(ticker)
-        signal_display = expert_signal if expert_signal else "No analyst rating"
+        signal_display = _composite_signal(combined, valuation_verdict, expert_signal)
 
         return ScreenerResult(
             ticker=ticker,
@@ -1959,7 +2047,7 @@ def _filter_screener_results_by_action(results: list, action_tab: str) -> list:
     if action_tab == "Short":
         return [r for r in results if r.signal in ("SELL", "STRONG SELL")]
     if action_tab == "Mixed/Unknown":
-        return [r for r in results if r.signal in ("NEUTRAL", "No analyst rating")]
+        return [r for r in results if r.signal == "NEUTRAL"]
     return list(results)
 
 
@@ -2175,11 +2263,13 @@ def _filter_screener_results(results: list, filter_name: str) -> list:
 
 
 def _sort_short_term_momentum(results: list) -> list:
-    """Sort Short-term momentum results: rising frequency first, then undervalued, then by combined score."""
+    """Sort Short-term momentum results: signal group first (Buy→Mixed→Sell), then rising frequency, then undervalued, then by combined score."""
+    _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
     def key(r):
+        sg = _SG.get(getattr(r, "signal", "NEUTRAL"), 2)
         rising = 0 if (getattr(r, "volume_trend", "") or "").strip() == "Up" else 1
         und = 0 if (getattr(r, "valuation_verdict", "") or "").strip() == "Undervalued" else 1
-        return (rising, und, -getattr(r, "combined_score", 0))
+        return (sg, rising, und, -getattr(r, "combined_score", 0))
     return sorted(results, key=key)
 
 
@@ -3520,18 +3610,12 @@ class StockPredictorApp(tk.Tk):
         # ── Live tracking state ──────────────────────────────────────
         self._screener_running = False
         self._screener_stop_flag = False
-        self._screener_auto = False           # auto-refresh toggle
-        self._screener_timer_id = None        # after() id for auto-refresh
-        self._screener_interval = 5           # minutes between refreshes
+        self._last_screener_start = 0.0
         self._prev_screener = {}              # {ticker: ScreenerResult} from last scan
         self._screener_scan_count = 0         # how many scans completed
         self._current_universe = _load_index_universe()  # S&P 500 + Dow 30 + Nasdaq 100 at load
         self._live_results = []
         self._valuation_result = None   # latest ValuationResult
-
-        self._dash_auto = False               # dashboard auto-refresh toggle
-        self._dash_timer_id = None
-        self._dash_interval = 2               # minutes between dashboard refreshes
 
         # ── Second-by-second live price tracking ─────────────────────
         self._live_prices = {}                # {ticker: (price, change_pct, timestamp)}
@@ -3552,6 +3636,7 @@ class StockPredictorApp(tk.Tk):
         self._build_ui()
         self._start_clock()                   # start the live clock
         self._start_live_prices()             # start price polling thread
+        self.after(60_000, self._auto_refresh_tick)  # 1-minute master auto-refresh
         # Force window to front when run from background (e.g. terminal)
         self.after(100, self._bring_to_front)
         self.protocol("WM_DELETE_WINDOW", self._on_app_close)
@@ -3606,23 +3691,6 @@ class StockPredictorApp(tk.Tk):
             relief="flat", padx=16, pady=4, cursor="hand2",
             command=self._run_analysis)
         self._run_btn.pack(side="left", padx=(8, 0))
-
-        # Dashboard auto-refresh toggle
-        sep = tk.Frame(entry_frame, bg=BG_CARD_BORDER, width=1)
-        sep.pack(side="left", fill="y", padx=10, pady=4)
-        self._dash_auto_var = tk.BooleanVar(value=False)
-        self._dash_auto_cb = tk.Checkbutton(
-            entry_frame, text="Live", variable=self._dash_auto_var,
-            font=FONT_SM, bg=BG_CARD, fg=ACCENT, selectcolor=BG_SECTION,
-            activebackground=BG_CARD, activeforeground=ACCENT,
-            command=self._toggle_dash_auto)
-        self._dash_auto_cb.pack(side="left", padx=(0, 2))
-
-        self._dash_interval_var = tk.IntVar(value=2)
-        tk.Spinbox(entry_frame, from_=1, to=30, textvariable=self._dash_interval_var,
-                   width=3, font=FONT_SM, bg=BG_SECTION, fg=FG,
-                   buttonbackground=BG_CARD, relief="flat").pack(side="left")
-        tk.Label(entry_frame, text="min", font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left")
 
         # ── Status / progress ────────────────────────────────────────
         status_border = tk.Frame(self, bg=BG_CARD_BORDER)
@@ -4372,39 +4440,24 @@ class StockPredictorApp(tk.Tk):
                     command=(lambda u=art.url: webbrowser.open(u, new=2)))
                 link_btn.pack(anchor="e", pady=(2, 0))
 
-    # ── Dashboard auto-refresh ───────────────────────────────────────
-    def _toggle_dash_auto(self):
-        """Toggle automatic dashboard refresh on/off."""
-        self._dash_auto = self._dash_auto_var.get()
-        if self._dash_auto:
-            interval = self._dash_interval_var.get()
-            self._dash_interval = max(1, interval)
-            self._set_status(
-                f"Dashboard LIVE: auto-refreshing {self._ticker or 'N/A'} "
-                f"every {self._dash_interval} min")
-            self._schedule_dash_refresh()
-        else:
-            if self._dash_timer_id is not None:
-                self.after_cancel(self._dash_timer_id)
-                self._dash_timer_id = None
-            self._set_status("Dashboard auto-refresh stopped.")
+    # ── Master auto-refresh (every 60 seconds) ──────────────────────
+    def _auto_refresh_tick(self):
+        """Master 60-second auto-refresh for all live data."""
+        now = time.time()
+        dash_running = self._run_btn.cget("state") == "disabled"
 
-    def _schedule_dash_refresh(self):
-        """Schedule the next dashboard auto-refresh cycle."""
-        if not self._dash_auto:
-            return
-        ms = self._dash_interval_var.get() * 60 * 1000
-        self._dash_timer_id = self.after(ms, self._dash_auto_tick)
-
-    def _dash_auto_tick(self):
-        """Called by the timer — re-run analysis then schedule next tick."""
-        if not self._dash_auto:
-            return
-        ticker = self._ticker_var.get().strip().upper()
-        if ticker:
-            self._set_status(f"LIVE refresh: re-analyzing {ticker}...")
+        if getattr(self, "_ticker", None) and not dash_running and not self._screener_running:
             self._run_analysis()
-        self._schedule_dash_refresh()
+        elif (self._live_results
+              and not self._screener_running
+              and not dash_running
+              and (now - self._last_screener_start) > 120):
+            self._refresh_screener_results()
+
+        threading.Thread(target=self._news_feed_worker, daemon=True).start()
+        threading.Thread(target=self._market_sentiment_worker, daemon=True).start()
+
+        self.after(60_000, self._auto_refresh_tick)
 
     def _build_screener(self):
         """Build the Insider Screener tab — scans multiple stocks and ranks them."""
@@ -4585,22 +4638,6 @@ class StockPredictorApp(tk.Tk):
                 command=self._on_screener_sort_or_filter_change)
         self._screener_tf_btn["menu"] = self._screener_tf_menu
         self._screener_tf_btn.pack(side="left", padx=2)
-
-        # Auto-refresh toggle
-        self._screen_auto_var = tk.BooleanVar(value=False)
-        self._screen_auto_cb = tk.Checkbutton(
-            ctrl_opts, text="Auto-Refresh", variable=self._screen_auto_var,
-            font=FONT_SM, bg=BG_CARD, fg=ORANGE_C, selectcolor=BG_SECTION,
-            activebackground=BG_CARD, activeforeground=ORANGE_C,
-            command=self._toggle_screener_auto)
-        self._screen_auto_cb.pack(side="right", padx=(0, 4))
-
-        self._screen_interval_var = tk.IntVar(value=5)
-        tk.Label(ctrl_opts, text="min", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="right")
-        tk.Spinbox(ctrl_opts, from_=2, to=60, textvariable=self._screen_interval_var,
-                   width=3, font=FONT_SM, bg=BG_SECTION, fg=FG,
-                   buttonbackground=BG_CARD, relief="flat").pack(side="right")
-        tk.Label(ctrl_opts, text="Every", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="right", padx=(0, 4))
 
         # ── Progress / info card ─────────────────────────────────────
         _, info_card = _make_card(f, title=None, padx=12, pady=6,
@@ -4936,7 +4973,6 @@ class StockPredictorApp(tk.Tk):
         """Build Alerts tab: live Market-Moving News headlines feed."""
         f = self._tab_alerts
         self._news_feed_headlines: List[market_news.MarketHeadline] = []
-        self._news_feed_auto_refresh_id = None
 
         _, hdr = _make_card(f, title=None, border_color=ORANGE_C, padx=16, pady=10, margin_y=(8, 4))
         tk.Label(hdr, text="Market-Moving News", font=FONT_H2, bg=BG_CARD, fg=ORANGE_C).pack(side="left")
@@ -5089,13 +5125,6 @@ class StockPredictorApp(tk.Tk):
                     relief="flat", cursor="hand2", anchor="w",
                     command=(lambda u=url: webbrowser.open(u, new=2)))
                 link_btn.pack(anchor="w", pady=(6, 0))
-        # Schedule auto-refresh
-        if getattr(self, "_news_feed_auto_refresh_id", None):
-            self.after_cancel(self._news_feed_auto_refresh_id)
-        self._news_feed_auto_refresh_id = self.after(
-            market_news.NEWS_REFRESH_INTERVAL_SEC * 1000,
-            lambda: (threading.Thread(target=self._news_feed_worker, daemon=True).start()),
-        )
 
     def _refresh_news_feed(self):
         """Manually refresh the news feed."""
@@ -5201,6 +5230,17 @@ class StockPredictorApp(tk.Tk):
         except Exception:
             pass
 
+    # ── Incremental screener refresh (auto-refresh only) ───────────────
+    def _refresh_screener_results(self):
+        """Lightweight re-scan: only re-scan tickers from the last results."""
+        tickers = [r.ticker for r in self._live_results]
+        if not tickers:
+            return
+        self._screener_running = True
+        self._last_screener_start = time.time()
+        threading.Thread(
+            target=self._screener_worker, args=(tickers,), daemon=True).start()
+
     # ── Screener execution (live tracking) ─────────────────────────────
     def _run_screener(self):
         """Start the screener scan in a background thread.
@@ -5212,10 +5252,10 @@ class StockPredictorApp(tk.Tk):
 
         self._screener_running = True
         self._screener_stop_flag = False
-        self._screen_btn.config(state="disabled", text="Discovering...")
+        self._last_screener_start = time.time()
+        self._screen_btn.config(state="disabled", text="Loading...")
         self._screen_stop_btn.pack(side="right", padx=(0, 8))
-        self._screen_progress_label.config(
-            text="LIVE: Discovering assets (stocks, crypto, forex, commodities, ETFs, bonds, CDs + SEC)...")
+        self._screen_progress_label.config(text="Loading...")
 
         # Custom tickers get prepended; discovery adds all others
         custom_list = []
@@ -5230,13 +5270,13 @@ class StockPredictorApp(tk.Tk):
     def _screener_discover_and_scan(self, custom_list: list):
         """Background thread: use index universe (S&P 500 + Dow 30 + Nasdaq 100) or discover tickers, then scan."""
         def progress_cb(msg):
-            self.after(0, lambda m=msg: self._screen_progress_label.config(text=f"LIVE: {m}"))
+            self.after(0, lambda m=msg: self._screen_progress_label.config(text=f"{m}"))
 
         # When no custom tickers, use pre-loaded index universe (S&P 500 + Dow 30 + Nasdaq 100)
         if not custom_list and getattr(self, "_current_universe", None) and len(self._current_universe) > 0:
             discovered = list(self._current_universe)
             if progress_cb:
-                progress_cb(f"Using index universe: {len(discovered)} stocks (S&P 500 + Dow 30 + Nasdaq 100)")
+                progress_cb(f"Loading 0/{len(discovered)}  |  0 insider trading signals found")
         else:
             try:
                 discovered = discover_insider_tickers(
@@ -5260,9 +5300,8 @@ class StockPredictorApp(tk.Tk):
         total = len(universe)
         self.after(0, lambda tot=total:
                    self._screen_progress_label.config(
-                       text=f"LIVE: Discovered {tot} stocks with insider activity — "
-                            f"scanning all of them..."))
-        self.after(0, lambda: self._screen_btn.config(text="Scanning..."))
+                       text=f"Loading 0/{tot}  |  0 insider trading signals found"))
+        self.after(0, lambda: self._screen_btn.config(text="Loading..."))
 
         self._current_universe = universe
 
@@ -5274,46 +5313,13 @@ class StockPredictorApp(tk.Tk):
         self._screener_stop_flag = True
         self._screen_progress_label.config(text="Stopping after current stock...")
 
-    def _toggle_screener_auto(self):
-        """Toggle automatic screener refresh."""
-        self._screener_auto = self._screen_auto_var.get()
-        if self._screener_auto:
-            interval = self._screen_interval_var.get()
-            self._screener_interval = max(2, interval)
-            self._screen_progress_label.config(
-                text=f"Auto-refresh ON: will re-scan every {self._screener_interval} min")
-            if not self._screener_running:
-                self._schedule_screener_refresh()
-        else:
-            if self._screener_timer_id is not None:
-                self.after_cancel(self._screener_timer_id)
-                self._screener_timer_id = None
-            self._screen_progress_label.config(text="Auto-refresh OFF")
-
-    def _schedule_screener_refresh(self):
-        """Schedule the next screener auto-refresh."""
-        if not self._screener_auto:
-            return
-        ms = self._screen_interval_var.get() * 60 * 1000
-        self._screener_timer_id = self.after(ms, self._screener_auto_tick)
-
-    def _screener_auto_tick(self):
-        """Timer callback — re-run screener and schedule next."""
-        if not self._screener_auto:
-            return
-        if not self._screener_running:
-            self._screen_progress_label.config(text="Auto-refresh: starting new scan...")
-            self._run_screener()
-        # Schedule next regardless (if current is running it'll just skip)
-        self._schedule_screener_refresh()
-
     def _screener_worker(self, universe: list):
         """Background worker: scans stocks in parallel, then swaps table atomically."""
         results: List[ScreenerResult] = []
         total = len(universe)
         failed: List[str] = []
         start_time = time.time()
-        max_workers = min(4, total)
+        max_workers = min(8, total)
         results_lock = threading.Lock()
 
         def scan_one(ticker: str):
@@ -5341,25 +5347,23 @@ class StockPredictorApp(tk.Tk):
                         failed.append(ticker)
                 except Exception:
                     failed.append(ticker)
-                elapsed = time.time() - start_time
                 completed = sum(1 for f in futures if f.done())
-                rate = completed / max(elapsed, 0.1)
-                remaining = (total - completed) / max(rate, 0.01)
                 with results_lock:
-                    dc = len(results)
-                self.after(0, lambda c=completed, tot=total, rem=remaining, d=dc:
+                    total_flags = sum(r.flags for r in results)
+                self.after(0, lambda c=completed, tot=total, tf=total_flags:
                            self._screen_progress_label.config(
-                               text=f"LIVE: Scanning {c}/{tot}... "
-                                    f"({d} found | ~{int(rem/60)}m {int(rem%60)}s left)"))
+                               text=f"Loading {c}/{tot}  |  "
+                                    f"{tf} insider trading signals found"))
 
-        # Sort by current volume sort option, then store
+        # Sort: primary = signal group (Buy → Mixed → Sell), secondary = volume or score
+        _SIGNAL_GROUP_ORDER = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
         volume_sort = (self._screener_volume_sort_var.get() or "No filter").strip()
         if volume_sort == "No filter":
-            results.sort(key=lambda r: -r.combined_score)
+            results.sort(key=lambda r: (_SIGNAL_GROUP_ORDER.get(r.signal, 2), -r.combined_score))
         elif volume_sort == "Lowest to highest":
-            results.sort(key=lambda r: (r.trade_frequency_adv, -r.combined_score))
+            results.sort(key=lambda r: (_SIGNAL_GROUP_ORDER.get(r.signal, 2), r.trade_frequency_adv, -r.combined_score))
         else:
-            results.sort(key=lambda r: (-r.trade_frequency_adv, -r.combined_score))
+            results.sort(key=lambda r: (_SIGNAL_GROUP_ORDER.get(r.signal, 2), -r.trade_frequency_adv, -r.combined_score))
         self._live_results = results
 
         elapsed_total = time.time() - start_time
@@ -5439,15 +5443,15 @@ class StockPredictorApp(tk.Tk):
             self._screener_base_prices[r.ticker] = r.last_price
 
     def _sort_screener_by_volume(self, results: list) -> list:
-        """Sort results by volume: No filter (by score), Highest to lowest, or Lowest to highest (by volume number)."""
+        """Sort results: primary = signal group (Buy → Mixed → Sell), secondary = volume or score."""
+        _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
         mode = (getattr(self, "_screener_volume_sort_var", None) or tk.StringVar(value="No filter")).get()
         mode = (mode or "No filter").strip()
         if mode == "No filter":
-            return sorted(results, key=lambda r: -r.combined_score)
+            return sorted(results, key=lambda r: (_SG.get(r.signal, 2), -r.combined_score))
         if mode == "Lowest to highest":
-            return sorted(results, key=lambda r: (r.trade_frequency_adv, -r.combined_score))
-        # Highest to lowest (volume number)
-        return sorted(results, key=lambda r: (-r.trade_frequency_adv, -r.combined_score))
+            return sorted(results, key=lambda r: (_SG.get(r.signal, 2), r.trade_frequency_adv, -r.combined_score))
+        return sorted(results, key=lambda r: (_SG.get(r.signal, 2), -r.trade_frequency_adv, -r.combined_score))
 
     def _on_volume_sort_change(self):
         """User changed volume sort dropdown; re-sort and redraw table."""
@@ -5467,13 +5471,13 @@ class StockPredictorApp(tk.Tk):
             show_limit = 100
         show_limit = max(1, show_limit)
         sorted_results = self._sort_screener_by_volume(list(self._live_results))
-        # Apply price sort if set
+        _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
         price_sort = (getattr(self, "_screener_price_sort_var", None) or tk.StringVar(value="No filter")).get()
         price_sort = (price_sort or "No filter").strip()
         if price_sort == "Lowest to highest":
-            sorted_results = sorted(sorted_results, key=lambda r: r.last_price)
+            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), r.last_price))
         elif price_sort == "Highest to lowest":
-            sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
+            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), -r.last_price))
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
         if filter_name == "Short-term momentum":
@@ -5504,10 +5508,11 @@ class StockPredictorApp(tk.Tk):
         self._screen_stop_btn.pack_forget()
 
         timestamp = dt.datetime.now().strftime("%H:%M:%S")
+        total_flags = sum(r.flags for r in results)
         self._screen_progress_label.config(
-            text=f"LIVE: Scan #{self._screener_scan_count} complete at {timestamp} — "
-                 f"{len(results)} stocks | {int(elapsed)}s elapsed"
-                 f"{' | Auto-refresh ON' if self._screener_auto else ''}")
+            text=f"Loaded {len(results)} stocks  |  "
+                 f"{total_flags} insider trading signals found  |  "
+                 f"{int(elapsed)}s  |  {timestamp}")
 
         # Re-build table: sort by volume option, apply filter, then show first N stocks
         try:
@@ -5516,12 +5521,13 @@ class StockPredictorApp(tk.Tk):
             show_limit = 100
         show_limit = max(1, show_limit)
         sorted_results = self._sort_screener_by_volume(results)
+        _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
         price_sort = (getattr(self, "_screener_price_sort_var", None) or tk.StringVar(value="No filter")).get()
         price_sort = (price_sort or "No filter").strip()
         if price_sort == "Lowest to highest":
-            sorted_results = sorted(sorted_results, key=lambda r: r.last_price)
+            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), r.last_price))
         elif price_sort == "Highest to lowest":
-            sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
+            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), -r.last_price))
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
         if filter_name == "Short-term momentum":
@@ -5568,10 +5574,6 @@ class StockPredictorApp(tk.Tk):
         ]
         if filter_name == "Short-term momentum":
             lines.append("  Filter: Short-term momentum — Undervalued, high or rising trade frequency, analyst Buy/Strong Buy, generally bullish (ML/insider/returns) even if down lately. Candidates for short-term mean reversion.")
-        if self._screener_auto:
-            lines.append(
-                f"  Auto-refresh: every {self._screen_interval_var.get()} min "
-                f"(next scan at ~{(dt.datetime.now() + dt.timedelta(minutes=self._screen_interval_var.get())).strftime('%H:%M:%S')})")
         lines += [
             "",
             "  -- TOP PICKS (highest probability of upward movement) --",
@@ -5632,10 +5634,6 @@ class StockPredictorApp(tk.Tk):
         ]
         self._screen_detail.insert("1.0", "\n".join(lines))
 
-        # Schedule next auto-refresh if enabled
-        if self._screener_auto and self._screener_timer_id is None:
-            self._schedule_screener_refresh()
-
     # ── Single-stock analysis pipeline ───────────────────────────────
     def _run_analysis(self):
         ticker = self._ticker_var.get().strip().upper()
@@ -5683,29 +5681,40 @@ class StockPredictorApp(tk.Tk):
             feature_df = self._ml_pipeline.build_features(price_df, insider_df, target_horizon=horizon)
             self._feature_df = feature_df
 
-            self._set_status("Training ML models (RF, GBM, LR, Ensemble)...")
-            results, best_name, direction, confidence = self._ml_pipeline.train_and_predict(feature_df)
+            self._set_status("Training ML models + multi-horizon (parallel)...")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ml_ex:
+                fut_main = ml_ex.submit(self._ml_pipeline.train_and_predict, feature_df)
+                fut_multi = ml_ex.submit(
+                    self._ml_pipeline.multi_horizon_predict,
+                    price_df, insider_df,
+                    prebuilt_feature_df=feature_df, prebuilt_horizon=horizon)
+                results, best_name, direction, confidence = fut_main.result(timeout=120)
+                multi_horizon_preds = fut_multi.result(timeout=120)
             self._model_results = results
             confidence = float(confidence)
 
-            self._set_status("Training multi-horizon models (1W, 2W, 1M)...")
-            multi_horizon_preds = self._ml_pipeline.multi_horizon_predict(price_df, insider_df)
-
-            self._set_status(f"Fetching current news for {ticker}...")
-            try:
-                news_items = self._data_fetcher.fetch_news(ticker, info.get("name", ticker))
-            except Exception:
-                news_items = []
-            self._news_items = news_items
-
-            self._set_status(f"Running valuation analysis for {ticker}...")
-            # Pass last close so valuation always has a price even when Yahoo blocks (screener shows value; dashboard should too)
+            self._set_status(f"Fetching news & running valuation for {ticker}...")
             last_close = float(price_df["Close"].iloc[-1]) if price_df is not None and len(price_df) > 0 else None
-            try:
-                valuation = run_valuation(ticker, info, current_price_override=last_close)
-            except Exception as exc:
-                logger.warning("Valuation analysis failed: %s", exc)
-                valuation = None
+
+            def _fetch_news_task():
+                try:
+                    return self._data_fetcher.fetch_news(ticker, info.get("name", ticker))
+                except Exception:
+                    return []
+
+            def _run_valuation_task():
+                try:
+                    return run_valuation(ticker, info, current_price_override=last_close)
+                except Exception as exc:
+                    logger.warning("Valuation analysis failed: %s", exc)
+                    return None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as nv_ex:
+                fut_news = nv_ex.submit(_fetch_news_task)
+                fut_val = nv_ex.submit(_run_valuation_task)
+                news_items = fut_news.result(timeout=30)
+                valuation = fut_val.result(timeout=60)
+            self._news_items = news_items
 
             self.after(0, lambda: self._update_ui(
                 ticker, info, price_df, insider_df, feature_df,
@@ -6183,8 +6192,7 @@ class StockPredictorApp(tk.Tk):
 
         self._set_status(
             f"Analysis complete for {ticker}  |  "
-            f"Last updated: {dt.datetime.now().strftime('%H:%M:%S')}"
-            f"{'  |  Auto-refresh ON' if self._dash_auto else ''}")
+            f"Last updated: {dt.datetime.now().strftime('%H:%M:%S')}")
 
         # ── Switch to Dashboard so user sees the stock analysis page ──
         self._nb.select(3)  # 3 = Dashboard tab
