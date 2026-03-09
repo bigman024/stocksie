@@ -167,3 +167,13 @@ Open http://localhost:5173. Set `VITE_API_URL=http://127.0.0.1:8000` in `fronten
 3. **Build command:** `pip install -r requirements.txt`
 4. **Start command:** `uvicorn api:app --host 0.0.0.0 --port $PORT`
 5. Optional: use the repo’s `render.yaml` for blueprint deploy.
+
+---
+
+## Troubleshooting
+
+- **"Unexpected token '<'" or "Backend not reached (got HTML)"**  
+  The frontend is calling the wrong host. In **Netlify** → Site settings → Environment variables, set **VITE_API_URL** to your Render URL (e.g. `https://stock-predictor-1cxy.onrender.com`). Then trigger **Clear cache and deploy site** so the new value is baked into the build.
+
+- **lockdown-install.js, webcomponents-ce.js, mce-autosize-textarea already defined**  
+  These come from **browser extensions** or **Netlify’s deploy overlay**, not from this app. They’re safe to ignore. To avoid them, use an incognito window or disable the Netlify overlay in the Netlify dashboard.

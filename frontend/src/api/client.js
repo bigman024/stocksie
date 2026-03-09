@@ -52,9 +52,9 @@ export function subscribeScreenerStream(taskId, onEvent) {
   const es = new EventSource(u)
   es.onmessage = (e) => {
     try {
-      const raw = e.data
-      if (raw.trimStart().startsWith('<')) {
-        onEvent({ error: 'Backend returned HTML. Set VITE_API_URL to your Render API URL and redeploy.', status: 'done' })
+      const raw = typeof e.data === 'string' ? e.data : ''
+      if (!raw || raw.trimStart().startsWith('<')) {
+        onEvent({ error: BACKEND_MISCONFIG_MSG, status: 'done' })
         es.close()
         return
       }
@@ -62,7 +62,7 @@ export function subscribeScreenerStream(taskId, onEvent) {
       onEvent(data)
       if (data.status === 'done') es.close()
     } catch (err) {
-      onEvent({ error: err.message || 'Invalid stream response', status: 'done' })
+      onEvent({ error: BACKEND_MISCONFIG_MSG, status: 'done' })
       es.close()
     }
   }

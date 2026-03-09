@@ -4,6 +4,8 @@
   command = "npm run build"
   publish = "dist"
 
+# Required: set VITE_API_URL in Netlify UI (Site settings → Environment variables)
+# to your Render backend URL (e.g. https://stock-predictor-1cxy.onrender.com), then redeploy.
 [build.environment]
   NODE_VERSION = "18"
 
