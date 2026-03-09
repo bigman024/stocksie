@@ -1665,6 +1665,9 @@ class ScreenerResult:
     # Valuation (from run_valuation; N/A for non-equity)
     fair_value: Optional[float] = None     # composite fair value per share
     valuation_verdict: str = "N/A"         # "Undervalued" / "Fair" / "Overvalued" / "N/A"
+    # Short-term fair value = 10-day SMA of close (for screener column + filter)
+    short_term_fv: Optional[float] = None
+    short_term_verdict: str = "N/A"        # "Above short-term average" / "Near short-term average" / "Below short-term average"
     dividend_yield: float = 0.0            # trailing dividend yield % (for Dividend focused filter)
     asset_type: str = "stock"              # stock | crypto | forex | commodity | etf | bond | cd
     # Price returns % for performance filter (today = 1d, week = 5d, month = 21d, year = 252d)
@@ -1896,6 +1899,16 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             except Exception as val_exc:
                 logger.debug("Screener valuation skip %s: %s", ticker, val_exc)
 
+        # Short-term fair value (10-day average) for screener column + filter
+        short_term_fv: Optional[float] = None
+        short_term_verdict = "N/A"
+        st = _short_term_fair_value(price_df, window=10)
+        if st.get("ok"):
+            short_term_fv = st["short_term_fv"]
+            short_term_verdict = st["verdict"]  # Above / Near / Below short-term average
+        elif st.get("verdict"):
+            short_term_verdict = st["verdict"]  # e.g. "Need at least 10 days of data"
+
         # Action signal = real analyst consensus only (Yahoo Finance); no app opinion
         expert_signal: Optional[str] = None
         if asset_type == "stock":
@@ -1923,6 +1936,8 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             volume_trend=vol_metrics["trend"],
             fair_value=fair_value,
             valuation_verdict=valuation_verdict,
+            short_term_fv=short_term_fv,
+            short_term_verdict=short_term_verdict,
             dividend_yield=float(info.get("dividend_yield") or 0),
             asset_type=asset_type,
             return_1d_pct=return_1d_pct,
@@ -1978,6 +1993,21 @@ def _filter_screener_results_by_fair_value(results: list, fv_filter: str) -> lis
     if fv_filter == "Fair value only":
         return [r for r in results if (r.valuation_verdict or "").strip() == "Fair"]
     return list(results)
+
+
+def _filter_screener_results_by_short_term_fair_value(results: list, st_filter: str) -> list:
+    """Filter screener results by short-term (10d avg) verdict: No filter / Below 10d avg only / Near 10d avg only / Above 10d avg only."""
+    if not results or not st_filter or st_filter == "No filter":
+        return list(results)
+    st_filter = st_filter.strip()
+    want = {
+        "Below 10d avg only": "Below short-term average",
+        "Near 10d avg only": "Near short-term average",
+        "Above 10d avg only": "Above short-term average",
+    }.get(st_filter)
+    if want is None:
+        return list(results)
+    return [r for r in results if (getattr(r, "short_term_verdict", "") or "").strip() == want]
 
 
 # Neutral band for performance filter: within ±0.3% counts as neutral
@@ -4492,6 +4522,21 @@ class StockPredictorApp(tk.Tk):
         self._screener_fv_btn["menu"] = self._screener_fv_menu
         self._screener_fv_btn.pack(side="left", padx=2)
 
+        # Short-term fair value (10d avg) filter: No filter | Below 10d avg only | Near 10d avg only | Above 10d avg only
+        tk.Label(ctrl_opts, text="Short-term FV:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_short_term_fv_filter_var = tk.StringVar(value="No filter")
+        self._screener_st_fv_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_short_term_fv_filter_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_st_fv_menu = tk.Menu(self._screener_st_fv_btn, tearoff=0)
+        for opt in ("No filter", "Below 10d avg only", "Near 10d avg only", "Above 10d avg only"):
+            self._screener_st_fv_menu.add_radiobutton(
+                label=opt, variable=self._screener_short_term_fv_filter_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_st_fv_btn["menu"] = self._screener_st_fv_menu
+        self._screener_st_fv_btn.pack(side="left", padx=2)
+
         # Second row of filters (below Fair value): overflow filters go here so they wrap below instead of off-screen
         ctrl_opts2 = tk.Frame(ctrl, bg=BG_CARD)
         ctrl_opts2.pack(fill="x", pady=(4, 0))
@@ -4624,7 +4669,7 @@ class StockPredictorApp(tk.Tk):
         scr_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price", "Div Yield",
                     "Day %", "1w %", "1m %", "1y %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
                     "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Freq Δ",
-                    "Valuation", "Fair $", "Alerts", "Type")
+                    "Valuation", "Fair $", "10d", "ST Fair $", "Alerts", "Type")
         self._screen_tree = ttk.Treeview(tree_frame, columns=scr_cols,
                                           show="headings", height=20,
                                           style="Screener.Treeview")
@@ -4634,7 +4679,7 @@ class StockPredictorApp(tk.Tk):
             "Rank": 45, "Signal": 95, "Ticker": 65, "Company": 130, "Sector": 90,
             "Price": 80, "Div Yield": 58, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
             "Buys": 42, "Sells": 42, "Net": 42, "Key Insiders": 160, "Last Trade": 85,
-            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "Alerts": 45,
+            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "10d": 52, "ST Fair $": 72, "Alerts": 45,
             "Type": 72,
         }
         for c in scr_cols:
@@ -5367,6 +5412,9 @@ class StockPredictorApp(tk.Tk):
             vol_trend_str = {"Up": "▲▲", "Down": "▼▼", "Flat": "──"}.get(r.volume_trend, "—")
             val_str = r.valuation_verdict if r.valuation_verdict else "N/A"
             fair_str = f"${r.fair_value:,.2f}" if r.fair_value is not None else "—"
+            st_verdict = getattr(r, "short_term_verdict", "") or "N/A"
+            st_verdict_display = {"Below short-term average": "Below", "Near short-term average": "Near", "Above short-term average": "Above"}.get(st_verdict.strip(), st_verdict[:8] if len(st_verdict) > 8 else st_verdict)
+            st_fair_str = f"${r.short_term_fv:,.2f}" if getattr(r, "short_term_fv", None) is not None else "—"
             div_y = getattr(r, "dividend_yield", 0) or 0
             try:
                 div_pct = float(div_y)
@@ -5386,7 +5434,7 @@ class StockPredictorApp(tk.Tk):
                 f"{r.ml_bullish_pct:.0f}", r.total_buys, r.total_sells,
                 f"{'+' if r.net_insider >= 0 else ''}{r.net_insider}", r.notable_insiders[:25],
                 r.most_recent_trade, f"{sign}{r.price_change_since:.1f}%", vol_str, vol_trend_str,
-                val_str, fair_str, r.flags if r.flags > 0 else "-", asset_type_display,
+                val_str, fair_str, st_verdict_display, st_fair_str, r.flags if r.flags > 0 else "-", asset_type_display,
             ), tags=tags)
             self._screener_base_prices[r.ticker] = r.last_price
 
@@ -5436,6 +5484,8 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
         fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
+        st_fv_filter = (getattr(self, "_screener_short_term_fv_filter_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter or "No filter")
         perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
         tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
@@ -5482,6 +5532,8 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
         fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
+        st_fv_filter = (getattr(self, "_screener_short_term_fv_filter_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter or "No filter")
         perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
         tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
@@ -5542,9 +5594,13 @@ class StockPredictorApp(tk.Tk):
             )
             if r.notable_insiders and r.notable_insiders != "Various insiders":
                 lines.append(f"       Key insiders: {r.notable_insiders}")
+            fv_str = f"${r.fair_value:,.2f}" if getattr(r, "fair_value", None) is not None else "—"
+            st_fv_str = f"${r.short_term_fv:,.2f}" if getattr(r, "short_term_fv", None) is not None else "—"
+            st_verdict = (getattr(r, "short_term_verdict", "") or "N/A").replace(" short-term average", "")
             lines.append(f"       Last trade: {r.most_recent_trade}  |  "
                          f"Price since buy: {r.price_change_since:+.1f}%  |  "
                          f"Alerts: {r.flags}")
+            lines.append(f"       Fair value: {fv_str}  |  Short-term (10d): {st_fv_str}  ({st_verdict})")
             lines.append("")
 
         if len(sorted_results) > 10:
