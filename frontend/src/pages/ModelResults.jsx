@@ -46,6 +46,9 @@ export default function ModelResults() {
         </button>
       </div>
       {error && <p className="text-red-400 mb-4">{error}</p>}
+      {!data && !loading && !error && (
+        <p className="text-slate-500 mb-4">Enter a ticker and click Analyze to see ML model metrics and feature importance.</p>
+      )}
       {data && (
         <div className="space-y-6">
           <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">

@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { Link } from 'react-router-dom'
 import { startScreener, getScreenerResults, subscribeScreenerStream } from '../api/client'
 import StockTable from '../components/StockTable'
 import SignalBadge from '../components/SignalBadge'
@@ -14,42 +15,55 @@ export default function Screener() {
   const [actionFilter, setActionFilter] = useState('All')
   const [volumeSort, setVolumeSort] = useState('No filter')
   const [priceSort, setPriceSort] = useState('No filter')
-  const [sortKey, setSortKey] = useState('combined_score')
-  const [sortDir, setSortDir] = useState('desc')
+  const [error, setError] = useState('')
+  const unsubRef = useRef(null)
 
   const loadCached = useCallback(async () => {
     try {
+      setError('')
       const { results: r } = await getScreenerResults()
-      if (r?.length) setResults(r)
-    } catch (_) {}
+      if (r && r.length) setResults(r)
+    } catch (e) {
+      setError(e.message || 'Could not load cached results')
+    }
   }, [])
 
   useEffect(() => {
     loadCached()
     const id = setInterval(loadCached, 60_000)
-    return () => clearInterval(id)
+    return () => {
+      clearInterval(id)
+      if (unsubRef.current) unsubRef.current()
+    }
   }, [loadCached])
 
   const runScan = async () => {
     setLoading(true)
+    setError('')
     setProgress('Starting scan...')
     setStreamStatus('running')
     try {
       const { task_id } = await startScreener()
-      const unsub = subscribeScreenerStream(task_id, (data) => {
+      unsubRef.current = subscribeScreenerStream(task_id, (data) => {
         setProgress(data.progress || '')
+        if (data.error) {
+          setError(data.error)
+          setLoading(false)
+          setStreamStatus('')
+          return
+        }
         if (data.status === 'done') {
           setStreamStatus('done')
           setLoading(false)
           setResults(data.results || [])
+          if (unsubRef.current) unsubRef.current()
         }
       })
-      return () => unsub()
     } catch (e) {
+      setError(e.message || 'Scan failed')
       setLoading(false)
       setStreamStatus('')
       setProgress('')
-      console.error(e)
     }
   }
 
@@ -70,14 +84,17 @@ export default function Screener() {
   if (priceSort === 'Highest first') filtered.sort((a, b) => (b.last_price || 0) - (a.last_price || 0))
 
   const columns = [
-    { key: 'ticker', label: 'Ticker', render: (r) => <span className="font-medium">{r.ticker}</span> },
-    { key: 'company_name', label: 'Company', render: (r) => (r.company_name || '').slice(0, 25) },
+    { key: 'ticker', label: 'Ticker', render: (r) => <Link to={`/dashboard?ticker=${encodeURIComponent(r.ticker || '')}`} className="font-medium text-accent hover:underline">{r.ticker}</Link> },
+    { key: 'company_name', label: 'Company', render: (r) => (r.company_name || '').slice(0, 28) },
     { key: 'signal', label: 'Signal', render: (r) => <SignalBadge signal={r.signal} /> },
     { key: 'last_price', label: 'Price', render: (r) => (r.last_price != null ? `$${Number(r.last_price).toFixed(2)}` : '—') },
     { key: 'combined_score', label: 'Score', render: (r) => (r.combined_score != null ? Number(r.combined_score).toFixed(1) : '—') },
     { key: 'valuation_verdict', label: 'Valuation', render: (r) => r.valuation_verdict || 'N/A' },
-    { key: 'sector', label: 'Sector', render: (r) => (r.sector || 'N/A').slice(0, 12) },
+    { key: 'net_insider', label: 'Net insider', render: (r) => (r.net_insider != null ? (r.net_insider >= 0 ? `+${r.net_insider}` : String(r.net_insider)) : '—') },
+    { key: 'sector', label: 'Sector', render: (r) => (r.sector || 'N/A').slice(0, 14) },
   ]
+
+  const showEmpty = !loading && results.length === 0 && !progress
 
   return (
     <div>
@@ -121,9 +138,18 @@ export default function Screener() {
           <option value="Lowest first">Price: Lowest first</option>
           <option value="Highest first">Price: Highest first</option>
         </select>
+        {results.length > 0 && (
+          <span className="text-slate-400 text-sm">
+            {filtered.length} of {results.length} stocks
+          </span>
+        )}
       </div>
+      {error && <p className="text-red-400 mb-2">{error}</p>}
       {loading && <LoadingBar progress={progress} status={streamStatus === 'running' ? 'Scanning...' : 'Done'} />}
-      <StockTable rows={filtered} columns={columns} loading={!loading && results.length === 0 && !progress} />
+      {showEmpty && (
+        <p className="text-slate-500 mb-4">No results yet. Click &quot;Run scan&quot; to scan the index (this may take a few minutes).</p>
+      )}
+      <StockTable rows={filtered} columns={columns} loading={false} />
     </div>
   )
 }

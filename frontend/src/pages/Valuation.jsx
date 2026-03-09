@@ -42,6 +42,9 @@ export default function Valuation() {
         </button>
       </div>
       {error && <p className="text-red-400 mb-4">{error}</p>}
+      {!data && !loading && !error && (
+        <p className="text-slate-500 mb-4">Enter a ticker to see 5-method valuation (P/E, PEG, P/B, DCF, Graham).</p>
+      )}
       {data && (
         <div className="space-y-6">
           <div className={`rounded-lg border-2 p-4 ${
@@ -55,6 +58,7 @@ export default function Valuation() {
             {data.composite_premium_pct != null && (
               <p className="text-slate-400 text-sm">Premium: {data.composite_premium_pct > 0 ? '+' : ''}{data.composite_premium_pct.toFixed(1)}%</p>
             )}
+            {data.composite_confidence && <p className="text-slate-500 text-xs mt-1">Confidence: {data.composite_confidence}</p>}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {methods.map((m, i) => (

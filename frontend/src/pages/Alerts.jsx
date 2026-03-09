@@ -43,13 +43,14 @@ export default function Alerts() {
                 {a.level}
               </span>
               <span className={`px-2 py-0.5 rounded text-xs font-medium ${
-                a.suggested_action === 'BUY' ? 'bg-green-600' : a.suggested_action === 'SHORT' ? 'bg-red-600' : 'bg-slate-600'
+                a.suggested_action === 'BUY' ? 'bg-green-600' : a.suggested_action === 'SHORT' ? 'bg-red-600' : a.suggested_action === 'WATCH' ? 'bg-blue-600' : 'bg-slate-600'
               }`}>
-                {a.suggested_action}
+                {a.suggested_action || '—'}
               </span>
             </div>
-            <h4 className="text-white font-medium">{a.title}</h4>
+            <h4 className="text-white font-medium">{a.full_summary || a.title}</h4>
             <p className="text-slate-400 text-sm mt-1">{a.reason} · {a.scope_name}</p>
+            {a.body && <p className="text-slate-500 text-xs mt-1">{a.body.slice(0, 200)}{a.body.length > 200 ? '…' : ''}</p>}
             {a.article_url && (
               <a href={a.article_url} target="_blank" rel="noopener noreferrer" className="text-accent text-sm mt-2 inline-block">Read more</a>
             )}

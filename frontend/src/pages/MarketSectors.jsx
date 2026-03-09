@@ -6,21 +6,30 @@ export default function MarketSectors() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
-  useEffect(() => {
+  const load = () => {
+    setLoading(true)
+    setError('')
     getMarket()
       .then(setData)
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false))
+  }
+
+  useEffect(() => {
+    load()
   }, [])
 
-  if (loading) return <div className="text-slate-400">Loading market data...</div>
-  if (error) return <p className="text-red-400">{error}</p>
+  if (loading && !data) return <div className="text-slate-400">Loading market data...</div>
+  if (error && !data) return <p className="text-red-400">{error}</p>
   if (!data) return null
 
   const { stock, bond, sectors } = data
   return (
     <div>
-      <h2 className="text-2xl font-bold text-white mb-4">Market & Sectors</h2>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-2xl font-bold text-white">Market & Sectors</h2>
+        <button type="button" onClick={load} disabled={loading} className="px-4 py-2 bg-accent text-white rounded text-sm disabled:opacity-50">Refresh</button>
+      </div>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
         <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
           <h3 className="text-slate-400 text-sm">Stocks</h3>

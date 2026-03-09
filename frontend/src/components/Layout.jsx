@@ -5,6 +5,7 @@ const nav = [
   { to: '/dashboard', label: 'Dashboard' },
   { to: '/market', label: 'Market & Sectors' },
   { to: '/alerts', label: 'Alerts' },
+  { to: '/news', label: 'News' },
   { to: '/insider', label: 'Insider Intel' },
   { to: '/model', label: 'Model Results' },
   { to: '/valuation', label: 'Valuation' },
