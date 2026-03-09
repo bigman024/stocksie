@@ -64,6 +64,10 @@ from valuation_engine import (
     generate_valuation_report,
     ValuationResult,
 )
+# ── Market-moving news feed (Alerts tab) ─────────────────────────────
+import market_news
+# ── Buy & Sell Targets (technical levels) ─────────────────────────────
+import buy_sell_targets
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -1582,90 +1586,32 @@ def _compute_trade_frequency(price_df: pd.DataFrame) -> dict:
     return out
 
 
-def _suggest_buy_sell_prices(
-    price_df: pd.DataFrame,
-    insider_df: pd.DataFrame,
-    vol_metrics: dict,
-    net_insider: int = 0,
-) -> dict:
+def _short_term_fair_value(price_df: pd.DataFrame, window: int = 10) -> dict:
     """
-    Suggest buy and sell price levels based on frequency trends and buyer/seller patterns.
-    Returns dict: suggested_buy, suggested_sell, reasoning (all optional).
+    Short-term fair value = N-day simple moving average of close.
+    Returns dict: short_term_fv, premium_pct, verdict, ok (bool).
+    Verdict: >+3% Above short-term average, -3% to +3% Near, <-3% Below.
     """
-    out = {"suggested_buy": None, "suggested_sell": None, "reasoning": ""}
+    out = {"short_term_fv": None, "premium_pct": None, "verdict": "", "ok": False}
     if price_df is None or price_df.empty or "Close" not in price_df.columns:
         return out
     closes = price_df["Close"].dropna()
-    if len(closes) < 10:
+    if len(closes) < window:
+        out["verdict"] = f"Need at least {window} days of data (have {len(closes)})"
         return out
+    sma = float(closes.tail(window).mean())
     current = float(closes.iloc[-1])
-    # Recent range: 20-day and 60-day
-    lookback_20 = min(20, len(closes))
-    lookback_60 = min(60, len(closes))
-    low_20 = float(closes.iloc[-lookback_20:].min())
-    high_20 = float(closes.iloc[-lookback_20:].max())
-    low_60 = float(closes.iloc[-lookback_60:].min())
-    high_60 = float(closes.iloc[-lookback_60:].max())
-    # Percentiles for support/resistance
-    p15 = float(np.percentile(closes.iloc[-lookback_20:], 15))
-    p85 = float(np.percentile(closes.iloc[-lookback_20:], 85))
-    # Insider average buy/sell price (from value/shares if available)
-    avg_buy_price = None
-    avg_sell_price = None
-    if insider_df is not None and not insider_df.empty:
-        for col in ("value", "shares", "transaction_type"):
-            if col not in insider_df.columns:
-                break
-        else:
-            insider = insider_df.copy()
-            insider["date"] = pd.to_datetime(insider["date"], errors="coerce")
-            insider = insider.dropna(subset=["date"])
-            txt = insider["transaction_type"].astype(str).str.lower()
-            buys = insider[txt.str.contains("purchase|buy|acquisition|award", regex=True, na=False)]
-            sells = insider[txt.str.contains("sale|sell|dispos", regex=True, na=False)]
-            for side, df_side in (("buy", buys), ("sell", sells)):
-                if df_side.empty:
-                    continue
-                val = pd.to_numeric(df_side["value"], errors="coerce").replace(0, np.nan)
-                sh = pd.to_numeric(df_side["shares"], errors="coerce").replace(0, np.nan)
-                price_per_share = val / sh
-                price_per_share = price_per_share.dropna()
-                if not price_per_share.empty:
-                    avg = float(price_per_share.mean())
-                    if side == "buy":
-                        avg_buy_price = avg
-                    else:
-                        avg_sell_price = avg
-    trend = (vol_metrics.get("trend") or "—").strip()
-    # Build suggested buy: prefer support zone (recent low / p15) and insider buy cluster
-    buy_candidates = [low_20, p15]
-    if avg_buy_price is not None and low_60 <= avg_buy_price <= high_60:
-        buy_candidates.append(avg_buy_price)
-    suggested_buy = round(min(buy_candidates), 2) if buy_candidates else round(low_20, 2)
-    # Suggested sell: resistance (recent high / p85) and insider sell cluster
-    sell_candidates = [high_20, p85]
-    if avg_sell_price is not None and low_60 <= avg_sell_price <= high_60 * 1.2:
-        sell_candidates.append(avg_sell_price)
-    suggested_sell = max(sell_candidates) if sell_candidates else high_20
-    suggested_sell = round(suggested_sell, 2)
-    # Reasoning
-    parts = []
-    if trend == "Up":
-        parts.append("Trade frequency trend is up")
-    elif trend == "Down":
-        parts.append("Trade frequency trend is down")
-    if net_insider > 0:
-        parts.append("net insider buying")
-    elif net_insider < 0:
-        parts.append("net insider selling")
-    if avg_buy_price is not None:
-        parts.append(f"insider buy avg ${avg_buy_price:,.2f}")
-    if avg_sell_price is not None:
-        parts.append(f"insider sell avg ${avg_sell_price:,.2f}")
-    parts.append(f"20d range ${low_20:,.2f}–${high_20:,.2f}")
-    out["suggested_buy"] = suggested_buy
-    out["suggested_sell"] = suggested_sell
-    out["reasoning"] = "; ".join(parts) if parts else "Based on recent price range."
+    premium_pct = (current / sma - 1) * 100
+    if premium_pct > 3:
+        verdict = "Above short-term average"
+    elif premium_pct >= -3:
+        verdict = "Near short-term average"
+    else:
+        verdict = "Below short-term average"
+    out["short_term_fv"] = round(sma, 2)
+    out["premium_pct"] = round(premium_pct, 1)
+    out["verdict"] = verdict
+    out["ok"] = True
     return out
 
 
@@ -3758,23 +3704,26 @@ class StockPredictorApp(tk.Tk):
             fv_card, text="",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
         self._fair_value_detail.pack(anchor="w", pady=(4, 0))
-
-        # ── Suggested Buy / Sell (frequency + insider patterns) ───────
-        _, buy_sell_card = _make_card(f, title="Suggested Buy / Sell",
-                                       border_color=GREEN_C, padx=16, pady=10,
-                                       margin_x=16, margin_y=(2, 4))
-        self._buy_price_label = tk.Label(
-            buy_sell_card, text="Buy: —",
-            font=("Segoe UI", 13, "bold"), bg=BG_CARD, fg=GREEN_C)
-        self._buy_price_label.pack(anchor="w")
-        self._sell_price_label = tk.Label(
-            buy_sell_card, text="Sell: —",
-            font=("Segoe UI", 13, "bold"), bg=BG_CARD, fg=RED_C)
-        self._sell_price_label.pack(anchor="w", pady=(2, 0))
-        self._buy_sell_reason_label = tk.Label(
-            buy_sell_card, text="",
+        # Short-term fair value (10-day average) — packed when we have price data
+        self._short_term_fv_frame = tk.Frame(fv_card, bg=BG_CARD)
+        self._short_term_fv_label = tk.Label(
+            self._short_term_fv_frame, text="",
+            font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=DIM)
+        self._short_term_fv_label.pack(anchor="w")
+        self._short_term_fv_detail = tk.Label(
+            self._short_term_fv_frame, text="",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
-        self._buy_sell_reason_label.pack(anchor="w", pady=(4, 0))
+        self._short_term_fv_detail.pack(anchor="w", pady=(2, 0))
+
+        # ── Buy & Sell Targets (technical entry/exit levels) ──────────
+        _, buy_sell_card = _make_card(f, title=None, border_color=GREEN_C, padx=16, pady=10,
+                                       margin_x=16, margin_y=(2, 4))
+        self._buy_sell_targets_inner = tk.Frame(buy_sell_card, bg=BG_CARD)
+        self._buy_sell_targets_inner.pack(fill="x")
+        tk.Label(
+            self._buy_sell_targets_inner, text="Run analysis to see buy & sell targets.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800,
+        ).pack(anchor="w")
 
         # ── NEWS SENTIMENT (Bullish / Bearish / Neutral) ─────────────
         _, news_stance_card = _make_card(f, title="News Sentiment",
@@ -3844,6 +3793,17 @@ class StockPredictorApp(tk.Tk):
             relief="flat", padx=10, pady=1, cursor="hand2",
             command=lambda: self._jump_to_tab(4))
         self._why_btn.pack(side="right", padx=(0, 8))
+
+        # ── News Affecting [TICKER] (relevance + why-it-affects only) ───
+        _, mi_card = _make_card(f, title=None, border_color=ORANGE_C, padx=16, pady=10,
+                                 margin_x=16, margin_y=(2, 4))
+        self._dash_market_intel_inner = tk.Frame(mi_card, bg=BG_CARD)
+        self._dash_market_intel_inner.pack(fill="x")
+        tk.Label(
+            self._dash_market_intel_inner,
+            text="Run analysis on a stock to see news affecting that asset.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+        ).pack(anchor="w")
 
         # ── QUICK STATS ROW ──────────────────────────────────────────
         _, stats_card = _make_card(f, title="Quick Stats", padx=12, pady=10,
@@ -4304,6 +4264,175 @@ class StockPredictorApp(tk.Tk):
         self._tape_time_label.config(
             text=f"{live_count}/{n} live  {dt.datetime.now().strftime('%H:%M:%S')}",
             fg=ACCENT if live_count == n else DIM)
+
+    # ── Buy & Sell Targets paint ────────────────────────────────────────
+    def _paint_buy_sell_targets(self, targets: buy_sell_targets.BuySellTargets):
+        """Paint the Buy & Sell Targets card from computed targets."""
+        inner = getattr(self, "_buy_sell_targets_inner", None)
+        if not inner:
+            return
+        for w in inner.winfo_children():
+            w.destroy()
+        ticker_display = (targets.ticker or "").strip().upper() or "—"
+        if not targets.ok:
+            tk.Label(
+                inner, text=f"🎯 Buy & Sell Targets — {ticker_display}",
+                font=FONT_H2, bg=BG_CARD, fg=GREEN_C,
+            ).pack(anchor="w")
+            tk.Label(
+                inner, text=targets.insufficient_reason,
+                font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left",
+            ).pack(anchor="w", pady=(8, 0))
+            return
+        # Header
+        tk.Label(
+            inner, text=f"🎯 Buy & Sell Targets — {ticker_display}",
+            font=FONT_H2, bg=BG_CARD, fg=GREEN_C,
+        ).pack(anchor="w")
+        tk.Label(inner, text="", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w", pady=(2, 0))
+        entry_mid = targets.entry_midpoint or targets.current_price
+        current = targets.current_price
+        def _pct_gain(price: float) -> str:
+            if not entry_mid or entry_mid <= 0:
+                return ""
+            pct = (price / entry_mid - 1) * 100
+            sign = "+" if pct >= 0 else ""
+            return f"  ({sign}{pct:.1f}%)"
+        def _pct_loss(price: float) -> str:
+            if not entry_mid or entry_mid <= 0:
+                return ""
+            pct = (price / entry_mid - 1) * 100
+            return f"  ({pct:.1f}%)"
+        # Entry points (green)
+        tk.Label(inner, text="ENTRY POINTS", font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=DIM).pack(anchor="w", pady=(6, 4))
+        strong_here = targets.strong_buy_zone and targets.strong_buy_zone[0] <= current <= targets.strong_buy_zone[1]
+        row1 = tk.Frame(inner, bg=BG_CARD)
+        row1.pack(fill="x")
+        tk.Label(row1, text="● Strong Buy   ", font=FONT_SM, bg=BG_CARD, fg="#00a884").pack(side="left")
+        tk.Label(row1, text=f"${targets.strong_buy_zone[0]:,.2f} – ${targets.strong_buy_zone[1]:,.2f}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left")
+        if strong_here:
+            tk.Label(row1, text="  ← You are here", font=FONT_SM, bg=BG_CARD, fg=ACCENT).pack(side="left")
+        mod_here = targets.moderate_buy_zone and targets.moderate_buy_zone[0] <= current <= targets.moderate_buy_zone[1]
+        row2 = tk.Frame(inner, bg=BG_CARD)
+        row2.pack(fill="x")
+        tk.Label(row2, text="● Moderate Buy ", font=FONT_SM, bg=BG_CARD, fg=GREEN_C).pack(side="left")
+        tk.Label(row2, text=f"${targets.moderate_buy_zone[0]:,.2f} – ${targets.moderate_buy_zone[1]:,.2f}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left")
+        if mod_here:
+            tk.Label(row2, text="  ← You are here", font=FONT_SM, bg=BG_CARD, fg=ACCENT).pack(side="left")
+        opp_here = targets.opportunistic_buy_zone and targets.opportunistic_buy_zone[0] <= current <= targets.opportunistic_buy_zone[1]
+        row3 = tk.Frame(inner, bg=BG_CARD)
+        row3.pack(fill="x")
+        tk.Label(row3, text="● Opportunistic", font=FONT_SM, bg=BG_CARD, fg="#00d4aa").pack(side="left")
+        tk.Label(row3, text=f"${targets.opportunistic_buy_zone[0]:,.2f} – ${targets.opportunistic_buy_zone[1]:,.2f}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left")
+        if opp_here:
+            tk.Label(row3, text="  ← You are here", font=FONT_SM, bg=BG_CARD, fg=ACCENT).pack(side="left")
+        # Exit points (blue)
+        tk.Label(inner, text="EXIT POINTS", font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=DIM).pack(anchor="w", pady=(10, 4))
+        for i, (label, price) in enumerate([
+            ("● Take Profit 1  ", targets.take_profit_1),
+            ("● Take Profit 2  ", targets.take_profit_2),
+            ("● Take Profit 3  ", targets.take_profit_3),
+        ]):
+            if price is not None:
+                r = tk.Frame(inner, bg=BG_CARD)
+                r.pack(fill="x")
+                tk.Label(r, text=label, font=FONT_SM, bg=BG_CARD, fg=BLUE_C).pack(side="left")
+                tk.Label(r, text=f"${price:,.2f}{_pct_gain(price)}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left")
+        # Stop loss (red)
+        tk.Label(inner, text="STOP LOSS", font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=DIM).pack(anchor="w", pady=(10, 4))
+        if targets.stop_loss is not None:
+            r = tk.Frame(inner, bg=BG_CARD)
+            r.pack(fill="x")
+            tk.Label(r, text=f"${targets.stop_loss:,.2f}{_pct_loss(targets.stop_loss)}", font=FONT_SM, bg=BG_CARD, fg=RED_C).pack(side="left")
+        # Current position context
+        tk.Label(inner, text=f"📍 {targets.current_position_context}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(anchor="w", pady=(10, 0))
+
+    # ── Dashboard: News Affecting [TICKER] (relevance + why-it-affects) ───
+    def _request_dashboard_market_intel(self, ticker: str, sector: str, company_name: str):
+        """Show loading skeletons, then fetch articles for this asset and paint."""
+        inner = getattr(self, "_dash_market_intel_inner", None)
+        if not inner:
+            return
+        for w in inner.winfo_children():
+            w.destroy()
+        # Loading: 2–3 skeleton article cards (no section header until content ready)
+        for _ in range(3):
+            _, skel = _make_card(inner, title=None, padx=12, pady=10, margin_x=0, margin_y=(6, 6))
+            tk.Label(skel, text="Loading...", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+            tk.Label(skel, text="", font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=820).pack(anchor="w", pady=(2, 0))
+        def _worker():
+            try:
+                articles = market_news.get_articles_for_asset(ticker, sector, company_name)
+                self.after(0, lambda: self._paint_dashboard_market_intel(articles, ticker))
+            except Exception as exc:
+                logger.warning("News affecting asset fetch failed: %s", exc)
+                self.after(0, lambda: self._paint_dashboard_market_intel(None, ticker))
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _paint_dashboard_market_intel(self, articles: Optional[List[market_news.AssetArticle]], ticker: str):
+        """Paint News Affecting [TICKER]: header + article cards or empty/error state."""
+        inner = getattr(self, "_dash_market_intel_inner", None)
+        if not inner:
+            return
+        for w in inner.winfo_children():
+            w.destroy()
+        ticker_display = (ticker or "this stock").strip().upper()
+
+        if articles is None:
+            tk.Label(
+                inner,
+                text="News API not configured or unavailable. Set NEWS_API_KEY to see articles affecting this stock.",
+                font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+            ).pack(anchor="w")
+            return
+
+        # Section header (only when content or empty state is ready)
+        tk.Label(
+            inner, text=f"\U0001f4f0 News Affecting {ticker_display}",
+            font=FONT_H2, bg=BG_CARD, fg=ORANGE_C,
+        ).pack(anchor="w")
+        tk.Label(
+            inner, text="Articles currently moving or influencing this stock",
+            font=FONT_SM, bg=BG_CARD, fg=DIM,
+        ).pack(anchor="w", pady=(2, 10))
+
+        if not articles:
+            tk.Label(
+                inner,
+                text=f"No market-moving news found for {ticker_display} right now. Check back soon or view all market news in the Alerts tab.",
+                font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+            ).pack(anchor="w", pady=(0, 6))
+            btn = tk.Button(
+                inner, text="View all market news (Alerts tab) →", font=FONT_SM, bg=BG_CARD, fg=ACCENT,
+                relief="flat", cursor="hand2", anchor="w",
+                command=lambda: self._jump_to_tab(2))
+            btn.pack(anchor="w", pady=(4, 0))
+            return
+
+        for art in articles:
+            _, scard = _make_card(inner, title=None, padx=12, pady=10, margin_x=0, margin_y=(6, 6))
+            tk.Label(
+                scard, text=f"{art.source}  ·  {art.time_ago}",
+                font=FONT_SM, bg=BG_CARD, fg=DIM,
+            ).pack(anchor="w")
+            tk.Label(
+                scard, text=art.headline,
+                font=("Segoe UI", 11, "bold"), bg=BG_CARD, fg=FG, wraplength=820, justify="left",
+            ).pack(anchor="w", pady=(6, 4))
+            tk.Label(
+                scard, text=f"Why this affects {ticker_display}:",
+                font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=DIM,
+            ).pack(anchor="w", pady=(2, 2))
+            tk.Label(
+                scard, text=art.why_affects,
+                font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=820, justify="left",
+            ).pack(anchor="w", pady=(0, 6))
+            if art.url:
+                link_btn = tk.Button(
+                    scard, text="Read Full Article →", font=FONT_SM, bg=BG_CARD, fg=ACCENT,
+                    relief="flat", cursor="hand2", anchor="w",
+                    command=(lambda u=art.url: webbrowser.open(u, new=2)))
+                link_btn.pack(anchor="e", pady=(2, 0))
 
     # ── Dashboard auto-refresh ───────────────────────────────────────
     def _toggle_dash_auto(self):
@@ -4860,225 +4989,193 @@ class StockPredictorApp(tk.Tk):
             self._sector_tree.insert("", "end", values=(name, ticker, f"{pct:+.2f}%", sent), tags=(tag,))
 
     def _build_alerts(self):
-        """Build Alerts tab: market/sector/industry trends and suggested actions (Buy/Short)."""
+        """Build Alerts tab: live Market-Moving News headlines feed."""
         f = self._tab_alerts
-        self._alerts_list: List[Alert] = []
+        self._news_feed_headlines: List[market_news.MarketHeadline] = []
+        self._news_feed_auto_refresh_id = None
 
         _, hdr = _make_card(f, title=None, border_color=ORANGE_C, padx=16, pady=10, margin_y=(8, 4))
-        tk.Label(hdr, text="Market & Sector Alerts", font=FONT_H2, bg=BG_CARD, fg=ORANGE_C).pack(side="left")
-        tk.Label(hdr, text="Trending moves and news catalysts — suggests BUY or SHORT by scope.",
+        tk.Label(hdr, text="Market-Moving News", font=FONT_H2, bg=BG_CARD, fg=ORANGE_C).pack(side="left")
+        tk.Label(hdr, text="Headlines that move the market — sorted by recency and relevance.",
                  font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(12, 0))
-        self._alerts_refresh_btn = tk.Button(
-            hdr, text="Refresh Alerts", font=FONT_SM, bg=ACCENT, fg="#000",
-            relief="flat", padx=12, cursor="hand2", command=self._refresh_alerts)
-        self._alerts_refresh_btn.pack(side="right")
-        self._alerts_popup_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            hdr, text="Popup new alerts", variable=self._alerts_popup_var,
-            font=FONT_SM, bg=BG_CARD, fg=DIM, selectcolor=BG_SECTION,
-            activebackground=BG_CARD, activeforeground=ORANGE_C,
-        ).pack(side="right", padx=(0, 12))
+        self._news_refresh_btn = tk.Button(
+            hdr, text="Refresh", font=FONT_SM, bg=ACCENT, fg="#000",
+            relief="flat", padx=12, cursor="hand2", command=self._refresh_news_feed)
+        self._news_refresh_btn.pack(side="right")
 
-        # Sectors / industries to consider (Choose vs Avoid)
-        _, choose_card = _make_card(f, title="Sectors & industries to consider", padx=16, pady=10,
-                                     border_color=GREEN_C, margin_x=12, margin_y=(4, 4))
-        choose_inner = tk.Frame(choose_card, bg=BG_CARD)
-        choose_inner.pack(fill="x")
-        tk.Label(choose_inner, text="Choose (Bullish):", font=("Segoe UI", 10, "bold"),
-                 bg=BG_CARD, fg=GREEN_C).pack(anchor="w")
-        self._alerts_choose_label = tk.Label(
-            choose_inner, text="—", font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=900, justify="left")
-        self._alerts_choose_label.pack(anchor="w", pady=(2, 8))
-        tk.Label(choose_inner, text="Avoid (Bearish):", font=("Segoe UI", 10, "bold"),
-                 bg=BG_CARD, fg=RED_C).pack(anchor="w")
-        self._alerts_avoid_label = tk.Label(
-            choose_inner, text="—", font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=900, justify="left")
-        self._alerts_avoid_label.pack(anchor="w", pady=(2, 0))
+        # Recommendation card: invest / short / avoid based on headlines
+        _, rec_card = _make_card(f, title="Based on current headlines", border_color=ACCENT, padx=16, pady=10, margin_y=(4, 8))
+        self._news_recommendation_inner = tk.Frame(rec_card, bg=BG_CARD)
+        self._news_recommendation_inner.pack(fill="x")
+        tk.Label(
+            self._news_recommendation_inner,
+            text="Load headlines to see recommendations.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+        ).pack(anchor="w")
 
-        _, table_card = _make_card(f, title="Active Alerts", padx=12, pady=8,
-                                    fill="both", expand=True, margin_x=12, margin_y=(4, 4))
-        acols = ("Time", "Level", "Scope", "Summary", "Action", "Reason")
-        self._alerts_tree = ttk.Treeview(table_card, columns=acols, show="headings", height=14)
-        for c in acols:
-            self._alerts_tree.heading(c, text=c)
-            self._alerts_tree.column(c, width=100 if c in ("Time", "Level", "Scope", "Action") else 320 if c == "Summary" else 140, anchor="w" if c == "Summary" else "center")
-        vsb_a = ttk.Scrollbar(table_card, orient="vertical", command=self._alerts_tree.yview)
-        self._alerts_tree.configure(yscrollcommand=vsb_a.set)
-        self._alerts_tree.pack(side="left", fill="both", expand=True)
-        vsb_a.pack(side="right", fill="y")
-        self._alerts_tree.tag_configure("alert", foreground=RED_C)
-        self._alerts_tree.tag_configure("warning", foreground=ORANGE_C)
-        self._alerts_tree.tag_configure("info", foreground=FG)
-        self._alerts_tree.bind("<Double-1>", self._on_alert_row_double_click)
-        self._alerts_tree.bind("<ButtonRelease-1>", self._on_alert_row_click)
-        self._alerts_open_link_after_id = None
-
-        self.after(600, lambda: threading.Thread(target=self._alerts_worker, daemon=True).start())
-
-    def _refresh_alerts(self):
-        """Refresh alerts (run in background)."""
-        self._alerts_refresh_btn.config(state="disabled", text="Checking...")
-        threading.Thread(target=self._alerts_worker, daemon=True).start()
-
-    def _alerts_worker(self):
-        """Background: generate alerts (includes sector sentiment), then update UI with sectors to choose/avoid."""
-        try:
-            alerts, sectors = generate_market_alerts()
-            self.after(0, lambda: self._update_alerts_ui(alerts, sectors))
-        except Exception as exc:
-            logger.warning("Alerts worker failed: %s", exc)
-            self.after(0, lambda: self._update_alerts_ui([], []))
-        finally:
-            self.after(0, lambda: self._alerts_refresh_btn.config(state="normal", text="Refresh Alerts"))
-
-    def _update_alerts_ui(self, alerts: List[Alert], sector_list: List[Tuple[str, str, float, str]] = None):
-        """Update Alerts tab: sectors to choose/avoid, then alerts table; optionally pop up high-priority alerts."""
-        if sector_list is None:
-            sector_list = getattr(self, "_sector_sentiment_list", []) or []
-        choose_names = [name for name, _t, _pct, sent in sector_list if sent == "Bullish"]
-        avoid_names = [name for name, _t, _pct, sent in sector_list if sent == "Bearish"]
-        self._alerts_choose_label.config(
-            text=", ".join(choose_names) if choose_names else "— (refresh to load sector sentiment)")
-        self._alerts_avoid_label.config(
-            text=", ".join(avoid_names) if avoid_names else "—")
-
-        self._alerts_list = alerts
-        for row in self._alerts_tree.get_children():
-            self._alerts_tree.delete(row)
-        for idx, a in enumerate(alerts):
-            tag = a.level.lower() if a.level in ("ALERT", "WARNING", "INFO") else "info"
-            self._alerts_tree.insert("", "end", iid=str(idx), values=(
-                a.timestamp, a.level, f"{a.scope}: {a.scope_name}", a.title,
-                a.suggested_action, a.reason[:40] + ("..." if len(a.reason) > 40 else ""),
-            ), tags=(tag,))
-        if self._alerts_popup_var.get() and alerts:
-            for a in alerts[:3]:
-                if a.level == "ALERT":
-                    messagebox.showinfo(
-                        "Market Alert",
-                        f"{a.scope}: {a.scope_name}\n\n{a.title}\n\nSuggested action: {a.suggested_action}\n\n{a.body[:400]}",
-                    )
-
-    def _on_alert_row_click(self, event=None):
-        """Single-click on alert row: if alert has an article link, open it after a short delay (so double-click opens popup only)."""
-        if getattr(self, "_alerts_open_link_after_id", None):
-            self.after_cancel(self._alerts_open_link_after_id)
-            self._alerts_open_link_after_id = None
-        sel = self._alerts_tree.selection()
-        if not sel:
-            return
-        iid = sel[0]
-        try:
-            idx = int(iid)
-        except ValueError:
-            return
-        if idx < 0 or idx >= len(self._alerts_list):
-            return
-        a = self._alerts_list[idx]
-        url = getattr(a, "article_url", None) or ""
-        if url and url.startswith(("http://", "https://")):
-            def _open():
-                self._alerts_open_link_after_id = None
-                webbrowser.open(url)
-            self._alerts_open_link_after_id = self.after(300, _open)
-
-    def _on_alert_row_double_click(self, event=None):
-        """Double-click on alert row: open full-screen popup with entire summary and red X to close."""
-        if getattr(self, "_alerts_open_link_after_id", None):
-            self.after_cancel(self._alerts_open_link_after_id)
-            self._alerts_open_link_after_id = None
-        sel = self._alerts_tree.selection()
-        if not sel:
-            return
-        iid = sel[0]
-        try:
-            idx = int(iid)
-        except ValueError:
-            return
-        if idx < 0 or idx >= len(self._alerts_list):
-            return
-        a = self._alerts_list[idx]
-        self._show_alert_popup(a)
-
-    def _alert_one_sentence_summary(self, a: Alert) -> str:
-        """Generate a one-sentence summary of the alert from its details."""
-        return f"{a.scope} ({a.scope_name}): {a.reason} — suggested action: {a.suggested_action}."
-
-    def _show_alert_popup(self, a: Alert):
-        """Open a full-view popup for one alert with full summary and red X exit button."""
-        pop = tk.Toplevel(self)
-        pop.title(f"Alert — {a.scope}: {a.scope_name}")
-        pop.geometry("900x700")
-        pop.minsize(500, 400)
-        pop.configure(bg=BG)
-        pop.transient(self)
-        pop.grab_set()
-
-        # Top bar with red X exit button (top right)
-        top_bar = tk.Frame(pop, bg=BG_CARD, height=44)
-        top_bar.pack(fill="x", side="top")
-        top_bar.pack_propagate(False)
-        tk.Label(top_bar, text=f"  {a.scope}: {a.scope_name}  —  {a.level}",
-                 font=("Segoe UI", 12, "bold"), bg=BG_CARD, fg=ORANGE_C).pack(side="left", pady=8)
-        article_url = getattr(a, "article_url", None) or ""
-        if article_url and article_url.startswith(("http://", "https://")):
-            open_btn = tk.Button(
-                top_bar, text="  Open article  ", font=("Segoe UI", 10, "bold"),
-                bg=ACCENT, fg="#000", activebackground="#00b894", activeforeground="#000",
-                relief="flat", padx=10, pady=2, cursor="hand2",
-                command=lambda: webbrowser.open(article_url))
-            open_btn.pack(side="right", padx=4, pady=6)
-        close_btn = tk.Button(
-            top_bar, text="  ✕  ", font=("Segoe UI", 14, "bold"),
-            bg=RED_C, fg="#fff", activebackground="#cc3344", activeforeground="#fff",
-            relief="flat", padx=12, pady=2, cursor="hand2",
-            command=pop.destroy)
-        close_btn.pack(side="right", padx=8, pady=6)
-
-        # Scrollable content area with full summary
-        content_frame = tk.Frame(pop, bg=BG, padx=16, pady=12)
-        content_frame.pack(fill="both", expand=True)
-        canvas = tk.Canvas(content_frame, bg=BG, highlightthickness=0)
-        vsb = ttk.Scrollbar(content_frame, orient="vertical", command=canvas.yview)
-        inner = tk.Frame(canvas, bg=BG)
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=inner, anchor="nw")
+        # Scrollable area for loading skeleton / setup message / error / news cards
+        _, scroll_card = _make_card(f, title=None, padx=0, pady=0, fill="both", expand=True, margin_x=12, margin_y=(4, 4))
+        canvas = tk.Canvas(scroll_card, bg=BG_CARD, highlightthickness=0)
+        vsb = ttk.Scrollbar(scroll_card, orient="vertical", command=canvas.yview)
+        self._news_feed_inner = tk.Frame(canvas, bg=BG_CARD)
+        self._news_feed_inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=self._news_feed_inner, anchor="nw")
         canvas.configure(yscrollcommand=vsb.set)
-
-        def _on_frame_configure(_):
-            canvas.configure(scrollregion=canvas.bbox("all"))
-
-        inner.bind("<Configure>", _on_frame_configure)
         canvas.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
-        # One-sentence summary of the alert details
-        summary_text = self._alert_one_sentence_summary(a)
-        tk.Label(inner, text="Summary", font=("Segoe UI", 10, "bold"),
-                 bg=BG, fg=DIM).pack(anchor="w", pady=(0, 4))
-        tk.Label(inner, text=summary_text, font=("Segoe UI", 14, "bold"),
-                 bg=BG, fg=ACCENT, wraplength=820, justify="left").pack(anchor="w", pady=(0, 12))
-        tk.Label(inner, text=f"Time: {a.timestamp}  |  Suggested action: {a.suggested_action}",
-                 font=FONT_SM, bg=BG, fg=FG).pack(anchor="w", pady=(0, 8))
-        tk.Label(inner, text="Reason:", font=("Segoe UI", 10, "bold"),
-                 bg=BG, fg=DIM).pack(anchor="w", pady=(8, 4))
-        tk.Label(inner, text=a.reason, font=FONT_SM, bg=BG, fg=FG,
-                 wraplength=820, justify="left").pack(anchor="w", pady=(0, 8))
-        tk.Label(inner, text="Details:", font=("Segoe UI", 10, "bold"),
-                 bg=BG, fg=DIM).pack(anchor="w", pady=(8, 4))
-        body_text = scrolledtext.ScrolledText(
-            inner, font=FONT_MONO, bg=BG_SECTION, fg=FG,
-            wrap="word", height=6, padx=10, pady=10,
-            highlightthickness=0)
-        body_text.pack(fill="both", expand=True, pady=(0, 8))
-        body_text.insert("1.0", summary_text or "(No summary)")
-        body_text.config(state="disabled")
+        def _on_canvas_configure(_):
+            canvas.itemconfig(win_id, width=canvas.winfo_width())
+        canvas.bind("<Configure>", _on_canvas_configure)
 
-        def _close_on_escape(event):
-            pop.destroy()
+        self._show_news_feed_loading()
+        self.after(400, lambda: threading.Thread(target=self._news_feed_worker, daemon=True).start())
 
-        pop.bind("<Escape>", _close_on_escape)
-        pop.protocol("WM_DELETE_WINDOW", pop.destroy)
+    def _show_news_feed_loading(self):
+        """Show loading skeleton in the news feed area."""
+        for w in self._news_feed_inner.winfo_children():
+            w.destroy()
+        for _ in range(5):
+            _, card = _make_card(self._news_feed_inner, title=None, padx=16, pady=12, margin_x=12, margin_y=(6, 6))
+            tk.Label(card, text="Loading...", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+            tk.Label(card, text="", font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800).pack(anchor="w", pady=(2, 0))
+
+    def _show_news_feed_setup_message(self):
+        """Show instructions when NEWS_API_KEY is not configured."""
+        for w in self._news_feed_inner.winfo_children():
+            w.destroy()
+        _, card = _make_card(self._news_feed_inner, title=None, padx=16, pady=16, margin_x=12, margin_y=(12, 12))
+        tk.Label(card, text="News API key not configured", font=FONT_H2, bg=BG_CARD, fg=ORANGE_C).pack(anchor="w")
+        tk.Label(
+            card,
+            text="To show market-moving headlines, set your NewsAPI.org key in the environment:\n\n"
+                 "  Windows (PowerShell):  $env:NEWS_API_KEY=\"your-api-key\"\n"
+                 "  Linux/macOS:           export NEWS_API_KEY=your-api-key\n\n"
+                 "Replace your-api-key with your key from https://newsapi.org/register\n"
+                 "Then restart the app (or run it from the same terminal).",
+            font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=700, justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+    def _show_news_feed_error(self, message: str):
+        """Show error state (network/API limit) in the news feed area."""
+        for w in self._news_feed_inner.winfo_children():
+            w.destroy()
+        _, card = _make_card(self._news_feed_inner, title=None, padx=16, pady=16, margin_x=12, margin_y=(12, 12))
+        tk.Label(card, text="Could not load headlines", font=FONT_H2, bg=BG_CARD, fg=RED_C).pack(anchor="w")
+        tk.Label(card, text=message, font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=700, justify="left").pack(anchor="w", pady=(8, 0))
+
+    def _update_news_recommendation_ui(self, headlines: Optional[List[market_news.MarketHeadline]]):
+        """Update the 'invest / short / avoid' card from current headlines."""
+        inner = getattr(self, "_news_recommendation_inner", None)
+        if not inner:
+            return
+        for w in inner.winfo_children():
+            w.destroy()
+        if not headlines:
+            tk.Label(
+                inner, text="Load headlines to see recommendations.",
+                font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+            ).pack(anchor="w")
+            return
+        rec = market_news.get_news_based_recommendations(headlines)
+        tk.Label(inner, text=rec.summary, font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=850, justify="left").pack(anchor="w")
+        row = tk.Frame(inner, bg=BG_CARD)
+        row.pack(fill="x", pady=(8, 0))
+        if rec.consider_invest:
+            tk.Label(row, text="\u2713 Consider invest: ", font=FONT_SM, bg=BG_CARD, fg=GREEN_C).pack(side="left")
+            tk.Label(row, text=", ".join(rec.consider_invest), font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=800).pack(side="left")
+        if rec.consider_short:
+            r2 = tk.Frame(inner, bg=BG_CARD)
+            r2.pack(fill="x", pady=(4, 0))
+            tk.Label(r2, text="\u2717 Consider short: ", font=FONT_SM, bg=BG_CARD, fg=RED_C).pack(side="left")
+            tk.Label(r2, text=", ".join(rec.consider_short), font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=800).pack(side="left")
+        if rec.avoid:
+            r3 = tk.Frame(inner, bg=BG_CARD)
+            r3.pack(fill="x", pady=(4, 0))
+            tk.Label(r3, text="\u26a0 Avoid / mixed: ", font=FONT_SM, bg=BG_CARD, fg=ORANGE_C).pack(side="left")
+            tk.Label(r3, text=", ".join(rec.avoid), font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=800).pack(side="left")
+
+    def _update_news_feed_ui(self, headlines_or_error):
+        """
+        Update news feed area. headlines_or_error: None = no API key;
+        list (possibly empty) = success; 'error: message' = failure.
+        """
+        if getattr(self, "_news_refresh_btn", None):
+            self._news_refresh_btn.config(state="normal", text="Refresh")
+        if headlines_or_error is None:
+            self._show_news_feed_setup_message()
+            self._update_news_recommendation_ui(None)
+            return
+        if isinstance(headlines_or_error, str) and headlines_or_error.startswith("error:"):
+            self._show_news_feed_error(headlines_or_error[6:].strip())
+            self._update_news_recommendation_ui(None)
+            return
+        headlines = headlines_or_error if isinstance(headlines_or_error, list) else []
+        self._news_feed_headlines = headlines
+        self._update_news_recommendation_ui(headlines)
+        for w in self._news_feed_inner.winfo_children():
+            w.destroy()
+        if not headlines:
+            _, card = _make_card(self._news_feed_inner, title=None, padx=16, pady=16, margin_x=12, margin_y=(12, 12))
+            tk.Label(card, text="No headlines right now", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+            return
+        for h in headlines:
+            if h.impact == "bearish":
+                impact_display = "\U0001f534 Bearish"
+                impact_fg = RED_C
+            elif h.impact == "bullish":
+                impact_display = "\U0001f7e2 Bullish"
+                impact_fg = GREEN_C
+            else:
+                impact_display = "\U0001f7e1 Neutral"
+                impact_fg = ORANGE_C
+            time_ago = market_news._format_time_ago(h.published_at)
+            _, card = _make_card(self._news_feed_inner, title=None, padx=16, pady=12, margin_x=12, margin_y=(6, 6))
+            tk.Label(card, text=h.title, font=("Segoe UI", 11, "bold"), bg=BG_CARD, fg=FG, wraplength=800, justify="left").pack(anchor="w")
+            tk.Label(card, text=h.summary, font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left").pack(anchor="w", pady=(4, 2))
+            row1 = tk.Frame(card, bg=BG_CARD)
+            row1.pack(fill="x", pady=(4, 0))
+            tk.Label(row1, text=impact_display, font=FONT_SM, bg=BG_CARD, fg=impact_fg).pack(side="left")
+            tk.Label(row1, text=f"  •  {h.tickers_sectors}  •  {time_ago}  •  {h.source}",
+                     font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left")
+            url = h.url
+            if url:
+                link_btn = tk.Button(
+                    card, text="Read Article →", font=FONT_SM, bg=BG_CARD, fg=ACCENT,
+                    relief="flat", cursor="hand2", anchor="w",
+                    command=(lambda u=url: webbrowser.open(u, new=2)))
+                link_btn.pack(anchor="w", pady=(6, 0))
+        # Schedule auto-refresh
+        if getattr(self, "_news_feed_auto_refresh_id", None):
+            self.after_cancel(self._news_feed_auto_refresh_id)
+        self._news_feed_auto_refresh_id = self.after(
+            market_news.NEWS_REFRESH_INTERVAL_SEC * 1000,
+            lambda: (threading.Thread(target=self._news_feed_worker, daemon=True).start()),
+        )
+
+    def _refresh_news_feed(self):
+        """Manually refresh the news feed."""
+        if getattr(self, "_news_refresh_btn", None):
+            self._news_refresh_btn.config(state="disabled", text="Loading...")
+        self._show_news_feed_loading()
+        threading.Thread(target=self._news_feed_worker, daemon=True).start()
+
+    def _news_feed_worker(self):
+        """Background: fetch market headlines and update UI."""
+        err_msg = None
+        try:
+            result = market_news.fetch_market_headlines()
+            if result is None:
+                self.after(0, lambda: self._update_news_feed_ui(None))
+                return
+            self.after(0, lambda: self._update_news_feed_ui(result))
+        except Exception as exc:
+            logger.warning("News feed worker failed: %s", exc)
+            err_msg = str(exc) or "Network or server error"
+            self.after(0, lambda: self._update_news_feed_ui("error: " + err_msg))
+        finally:
+            if err_msg is None and getattr(self, "_news_refresh_btn", None):
+                self.after(0, lambda: self._news_refresh_btn.config(state="normal", text="Refresh"))
 
     # ── Screener row interaction ─────────────────────────────────────
     def _on_screener_select(self, event=None):
@@ -5791,6 +5888,23 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text="")
                 self._fair_value_detail.config(text="", fg=DIM)
 
+        # ── Short-term fair value (10-day average) ─────────────────────
+        st = _short_term_fair_value(price_df, window=10)
+        if getattr(self, "_short_term_fv_frame", None):
+            if st["ok"]:
+                sign = "+" if (st["premium_pct"] or 0) >= 0 else ""
+                self._short_term_fv_label.config(
+                    text=f"Short-term (10d avg): ${st['short_term_fv']:,.2f}  —  {st['verdict']}",
+                    fg=GREEN_C if (st["premium_pct"] or 0) < -3 else (RED_C if (st["premium_pct"] or 0) > 3 else DIM))
+                self._short_term_fv_detail.config(
+                    text=f"Current price is {sign}{st['premium_pct']:.1f}% vs 10-day average. Use for short-term mean reversion context.",
+                    fg=DIM)
+                self._short_term_fv_frame.pack(anchor="w", pady=(10, 0))
+            else:
+                self._short_term_fv_label.config(text=f"Short-term: {st['verdict']}", fg=DIM)
+                self._short_term_fv_detail.config(text="", fg=DIM)
+                self._short_term_fv_frame.pack(anchor="w", pady=(10, 0))
+
         # ── News Sentiment (Bullish / Bearish / Neutral) ──────────────
         stance, stance_summary = _news_stance_and_summary(news_items or [])
         if stance == "BULLISH":
@@ -5810,28 +5924,22 @@ class StockPredictorApp(tk.Tk):
             w.destroy()
         ret_1d = price_df["Close"].pct_change().iloc[-1] * 100
 
-        # Trade frequency (volume) for single-stock view
+        # Trade frequency (volume) for single-stock view (Quick Stats only)
         vol_metrics = _compute_trade_frequency(price_df)
         trade_freq_val = f"{vol_metrics['level']} ({vol_metrics['adv_display']})"
         vol_trend_val = {"Up": "▲▲  UP", "Down": "▼▼  DOWN", "Flat": "──  FLAT"}.get(vol_metrics["trend"], "—")
         vol_trend_color = GREEN_C if vol_metrics["trend"] == "Up" else RED_C if vol_metrics["trend"] == "Down" else DIM
 
-        # Suggested Buy / Sell from frequency trends and insider patterns
-        net_insider = 0
-        if insider_df is not None and not insider_df.empty and "transaction_type" in insider_df.columns:
-            txt = insider_df["transaction_type"].astype(str).str.lower()
-            n_buys = txt.str.contains("purchase|buy|acquisition|award", regex=True, na=False).sum()
-            n_sells = txt.str.contains("sale|sell|dispos", regex=True, na=False).sum()
-            net_insider = int(n_buys - n_sells)
-        buy_sell = _suggest_buy_sell_prices(price_df, insider_df, vol_metrics, net_insider)
-        if getattr(self, "_buy_price_label", None) is not None:
-            self._buy_price_label.config(
-                text=f"Consider buying near:  ${buy_sell['suggested_buy']:,.2f}" if buy_sell.get("suggested_buy") else "Buy: —")
-            self._sell_price_label.config(
-                text=f"Consider selling near: ${buy_sell['suggested_sell']:,.2f}" if buy_sell.get("suggested_sell") else "Sell: —")
-            self._buy_sell_reason_label.config(
-                text=buy_sell.get("reasoning") or "Based on recent price range and insider activity.",
-                fg=DIM)
+        # Buy & Sell Targets (technical entry/exit levels)
+        fundamentals_bs = {}
+        if valuation and getattr(valuation, "composite_fair_value", None) and valuation.composite_fair_value > 0:
+            fundamentals_bs["composite_fair_value"] = valuation.composite_fair_value
+        if info.get("targetPrice") is not None:
+            fundamentals_bs["targetPrice"] = info.get("targetPrice")
+        if info.get("targetMeanPrice") is not None:
+            fundamentals_bs["targetMeanPrice"] = info.get("targetMeanPrice")
+        targets = buy_sell_targets.get_buy_sell_targets(ticker, last_price, price_df, fundamentals_bs)
+        self._paint_buy_sell_targets(targets)
 
         # News sentiment summary
         if news_items:
@@ -6115,6 +6223,11 @@ class StockPredictorApp(tk.Tk):
             ticker, info, price_df, insider_df, flags, news_items,
             direction, confidence, results, feature_df, horizon)
         self._populate_news_tab(ticker, news_items, narrative)
+
+        # Load News Affecting [TICKER] for this asset
+        self._request_dashboard_market_intel(
+            ticker, info.get("sector", "N/A"), info.get("name", "") or ""
+        )
 
         self._set_status(
             f"Analysis complete for {ticker}  |  "
