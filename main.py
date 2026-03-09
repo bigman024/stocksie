@@ -4137,7 +4137,7 @@ class StockPredictorApp(tk.Tk):
         if not children:
             return
 
-        # ── Update every row: Price (col 5), Day % (col 6) ──────────
+        # ── Update every row: Price (col 5), Day % (col 7) ──────────
         updated_count = 0
         for iid in children:
             vals = list(self._screen_tree.item(iid, "values"))
@@ -4158,10 +4158,10 @@ class StockPredictorApp(tk.Tk):
             day_sign = "+" if day_pct >= 0 else ""
             new_day_str = f"{day_sign}{day_pct:.2f}%"
 
-            # Only write to treeview if something changed (avoids flicker)
-            if new_price_str != old_price_str or new_day_str != str(vals[6]):
+            # Only write to treeview if something changed (avoids flicker); Day % is index 7 (after Price, Div Yield)
+            if new_price_str != old_price_str or new_day_str != str(vals[7]):
                 vals[5] = new_price_str
-                vals[6] = new_day_str
+                vals[7] = new_day_str
                 self._screen_tree.item(iid, values=vals)
                 updated_count += 1
 
@@ -4479,10 +4479,10 @@ class StockPredictorApp(tk.Tk):
         style.map("Screener.Treeview",
                    background=[("selected", "#2a3050")])
 
-        scr_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price",
+        scr_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price", "Div Yield",
                     "Day %", "1w %", "1m %", "1y %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
                     "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Freq Δ",
-                    "Valuation", "Fair $", "Div %", "Alerts", "Type")
+                    "Valuation", "Fair $", "Alerts", "Type")
         self._screen_tree = ttk.Treeview(tree_frame, columns=scr_cols,
                                           show="headings", height=20,
                                           style="Screener.Treeview")
@@ -4490,9 +4490,9 @@ class StockPredictorApp(tk.Tk):
         # Column widths
         col_widths = {
             "Rank": 45, "Signal": 95, "Ticker": 65, "Company": 130, "Sector": 90,
-            "Price": 80, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
+            "Price": 80, "Div Yield": 58, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
             "Buys": 42, "Sells": 42, "Net": 42, "Key Insiders": 160, "Last Trade": 85,
-            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "Div %": 52, "Alerts": 45,
+            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "Alerts": 45,
             "Type": 72,
         }
         for c in scr_cols:
@@ -4988,7 +4988,7 @@ class StockPredictorApp(tk.Tk):
         ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
         signal = str(vals[1])
         price = str(vals[5])
-        score = str(vals[10]) if len(vals) > 10 else ""
+        score = str(vals[11]) if len(vals) > 11 else ""  # Score column (after Div Yield)
         company = str(vals[3]) if len(vals) > 3 else ""
 
         self._selected_screener_ticker = ticker
@@ -5282,11 +5282,11 @@ class StockPredictorApp(tk.Tk):
             asset_type_display = getattr(r, "asset_type", "stock").capitalize()
             self._screen_tree.insert("", "end", values=(
                 rank, signal_display, ticker_display, r.company_name[:20], r.sector[:15],
-                f"${r.last_price:,.2f}", day_str, w_str, m_str, y_str, f"{r.combined_score:.0f}", f"{r.insider_score:.0f}",
+                f"${r.last_price:,.2f}", div_str, day_str, w_str, m_str, y_str, f"{r.combined_score:.0f}", f"{r.insider_score:.0f}",
                 f"{r.ml_bullish_pct:.0f}", r.total_buys, r.total_sells,
                 f"{'+' if r.net_insider >= 0 else ''}{r.net_insider}", r.notable_insiders[:25],
                 r.most_recent_trade, f"{sign}{r.price_change_since:.1f}%", vol_str, vol_trend_str,
-                val_str, fair_str, div_str, r.flags if r.flags > 0 else "-", asset_type_display,
+                val_str, fair_str, r.flags if r.flags > 0 else "-", asset_type_display,
             ), tags=tags)
             self._screener_base_prices[r.ticker] = r.last_price
 
