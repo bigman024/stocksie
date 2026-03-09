@@ -22,16 +22,34 @@ import sys
 import webbrowser
 import threading
 import time
-import tkinter as tk
 from dataclasses import dataclass
-from tkinter import ttk, messagebox, scrolledtext
 from typing import Dict, List, Optional, Tuple
 
+# Headless (e.g. Render): no tkinter so API can import this module. Prefer try/except
+# so we work even when RENDER env is not set (e.g. Render may not set it at import time).
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, scrolledtext
+    _HEADLESS = False
+except (ModuleNotFoundError, ImportError):
+    _HEADLESS = True
+    class _TkStub:
+        pass
+    tk = type("tk", (), {"Tk": _TkStub})()
+    ttk = type("ttk", (), {})()
+    messagebox = type("messagebox", (), {})()
+    scrolledtext = type("scrolledtext", (), {})()
+
 import matplotlib
-matplotlib.use("TkAgg")
+if not _HEADLESS:
+    matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+if _HEADLESS:
+    FigureCanvasTkAgg = None
+    NavigationToolbar2Tk = None
+else:
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 
 import joblib
