@@ -1,0 +1,491 @@
+"""
+FastAPI backend for Stock Predictor web app.
+Serves REST + SSE; delegates to main.py and valuation_engine / market_news.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+
+# Headless matplotlib before any main import that might use it
+os.environ.setdefault("MPLBACKEND", "Agg")
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from sse_starlette.sse import EventSourceResponse
+
+# Import app logic from main (after MPLBACKEND so matplotlib doesn't need display)
+from main import (
+    ScreenerResult,
+    _load_index_universe,
+    fetch_bond_market_sentiment,
+    fetch_company_info,
+    fetch_market_sentiment,
+    fetch_sector_sentiment,
+    fetch_stock_data,
+    generate_market_alerts,
+    screen_single_stock,
+)
+from main import _get_data_fetcher
+from main import MLPipeline, analyze_insider_activity, _empty_insider_df
+from valuation_engine import run_valuation, generate_valuation_report, ValuationResult
+import market_news
+
+logger = logging.getLogger("api")
+
+app = FastAPI(title="Stock Predictor API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://stocksie.netlify.app",
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ─── Screener background tasks ─────────────────────────────────────────
+_screener_tasks: Dict[str, Dict[str, Any]] = {}
+_screener_tasks_lock = threading.Lock()
+_latest_screener_results: List[Dict[str, Any]] = []
+_latest_screener_ts: float = 0.0
+
+
+def _screener_result_to_dict(r: ScreenerResult) -> dict:
+    """Convert ScreenerResult to JSON-serializable dict."""
+    d = {}
+    for f in (
+        "ticker", "company_name", "sector", "last_price", "insider_score", "ml_bullish_pct",
+        "combined_score", "total_buys", "total_sells", "net_insider", "notable_insiders",
+        "most_recent_trade", "price_change_since", "signal", "flags",
+        "trade_frequency_adv", "trade_frequency_label", "volume_trend",
+        "fair_value", "valuation_verdict", "short_term_fv", "short_term_verdict",
+        "dividend_yield", "asset_type",
+        "return_1d_pct", "return_1w_pct", "return_1m_pct", "return_1y_pct",
+    ):
+        v = getattr(r, f, None)
+        if v is not None and (isinstance(v, float) and (v != v or abs(v) == float("inf"))):
+            v = None  # NaN/Inf
+        d[f] = v
+    return d
+
+
+def _run_screener_scan(task_id: str) -> None:
+    """Background thread: run full screener and update _screener_tasks[task_id]."""
+    global _latest_screener_results, _latest_screener_ts
+    universe = _load_index_universe()
+    total = len(universe)
+    results: List[ScreenerResult] = []
+    start_time = time.time()
+    max_workers = min(8, total)
+
+    import concurrent.futures
+
+    def scan_one(t: str):
+        try:
+            return (t, screen_single_stock(t))
+        except Exception as exc:
+            logger.debug("Screener skip %s: %s", t, exc)
+            return (t, None)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = {ex.submit(scan_one, ticker): ticker for ticker in universe}
+        for fut in concurrent.futures.as_completed(futures):
+            ticker = futures[fut]
+            try:
+                _, result = fut.result()
+                if result is not None:
+                    results.append(result)
+            except Exception:
+                pass
+            completed = sum(1 for f in futures if f.done())
+            total_flags = sum(r.flags for r in results)
+            with _screener_tasks_lock:
+                if task_id in _screener_tasks:
+                    _screener_tasks[task_id]["completed"] = completed
+                    _screener_tasks[task_id]["total"] = total
+                    _screener_tasks[task_id]["signals_found"] = total_flags
+                    _screener_tasks[task_id]["progress"] = (
+                        f"Loading {completed}/{total} | {total_flags} insider trading signals found"
+                    )
+
+    # Sort: signal group then score
+    _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
+    results.sort(key=lambda r: (_SG.get(r.signal, 2), -r.combined_score))
+    elapsed = time.time() - start_time
+    with _screener_tasks_lock:
+        _screener_tasks[task_id]["status"] = "done"
+        _screener_tasks[task_id]["results"] = [_screener_result_to_dict(r) for r in results]
+        _screener_tasks[task_id]["elapsed_sec"] = round(elapsed, 1)
+        _screener_tasks[task_id]["progress"] = (
+            f"Loaded {len(results)} stocks | {sum(r.flags for r in results)} insider signals | {elapsed:.1f}s"
+        )
+    _latest_screener_results = [_screener_result_to_dict(r) for r in results]
+    _latest_screener_ts = time.time()
+
+
+@app.get("/api/screener/start")
+async def screener_start():
+    """Start a full screener scan. Returns task_id for SSE stream."""
+    task_id = str(uuid.uuid4())
+    with _screener_tasks_lock:
+        _screener_tasks[task_id] = {
+            "status": "running",
+            "completed": 0,
+            "total": 0,
+            "signals_found": 0,
+            "progress": "Loading 0/0 | 0 insider trading signals found",
+            "results": [],
+            "elapsed_sec": None,
+        }
+    threading.Thread(target=_run_screener_scan, args=(task_id,), daemon=True).start()
+    return {"task_id": task_id}
+
+
+@app.get("/api/screener/stream/{task_id}")
+async def screener_stream(task_id: str):
+    """SSE stream of screener progress and final results."""
+
+    async def event_gen():
+        with _screener_tasks_lock:
+            state = _screener_tasks.get(task_id)
+        if not state:
+            yield {"data": json.dumps({"error": "unknown task_id"})}
+            return
+        while state.get("status") == "running":
+            with _screener_tasks_lock:
+                state = dict(_screener_tasks.get(task_id, {}))
+            yield {"data": json.dumps(state)}
+            await asyncio.sleep(1)
+        with _screener_tasks_lock:
+            state = dict(_screener_tasks.get(task_id, {}))
+        yield {"data": json.dumps(state)}
+
+    return EventSourceResponse(event_gen())
+
+
+@app.get("/api/screener/results")
+async def screener_results():
+    """Latest cached screener results (e.g. after page reload)."""
+    return {"results": _latest_screener_results, "timestamp": _latest_screener_ts}
+
+
+# ─── Dashboard: full analysis for one ticker ──────────────────────────
+def _run_dashboard_analysis(ticker: str) -> dict:
+    """Run full dashboard pipeline (price, insider, ML, valuation, news). Returns JSON-serializable dict."""
+    fetcher = _get_data_fetcher()
+    pipeline = MLPipeline()
+    period = "2y"
+    horizon = 5
+
+    price_df = fetcher.fetch_stock_data(ticker, period=period)
+    if price_df is None or len(price_df) < 30:
+        raise ValueError(f"Insufficient price data for {ticker}")
+    info = fetcher.fetch_company_info(ticker)
+    if not info:
+        info = {"name": ticker, "sector": "N/A", "industry": "N/A"}
+    insider_df = fetcher.fetch_all_insider_data(ticker)
+    if insider_df is None or insider_df.empty:
+        insider_df = _empty_insider_df()
+
+    flags = analyze_insider_activity(insider_df, price_df)
+    feature_df = pipeline.build_features(price_df, insider_df, target_horizon=horizon)
+    results, best_name, direction, confidence = pipeline.train_and_predict(feature_df)
+    multi_horizon = pipeline.multi_horizon_predict(
+        price_df, insider_df,
+        prebuilt_feature_df=feature_df, prebuilt_horizon=horizon,
+    )
+
+    last_close = float(price_df["Close"].iloc[-1])
+    valuation = None
+    try:
+        valuation = run_valuation(ticker, info, current_price_override=last_close)
+    except Exception as e:
+        logger.warning("Valuation failed for %s: %s", ticker, e)
+    news_items = []
+    try:
+        news_items = fetcher.fetch_news(ticker, info.get("name", ticker))
+    except Exception:
+        pass
+
+    # Serialize model results (no numpy arrays in JSON)
+    model_summary = {}
+    for name, r in results.items():
+        model_summary[name] = {
+            "accuracy": r.accuracy,
+            "precision": r.precision,
+            "recall": r.recall,
+            "f1": r.f1,
+            "roc_auc": r.roc_auc,
+            "cv_mean": float(r.cv_scores.mean()) if r.cv_scores is not None else None,
+            "feature_importances": (
+                r.feature_importances.head(20).to_dict() if r.feature_importances is not None else None
+            ),
+        }
+
+    multi_serialized = {}
+    for k, v in (multi_horizon or {}).items():
+        if isinstance(v, dict):
+            multi_serialized[k] = {a: (b if not hasattr(b, "item") else b.item()) for a, b in v.items()}
+        else:
+            multi_serialized[k] = v
+
+    val_dict = None
+    if valuation and isinstance(valuation, ValuationResult):
+        val_dict = {
+            "ticker": valuation.ticker,
+            "company_name": valuation.company_name,
+            "current_price": valuation.current_price,
+            "composite_fair_value": valuation.composite_fair_value,
+            "composite_premium_pct": valuation.composite_premium_pct,
+            "composite_verdict": valuation.composite_verdict,
+            "methods_used": valuation.methods_used,
+            "pe_analysis": _val_method_to_dict(valuation.pe_analysis),
+            "peg_analysis": _val_method_to_dict(valuation.peg_analysis),
+            "pb_analysis": _val_method_to_dict(valuation.pb_analysis),
+            "dcf_analysis": _val_method_to_dict(valuation.dcf_analysis),
+            "graham_analysis": _val_method_to_dict(valuation.graham_analysis),
+        }
+
+    flags_serialized = [
+        {"date": getattr(f, "date", None), "insider_name": getattr(f, "insider_name", None),
+         "title": getattr(f, "title", None), "reason": getattr(f, "reason", None),
+         "severity": getattr(f, "severity", None), "score": getattr(f, "score", None),
+         "details": getattr(f, "details", None)}
+        for f in flags
+    ]
+
+    return {
+        "ticker": ticker,
+        "company_name": info.get("name", ticker),
+        "sector": info.get("sector", "N/A"),
+        "industry": info.get("industry", "N/A"),
+        "last_close": last_close,
+        "direction": int(direction),
+        "direction_label": "BULLISH" if direction == 1 else "BEARISH",
+        "confidence": float(confidence),
+        "best_model": best_name,
+        "model_results": model_summary,
+        "multi_horizon": multi_serialized,
+        "valuation": val_dict,
+        "insider_flags": flags_serialized,
+        "news_count": len(news_items),
+        "news_items": [{"title": n.get("title"), "summary": n.get("summary"), "link": n.get("link")} for n in news_items[:10]],
+    }
+
+
+def _val_method_to_dict(m) -> Optional[dict]:
+    if m is None:
+        return None
+    return {
+        "name": getattr(m, "name", None),
+        "fair_value": getattr(m, "fair_value", None),
+        "current_price": getattr(m, "current_price", None),
+        "premium_pct": getattr(m, "premium_pct", None),
+        "verdict": getattr(m, "verdict", None),
+        "explanation": getattr(m, "explanation", None),
+    }
+
+
+@app.get("/api/dashboard/{ticker}")
+async def dashboard(ticker: str):
+    """Full analysis for one ticker (ML, valuation, insider, news)."""
+    ticker = (ticker or "").strip().upper()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="ticker required")
+    try:
+        return _run_dashboard_analysis(ticker)
+    except Exception as e:
+        logger.exception("Dashboard failed for %s", ticker)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ─── Market & Sectors ──────────────────────────────────────────────────
+@app.get("/api/market")
+async def market():
+    """Market and sector sentiment (stock index, bond index, sector ETFs)."""
+    stock_sent, stock_pct = fetch_market_sentiment()
+    bond_sent, bond_pct = fetch_bond_market_sentiment()
+    sectors = fetch_sector_sentiment()
+    return {
+        "stock": {"sentiment": stock_sent, "pct_change": stock_pct},
+        "bond": {"sentiment": bond_sent, "pct_change": bond_pct},
+        "sectors": [{"name": n, "ticker": t, "pct_change": p, "sentiment": s} for n, t, p, s in sectors],
+    }
+
+
+# ─── Alerts ────────────────────────────────────────────────────────────
+@app.get("/api/alerts")
+async def alerts():
+    """Market/sector alerts (price moves + news catalysts)."""
+    alerts_list, sectors = generate_market_alerts()
+    out = []
+    for a in alerts_list:
+        out.append({
+            "level": a.level,
+            "title": a.title,
+            "body": a.body,
+            "scope": a.scope,
+            "scope_name": a.scope_name,
+            "suggested_action": a.suggested_action,
+            "reason": a.reason,
+            "timestamp": a.timestamp,
+            "full_summary": getattr(a, "full_summary", "") or a.title,
+            "article_url": getattr(a, "article_url", "") or "",
+        })
+    return {"alerts": out, "sectors": [{"name": n, "ticker": t, "pct": p, "sentiment": s} for n, t, p, s in sectors]}
+
+
+# ─── Insider Intel ────────────────────────────────────────────────────
+@app.get("/api/insider/{ticker}")
+async def insider(ticker: str):
+    """Insider trades and suspicious-activity flags for one ticker."""
+    ticker = (ticker or "").strip().upper()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="ticker required")
+    fetcher = _get_data_fetcher()
+    price_df = fetcher.fetch_stock_data(ticker, period="1y")
+    if price_df is None or len(price_df) < 10:
+        raise HTTPException(status_code=400, detail="Insufficient price data")
+    insider_df = fetcher.fetch_all_insider_data(ticker)
+    if insider_df is None or insider_df.empty:
+        insider_df = _empty_insider_df()
+    flags = analyze_insider_activity(insider_df, price_df)
+    # Build transaction list from insider_df
+    rows = []
+    for _, row in insider_df.iterrows():
+        rows.append({
+            "date": str(row.get("date", "")),
+            "insider_name": str(row.get("insider_name", "")),
+            "title": str(row.get("title", "")),
+            "transaction_type": str(row.get("transaction_type", "")),
+            "shares": row.get("shares"),
+            "price": row.get("price"),
+            "value": row.get("value"),
+        })
+    flags_out = [
+        {"date": getattr(f, "date", None), "insider_name": getattr(f, "insider_name", None),
+         "title": getattr(f, "title", None), "reason": getattr(f, "reason", None),
+         "severity": getattr(f, "severity", None), "score": getattr(f, "score", None), "details": getattr(f, "details", None)}
+        for f in flags
+    ]
+    return {"ticker": ticker, "transactions": rows, "suspicious_flags": flags_out}
+
+
+# ─── Valuation ────────────────────────────────────────────────────────
+@app.get("/api/valuation/{ticker}")
+async def valuation(ticker: str):
+    """5-method valuation breakdown for one ticker."""
+    ticker = (ticker or "").strip().upper()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="ticker required")
+    info = fetch_company_info(ticker)
+    if not info:
+        info = {"name": ticker, "sector": "N/A"}
+    try:
+        result = run_valuation(ticker, info)
+    except Exception as e:
+        logger.warning("Valuation failed %s: %s", ticker, e)
+        raise HTTPException(status_code=500, detail=str(e))
+    if result is None:
+        raise HTTPException(status_code=404, detail="Valuation not available")
+    report = generate_valuation_report(result)
+    return {
+        "ticker": result.ticker,
+        "company_name": result.company_name,
+        "current_price": result.current_price,
+        "composite_fair_value": result.composite_fair_value,
+        "composite_premium_pct": result.composite_premium_pct,
+        "composite_verdict": result.composite_verdict,
+        "composite_confidence": result.composite_confidence,
+        "methods_used": result.methods_used,
+        "pe_analysis": _val_method_to_dict(result.pe_analysis),
+        "peg_analysis": _val_method_to_dict(result.peg_analysis),
+        "pb_analysis": _val_method_to_dict(result.pb_analysis),
+        "dcf_analysis": _val_method_to_dict(result.dcf_analysis),
+        "graham_analysis": _val_method_to_dict(result.graham_analysis),
+        "report_text": report,
+    }
+
+
+# ─── Model Results (per-ticker ML metrics) ─────────────────────────────
+@app.get("/api/model/{ticker}")
+async def model_results(ticker: str):
+    """ML model metrics and feature importance for one ticker."""
+    ticker = (ticker or "").strip().upper()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="ticker required")
+    fetcher = _get_data_fetcher()
+    pipeline = MLPipeline()
+    price_df = fetcher.fetch_stock_data(ticker, period="2y")
+    if price_df is None or len(price_df) < 30:
+        raise HTTPException(status_code=400, detail="Insufficient price data")
+    insider_df = fetcher.fetch_all_insider_data(ticker)
+    if insider_df is None or insider_df.empty:
+        insider_df = _empty_insider_df()
+    feature_df = pipeline.build_features(price_df, insider_df, target_horizon=5)
+    results, best_name, direction, confidence = pipeline.train_and_predict(feature_df)
+    out = {"ticker": ticker, "best_model": best_name, "direction": int(direction), "confidence": float(confidence)}
+    models = []
+    for name, r in results.items():
+        fi = None
+        if r.feature_importances is not None and not r.feature_importances.empty:
+            fi = r.feature_importances.head(20).to_dict()
+        models.append({
+            "name": name,
+            "accuracy": r.accuracy,
+            "precision": r.precision,
+            "recall": r.recall,
+            "f1": r.f1,
+            "roc_auc": r.roc_auc,
+            "cv_mean": float(r.cv_scores.mean()) if r.cv_scores is not None else None,
+            "feature_importances": fi,
+        })
+    out["models"] = models
+    return out
+
+
+# ─── News ─────────────────────────────────────────────────────────────
+@app.get("/api/news")
+async def news():
+    """Market headlines and news-based recommendations."""
+    headlines = market_news.fetch_market_headlines()
+    if headlines is None:
+        headlines = []
+    rec = market_news.get_news_based_recommendations(headlines)
+    return {
+        "headlines": [
+            {
+                "title": h.title,
+                "summary": h.summary,
+                "impact": h.impact,
+                "tickers_sectors": h.tickers_sectors,
+                "published_at": h.published_at,
+                "source": h.source,
+                "url": h.url,
+            }
+            for h in headlines[:50]
+        ],
+        "recommendation": {
+            "consider_invest": rec.consider_invest,
+            "consider_short": rec.consider_short,
+            "avoid": rec.avoid,
+            "summary": rec.summary,
+        },
+    }
+
+
+@app.get("/")
+async def root():
+    return {"service": "Stock Predictor API", "docs": "/docs"}

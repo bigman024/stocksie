@@ -1,0 +1,14 @@
+# Netlify build for Stocksie frontend (https://stocksie.netlify.app)
+[build]
+  base    = "frontend"
+  command = "npm run build"
+  publish = "frontend/dist"
+
+[build.environment]
+  NODE_VERSION = "18"
+
+# SPA: all routes serve index.html
+[[redirects]]
+  from = "/*"
+  to   = "/index.html"
+  status = 200

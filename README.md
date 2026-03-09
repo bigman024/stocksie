@@ -133,3 +133,37 @@ This application is for **educational and research purposes only**. It does NOT 
 | SEC data empty | Some smaller companies have few Form-4 filings; try large-cap stocks |
 | Slow first run | Model training takes 15-40s depending on data size; subsequent runs are similar |
 | Chart not rendering | Make sure `matplotlib` is installed and you're not in a headless environment |
+
+---
+
+## 🌐 Web App (Stocksie — Netlify + Render)
+
+The app can run as a website at **https://stocksie.netlify.app** with a React frontend on Netlify and a Python API on Render.
+
+### Run API locally
+```bash
+pip install -r requirements.txt
+python -m uvicorn api:app --host 127.0.0.1 --port 8000
+```
+Then open http://127.0.0.1:8000/docs for the API docs.
+
+### Run frontend locally
+```bash
+cd frontend
+npm install
+npm run dev
+```
+Open http://localhost:5173. Set `VITE_API_URL=http://127.0.0.1:8000` in `frontend/.env` if the API runs on another port.
+
+### Deploy to Netlify (frontend)
+1. Connect the GitHub repo to Netlify.
+2. Set **Base directory** to `frontend`, **Build command** to `npm run build`, **Publish directory** to `frontend/dist`.
+3. Add environment variable **VITE_API_URL** = your Render backend URL (e.g. `https://stock-predictor-xxxx.onrender.com`).
+4. Deploy.
+
+### Deploy to Render (backend)
+1. Connect the GitHub repo to Render and create a **Web Service**.
+2. Use **Root directory** = repo root (Python files at root).
+3. **Build command:** `pip install -r requirements.txt`
+4. **Start command:** `uvicorn api:app --host 0.0.0.0 --port $PORT`
+5. Optional: use the repo’s `render.yaml` for blueprint deploy.

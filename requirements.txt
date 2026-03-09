@@ -6,5 +6,10 @@ matplotlib>=3.7.0
 requests>=2.31.0
 joblib>=1.3.0
 python-dotenv>=1.0.0
+# API (web app backend)
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+sse-starlette>=1.8.0
+python-multipart>=0.0.6
 # Optional: embed Yahoo Finance chart in Charts tab (else "Open in Browser" is used)
 # cefpython3>=66.0  # May require Python 3.9/3.10 on some systems
