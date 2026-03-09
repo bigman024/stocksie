@@ -87,54 +87,159 @@ SEC_HEADERS = {
 }
 
 
+# ═══════════════════════════════════════════════════════════════════
+#  OOP: DataFetcher — centralizes all market/insider/news I/O + cache
+# ═══════════════════════════════════════════════════════════════════
+class DataFetcher:
+    """Single entry point for stock data, company info (cached), insider data, and news. Reuse one instance for shared cache."""
+    def __init__(self, company_info_ttl: float = 300.0):
+        self._company_info_cache: Dict[str, Tuple[dict, float]] = {}
+        self._company_info_ttl = company_info_ttl
+
+    def fetch_stock_data(self, ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
+        """Return OHLCV DataFrame for ticker from Yahoo Finance."""
+        logger.info("Fetching stock data for %s  period=%s", ticker, period)
+        stock = yf.Ticker(ticker)
+        df = stock.history(period=period, interval=interval)
+        if df.empty:
+            raise ValueError(f"No price data returned for '{ticker}'. Check the symbol.")
+        df.index = pd.to_datetime(df.index).tz_localize(None)
+        if "Volume" not in df.columns:
+            df["Volume"] = 0.0
+        df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+        df.dropna(inplace=True)
+        logger.info("Fetched %d rows for %s", len(df), ticker)
+        return df
+
+    def fetch_company_info(self, ticker: str) -> dict:
+        """Return company metadata from Yahoo. Cached per ticker (TTL 5 min)."""
+        now = time.time()
+        key = (ticker or "").strip().upper()
+        if key:
+            entry = self._company_info_cache.get(key)
+            if entry is not None and (now - entry[1]) < self._company_info_ttl:
+                return entry[0].copy()
+        stock = yf.Ticker(ticker)
+        info = stock.info or {}
+        dy = info.get("dividendYield") or 0
+        try:
+            dy = float(dy)
+            if 0 < dy < 2:
+                dy = dy * 100
+        except (TypeError, ValueError):
+            dy = 0
+        out = {
+            "name": info.get("shortName", ticker),
+            "sector": info.get("sector", "N/A"),
+            "industry": info.get("industry", "N/A"),
+            "market_cap": info.get("marketCap", 0),
+            "dividend_yield": dy,
+        }
+        if key:
+            self._company_info_cache[key] = (out, now)
+        return out
+
+    def fetch_all_insider_data(self, ticker: str) -> pd.DataFrame:
+        """Merge SEC + Yahoo insider data. Delegates to module-level fetchers."""
+        return fetch_all_insider_data_impl(ticker)
+
+    def fetch_news(self, ticker: str, company_name: str = "") -> List[dict]:
+        """Fetch news for ticker. Delegates to module-level fetch_news."""
+        return fetch_news_impl(ticker, company_name)
+
+    def fetch_analyst_signal(self, ticker: str) -> Tuple[Optional[str], str]:
+        """
+        Fetch real analyst consensus from Yahoo Finance (experts' buy/sell/hold).
+        Returns (signal, detail): signal is STRONG BUY|BUY|NEUTRAL|SELL|STRONG SELL or None;
+        detail is e.g. '12 Strong Buy, 8 Buy, 5 Hold' or 'No analyst rating'.
+        No app opinion — data from Yahoo/analysts only.
+        """
+        return fetch_analyst_consensus_impl(ticker)
+
+
+# Global shared fetcher so screener and dashboard share the same company-info cache
+_default_data_fetcher: Optional["DataFetcher"] = None
+
+
+def _get_data_fetcher() -> "DataFetcher":
+    global _default_data_fetcher
+    if _default_data_fetcher is None:
+        _default_data_fetcher = DataFetcher(company_info_ttl=300.0)
+    return _default_data_fetcher
+
+
 def fetch_stock_data(ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
-    """Return OHLCV DataFrame for *ticker* from Yahoo Finance."""
-    logger.info("Fetching stock data for %s  period=%s", ticker, period)
-    stock = yf.Ticker(ticker)
-    df = stock.history(period=period, interval=interval)
-    if df.empty:
-        raise ValueError(f"No price data returned for '{ticker}'. Check the symbol.")
-    df.index = pd.to_datetime(df.index).tz_localize(None)
-    if "Volume" not in df.columns:
-        df["Volume"] = 0.0
-    df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
-    df.dropna(inplace=True)
-    logger.info("Fetched %d rows for %s", len(df), ticker)
-    return df
-
-
-# Cache for company info to avoid repeated Yahoo calls (TTL 5 min)
-_COMPANY_INFO_CACHE: Dict[str, Tuple[dict, float]] = {}
-_COMPANY_INFO_CACHE_TTL = 300.0
+    """Return OHLCV DataFrame for *ticker*. Uses shared DataFetcher (cache)."""
+    return _get_data_fetcher().fetch_stock_data(ticker, period, interval)
 
 
 def fetch_company_info(ticker: str) -> dict:
-    """Return basic company metadata from Yahoo Finance. Cached 5 min per ticker."""
-    now = time.time()
-    key = (ticker or "").strip().upper()
-    if key:
-        entry = _COMPANY_INFO_CACHE.get(key)
-        if entry is not None and (now - entry[1]) < _COMPANY_INFO_CACHE_TTL:
-            return entry[0].copy()
-    stock = yf.Ticker(ticker)
-    info = stock.info or {}
-    dy = info.get("dividendYield") or 0
+    """Return company metadata from Yahoo. Cached 5 min per ticker via DataFetcher."""
+    return _get_data_fetcher().fetch_company_info(ticker)
+
+
+def fetch_analyst_consensus_impl(ticker: str) -> Tuple[Optional[str], str]:
+    """
+    Get real analyst recommendation from Yahoo Finance (experts only; no app opinion).
+    Uses get_recommendations() (strongBuy, buy, hold, sell, strongSell counts) and/or
+    info.recommendationKey. Returns (signal, detail) or (None, "No analyst rating").
+    """
     try:
-        dy = float(dy)
-        if 0 < dy < 2:
-            dy = dy * 100  # 0.04 -> 4
-    except (TypeError, ValueError):
-        dy = 0
-    out = {
-        "name": info.get("shortName", ticker),
-        "sector": info.get("sector", "N/A"),
-        "industry": info.get("industry", "N/A"),
-        "market_cap": info.get("marketCap", 0),
-        "dividend_yield": dy,
-    }
-    if key:
-        _COMPANY_INFO_CACHE[key] = (out, now)
-    return out
+        stock = yf.Ticker(ticker)
+        # 1) Analyst recommendation counts (current period)
+        rec_df = getattr(stock, "get_recommendations", None)
+        if rec_df is not None:
+            df = rec_df()
+            if df is not None and not df.empty:
+                row = df.iloc[0]
+                sb = int(row.get("strongBuy", 0) or 0)
+                b = int(row.get("buy", 0) or 0)
+                h = int(row.get("hold", 0) or 0)
+                s = int(row.get("sell", 0) or 0)
+                ss = int(row.get("strongSell", 0) or 0)
+                parts = []
+                if sb > 0:
+                    parts.append(f"{sb} Strong Buy")
+                if b > 0:
+                    parts.append(f"{b} Buy")
+                if h > 0:
+                    parts.append(f"{h} Hold")
+                if s > 0:
+                    parts.append(f"{s} Sell")
+                if ss > 0:
+                    parts.append(f"{ss} Strong Sell")
+                detail = ", ".join(parts) if parts else "No ratings"
+                total = sb + b + h + s + ss
+                if total == 0:
+                    return None, "No analyst rating"
+                # Consensus: weighted by strength
+                bull = sb * 2 + b
+                bear = ss * 2 + s
+                if bull > bear and bull > h:
+                    signal = "STRONG BUY" if sb >= b and sb > 0 else "BUY"
+                elif bear > bull and bear > h:
+                    signal = "STRONG SELL" if ss >= s and ss > 0 else "SELL"
+                else:
+                    signal = "NEUTRAL"
+                return signal, detail
+        # 2) Fallback: recommendationKey from quote/info (e.g. "strongBuy", "buy", "hold")
+        info = getattr(stock, "info", None) or {}
+        if callable(info):
+            info = info() or {}
+        key = (info.get("recommendationKey") or info.get("recommendation") or "").strip().lower()
+        if key in ("strong_buy", "strongbuy"):
+            return "STRONG BUY", "Analyst consensus: Strong Buy"
+        if key in ("buy",):
+            return "BUY", "Analyst consensus: Buy"
+        if key in ("hold", "neutral"):
+            return "NEUTRAL", "Analyst consensus: Hold"
+        if key in ("sell",):
+            return "SELL", "Analyst consensus: Sell"
+        if key in ("strong_sell", "strongsell"):
+            return "STRONG SELL", "Analyst consensus: Strong Sell"
+    except Exception as exc:
+        logger.debug("Analyst consensus fetch failed for %s: %s", ticker, exc)
+    return None, "No analyst rating"
 
 
 # ── Market & sector sentiment ────────────────────────────────────────
@@ -469,8 +574,8 @@ def fetch_insider_trades_yf(ticker: str) -> pd.DataFrame:
     return insider_df
 
 
-def fetch_all_insider_data(ticker: str) -> pd.DataFrame:
-    """Merge SEC EDGAR + Yahoo Finance insider data."""
+def fetch_all_insider_data_impl(ticker: str) -> pd.DataFrame:
+    """Merge SEC EDGAR + Yahoo Finance insider data (implementation)."""
     sec_df = fetch_insider_trades_sec(ticker)
     yf_df = fetch_insider_trades_yf(ticker)
 
@@ -499,6 +604,11 @@ def fetch_all_insider_data(ticker: str) -> pd.DataFrame:
     combined.drop_duplicates(subset=["date", "insider_name", "shares"], keep="first", inplace=True)
     combined.reset_index(drop=True, inplace=True)
     return combined
+
+
+def fetch_all_insider_data(ticker: str) -> pd.DataFrame:
+    """Merge SEC + Yahoo insider data. Uses shared DataFetcher."""
+    return _get_data_fetcher().fetch_all_insider_data(ticker)
 
 
 # ╔════════════════════════════════════════════════════════════════════╗
@@ -805,6 +915,49 @@ def predict_next(model, latest_features):
     return direction, prob[direction]
 
 
+# ═══════════════════════════════════════════════════════════════════
+#  OOP: MLPipeline — feature building, training, prediction in one place
+# ═══════════════════════════════════════════════════════════════════
+class MLPipeline:
+    """Single entry point for feature engineering, model training, and prediction. Reuse for consistent ML flow."""
+    _META_COLS = {"Target", "Target_Return", "Open", "High", "Low", "Close", "Volume"}
+
+    def build_features(self, price_df: pd.DataFrame, insider_df: pd.DataFrame, target_horizon: int = 5) -> pd.DataFrame:
+        """Build feature matrix for the given horizon."""
+        return build_feature_matrix(price_df, insider_df, target_horizon=target_horizon)
+
+    def train_and_predict(self, feature_df: pd.DataFrame) -> Tuple[dict, str, int, float]:
+        """Prepare data, train models, fit ensemble, predict. Returns (results, best_name, direction, confidence)."""
+        X_train, X_test, y_train, y_test, feat_names = prepare_data(feature_df)
+        results = train_and_evaluate(X_train, X_test, y_train, y_test, feat_names)
+        best_name = max(results, key=lambda k: results[k].f1)
+        feat_cols = [c for c in feature_df.columns if c not in self._META_COLS]
+        full_model = build_ensemble()
+        full_model.fit(feature_df[feat_cols], feature_df["Target"])
+        direction, confidence = predict_next(full_model, feature_df[feat_cols])
+        return results, best_name, direction, float(confidence)
+
+    def multi_horizon_predict(self, price_df: pd.DataFrame, insider_df: pd.DataFrame) -> dict:
+        """Return dict of 1W, 2W, 1M horizon predictions: {label: {direction, confidence, est_return, days}}."""
+        multi = {}
+        for h_label, h_days in [("1W", 5), ("2W", 10), ("1M", 21)]:
+            try:
+                h_feat = self.build_features(price_df, insider_df, target_horizon=h_days)
+                h_cols = [c for c in h_feat.columns if c not in self._META_COLS]
+                h_model = build_ensemble()
+                h_model.fit(h_feat[h_cols], h_feat["Target"])
+                h_dir, h_conf = predict_next(h_model, h_feat[h_cols])
+                recent_rets = h_feat["Target_Return"].tail(60)
+                avg_up = recent_rets[recent_rets > 0].mean() if (recent_rets > 0).any() else 0.02
+                avg_dn = recent_rets[recent_rets <= 0].mean() if (recent_rets <= 0).any() else -0.02
+                est_return = (avg_up * h_conf) if h_dir == 1 else (avg_dn * h_conf)
+                multi[h_label] = {"direction": h_dir, "confidence": h_conf, "est_return": est_return, "days": h_days}
+            except Exception as exc:
+                logger.warning("Multi-horizon %s failed: %s", h_label, exc)
+                multi[h_label] = None
+        return multi
+
+
 # ╔════════════════════════════════════════════════════════════════════╗
 # ║  SECTION 4 — INSIDER TRADING ANALYZER                             ║
 # ║  Detects suspicious patterns from executives / officials           ║
@@ -1105,15 +1258,6 @@ SCREENER_SEED = [
     "BA", "LMT", "CAT", "GE", "RTX",
     # Other notable
     "NFLX", "PYPL", "UBER", "SQ", "COIN", "PLTR", "SOFI",
-]
-
-# Dividend screener: known dividend payers (utilities, staples, REITs, telecom, dividend aristocrats)
-DIVIDEND_SCREENER_SEED = [
-    "VZ", "T", "SO", "DUK", "NEE", "D", "AEP", "SRE", "EXC", "XEL", "ED", "WEC", "ES", "AWK", "DTE",
-    "KO", "PEP", "PG", "JNJ", "MMM", "ABBV", "MO", "PM", "IBM", "CVX", "XOM", "O", "SPG", "VICI", "AMT",
-    "JPM", "BAC", "C", "GS", "USB", "TFC", "SCHW", "BLK", "HD", "LOW", "COST", "WMT", "MCD", "NKE",
-    "AAPL", "MSFT", "AVGO", "CSCO", "INTC", "QCOM", "TXN", "ADP", "GWW", "CAT", "DE", "EMR", "ITW",
-    "GD", "RTX", "LMT", "HII", "BDX", "SYY", "CL", "KMB", "GIS", "K", "STAG", "OHI", "MAIN", "ARCC",
 ]
 
 # S&P 500 representative constituents (subset for index filter; built after SCREENER_SEED/NASDAQ_100)
@@ -1691,6 +1835,12 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             except Exception as val_exc:
                 logger.debug("Screener valuation skip %s: %s", ticker, val_exc)
 
+        # Action signal = real analyst consensus only (Yahoo Finance); no app opinion
+        expert_signal: Optional[str] = None
+        if asset_type == "stock":
+            expert_signal, _ = _get_data_fetcher().fetch_analyst_signal(ticker)
+        signal_display = expert_signal if expert_signal else "No analyst rating"
+
         return ScreenerResult(
             ticker=ticker,
             company_name=info.get("name", ticker),
@@ -1705,7 +1855,7 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             notable_insiders=scores["notable_insiders"],
             most_recent_trade=scores["most_recent_trade"],
             price_change_since=scores["price_change_since"],
-            signal=_classify_signal(combined),
+            signal=signal_display,
             flags=len(flags),
             trade_frequency_adv=vol_metrics["adv"],
             trade_frequency_label=vol_metrics["level"],
@@ -1725,7 +1875,7 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
 
 
 def _filter_screener_results_by_action(results: list, action_tab: str) -> list:
-    """Filter screener results by action tab: All / Buy / Short / Mixed/Unknown (by signal)."""
+    """Filter screener results by action tab (analyst signal only)."""
     if not results or not action_tab or action_tab == "All":
         return list(results)
     if action_tab == "Buy":
@@ -1733,7 +1883,7 @@ def _filter_screener_results_by_action(results: list, action_tab: str) -> list:
     if action_tab == "Short":
         return [r for r in results if r.signal in ("SELL", "STRONG SELL")]
     if action_tab == "Mixed/Unknown":
-        return [r for r in results if r.signal == "NEUTRAL"]
+        return [r for r in results if r.signal in ("NEUTRAL", "No analyst rating")]
     return list(results)
 
 
@@ -1774,12 +1924,12 @@ _PERFORMANCE_NEUTRAL_THRESHOLD_PCT = 0.3
 
 
 def _filter_screener_results_by_volume_trend(results: list, trend_filter: str) -> list:
-    """Filter screener results by volume trend: No filter / Rising volume / Falling volume / No change."""
+    """Filter screener results by trade frequency trend: No filter / Rising / Falling / No change."""
     if not results or not trend_filter or trend_filter == "No filter":
         return list(results)
     trend_filter = trend_filter.strip()
     # Map UI labels to ScreenerResult.volume_trend values ("Up", "Down", "Flat")
-    want = {"Rising volume": "Up", "Falling volume": "Down", "No change": "Flat"}.get(trend_filter)
+    want = {"Rising": "Up", "Falling": "Down", "No change": "Flat"}.get(trend_filter)
     if want is None:
         return list(results)
     return [r for r in results if (r.volume_trend or "—").strip() == want]
@@ -1865,7 +2015,7 @@ def _filter_screener_results_by_asset_type(results: list, type_tab: str) -> list
 
 
 def _filter_screener_results(results: list, filter_name: str) -> list:
-    """Filter screener results by strategy: long/short term safe/risky, fast/slow, dividend, or None."""
+    """Filter screener results by strategy: long/short term safe/risky, fast/slow, dividend, short-term momentum, or None."""
     if not results or filter_name == "None" or not filter_name:
         return list(results)
     out = []
@@ -1875,9 +2025,11 @@ def _filter_screener_results(results: list, filter_name: str) -> list:
         vol_trend = (r.volume_trend or "—").strip()
         vol_label = (r.trade_frequency_label or "—").strip()
         is_buy = signal in ("STRONG BUY", "BUY")
+        is_undervalued = val == "Undervalued"
         is_undervalued_fair = val in ("Undervalued", "Fair")
         is_overvalued = val in ("Overvalued", "N/A") or not is_undervalued_fair
         high_vol = vol_label == "High" or vol_trend == "Up"
+        rising_freq = vol_trend == "Up"
         low_vol = vol_label in ("Low", "Medium") or vol_trend in ("Flat", "Down", "—")
 
         if filter_name == "Long term safe":
@@ -1901,246 +2053,43 @@ def _filter_screener_results(results: list, filter_name: str) -> list:
         elif filter_name == "Dividend focused":
             if getattr(r, "dividend_yield", 0) >= 2.0:
                 out.append(r)
+        elif filter_name == "Short-term momentum":
+            # High or rising trade frequency + undervalued + analyst bullish + generally bullish (even if down lately)
+            # Criteria: underpriced, expert says buy, likely to mean-revert (insider/ML tilt); allow recent pullback
+            if not is_undervalued:
+                continue
+            if not (rising_freq or vol_label == "High"):
+                continue
+            if not is_buy:
+                continue
+            # "Generally bullish recently, even if down lately": not crashed; some bullish tilt from ML/insider/returns
+            ret_1m = getattr(r, "return_1m_pct", None)
+            ret_1w = getattr(r, "return_1w_pct", None)
+            ml = getattr(r, "ml_bullish_pct", 50) or 50
+            net_ins = getattr(r, "net_insider", -1)
+            ins_score = getattr(r, "insider_score", 0) or 0
+            not_crashed = ret_1m is None or ret_1m >= -20.0
+            bullish_tilt = (
+                ml >= 48
+                or net_ins >= 0
+                or ins_score >= 45
+                or (ret_1m is not None and ret_1m >= -5.0)
+                or (ret_1w is not None and ret_1w >= -8.0)
+            )
+            if not_crashed and bullish_tilt:
+                out.append(r)
         else:
             out.append(r)
     return out
 
 
-# ════════════════════════════════════════════════════════════════════
-#  DIVIDEND SCREENER — stable stocks with high, stable dividend yields
-# ════════════════════════════════════════════════════════════════════
-
-@dataclass
-class DividendScreenerResult:
-    """Result for a single stock in the dividend screener (same analysis as regular screener + dividend metrics)."""
-    ticker: str
-    company_name: str
-    sector: str
-    price: float
-    dividend_yield_pct: float      # trailing yield %
-    yield_stability: str           # "Stable" / "Moderate" / "Volatile" / "N/A"
-    price_volatility_pct: float   # annualized vol (e.g. 20 = 20%)
-    payout_ratio_pct: Optional[float]  # payout ratio % or None
-    dividend_score: float         # 0-100 composite for ranking
-    verdict: str                  # "Good dividend" / "Bad dividend"
-    # From regular screener (ML + insider + valuation)
-    signal: str = "NEUTRAL"       # STRONG BUY / BUY / NEUTRAL / SELL / STRONG SELL
-    combined_score: float = 0.0   # 0-100 from screener
-    insider_score: float = 0.0
-    ml_bullish_pct: float = 0.0
-    fair_value: Optional[float] = None
-    valuation_verdict: str = "N/A"
-    # For same filters as main screener
-    last_price: float = 0.0        # same as price
-    volume_trend: str = "—"        # Up / Down / Flat
-    trade_frequency_label: str = "—"
-    return_1d_pct: Optional[float] = None
-    return_1w_pct: Optional[float] = None
-    return_1m_pct: Optional[float] = None
-    return_1y_pct: Optional[float] = None
-    trade_frequency_adv: float = 0.0  # for volume sort (main screener compat)
-    dividend_yield: float = 0.0       # same as dividend_yield_pct (for "Dividend focused" filter)
-
-
-def _dividend_yield_stability(ticker: str) -> tuple:
-    """Return (stability_label, coefficient_of_variation or None). Uses historical dividends."""
-    try:
-        stock = yf.Ticker(ticker)
-        div_series = stock.dividends
-        if div_series is None or len(div_series) < 4:
-            return "N/A", None
-        div_series = div_series.tail(20)  # last ~5 years of quarterly
-        if div_series.empty or div_series.std() == 0:
-            return "Stable", 0.0
-        cv = float(div_series.std() / div_series.mean()) * 100
-        if cv < 15:
-            return "Stable", cv
-        if cv < 35:
-            return "Moderate", cv
-        return "Volatile", cv
-    except Exception:
-        return "N/A", None
-
-
-def screen_single_dividend_stock(ticker: str) -> Optional[DividendScreenerResult]:
-    """
-    Analyze one stock for the dividend screener.
-    Favors: solid companies, reasonable price, high + stable yield, low price volatility.
-    """
-    try:
-        stock = yf.Ticker(ticker)
-        info = stock.info or {}
-        name = info.get("shortName", ticker)
-        sector = info.get("sector", "N/A")
-        price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose", 0.0)
-        if not price:
-            hist = stock.history(period="5d")
-            if not hist.empty:
-                price = float(hist["Close"].iloc[-1])
-        if not price or price <= 0:
-            return None
-
-        div_yield = info.get("dividendYield") or info.get("yield") or 0.0
-        if isinstance(div_yield, float) and div_yield <= 1.0 and div_yield > 0:
-            div_yield *= 100  # often 0.04 for 4%
-        div_yield = float(div_yield or 0)
-        payout = info.get("payoutRatio")
-        payout_pct = float(payout * 100) if payout is not None else None
-
-        # Price volatility (annualized daily return std)
-        hist = stock.history(period="2y")
-        if hist is None or len(hist) < 60:
-            price_vol = 999.0
-        else:
-            rets = hist["Close"].pct_change().dropna()
-            if rets.empty:
-                price_vol = 999.0
-            else:
-                price_vol = float(rets.std() * np.sqrt(252) * 100)  # annualized %
-
-        yield_stability, _ = _dividend_yield_stability(ticker)
-
-        # Score: higher yield better, lower vol better, stable yield better, payout < 80% better
-        score = 0.0
-        if div_yield > 0:
-            score += min(40, div_yield * 8)           # yield up to 40 pts (5%+ = cap)
-        if price_vol < 50:
-            score += max(0, 30 - price_vol * 0.5)     # low vol up to 30 pts
-        if yield_stability == "Stable":
-            score += 25
-        elif yield_stability == "Moderate":
-            score += 12
-        if payout_pct is not None and payout_pct < 80:
-            score += 10
-        elif payout_pct is not None and payout_pct > 120:
-            score -= 15
-        score = round(np.clip(score, 0, 100), 1)
-
-        # Verdict: Good = solid yield + stable + not crazy vol; Bad = else
-        if div_yield >= 2.5 and price_vol < 45 and yield_stability in ("Stable", "Moderate", "N/A"):
-            if payout_pct is None or payout_pct < 95:
-                verdict = "Good dividend"
-            else:
-                verdict = "Bad dividend"  # unsustainable payout
-        elif div_yield >= 1.0 and price_vol < 35:
-            verdict = "Good dividend"  # lower yield but very stable
-        else:
-            verdict = "Bad dividend"
-
-        p = round(price, 2)
-        return DividendScreenerResult(
-            ticker=ticker,
-            company_name=name,
-            sector=sector,
-            price=p,
-            dividend_yield_pct=round(div_yield, 2),
-            yield_stability=yield_stability,
-            price_volatility_pct=round(price_vol, 1),
-            payout_ratio_pct=round(payout_pct, 1) if payout_pct is not None else None,
-            dividend_score=score,
-            verdict=verdict,
-            last_price=p,
-            dividend_yield=round(div_yield, 2),
-        )
-    except Exception as exc:
-        logger.warning("Dividend screener failed for %s: %s", ticker, exc)
-        return None
-
-
-def build_dividend_result_from_screener(sr: ScreenerResult) -> Optional[DividendScreenerResult]:
-    """
-    Build a DividendScreenerResult from a ScreenerResult (regular screener output).
-    Uses same analysis (ML, insider, valuation) plus dividend-specific metrics to determine good/bad dividend.
-    Only returns a result when the stock has a dividend (dividend_yield > 0).
-    """
-    dy = getattr(sr, "dividend_yield", 0) or 0
-    if dy <= 0:
-        return None
-    ticker = sr.ticker
-    try:
-        stock = yf.Ticker(ticker)
-        info = stock.info or {}
-        div_yield = info.get("dividendYield") or info.get("yield") or dy
-        if isinstance(div_yield, (int, float)) and div_yield <= 1.0 and div_yield > 0:
-            div_yield *= 100
-        div_yield = float(div_yield or dy)
-        payout = info.get("payoutRatio")
-        payout_pct = float(payout * 100) if payout is not None else None
-
-        price = sr.last_price
-        hist = None
-        try:
-            hist = stock.history(period="2y")
-        except Exception:
-            pass
-        if hist is None or len(hist) < 60:
-            price_vol = 40.0
-        else:
-            rets = hist["Close"].pct_change().dropna()
-            price_vol = float(rets.std() * np.sqrt(252) * 100) if not rets.empty else 40.0
-
-        yield_stability, _ = _dividend_yield_stability(ticker)
-
-        # Dividend score: yield + stability + low vol + sustainable payout
-        score = 0.0
-        if div_yield > 0:
-            score += min(40, div_yield * 8)
-        if price_vol < 50:
-            score += max(0, 30 - price_vol * 0.5)
-        if yield_stability == "Stable":
-            score += 25
-        elif yield_stability == "Moderate":
-            score += 12
-        if payout_pct is not None and payout_pct < 80:
-            score += 10
-        elif payout_pct is not None and payout_pct > 120:
-            score -= 15
-        score = round(np.clip(score, 0, 100), 1)
-
-        # Verdict: good dividend = good company (from screener) AND solid dividend (stable, sustainable)
-        buy_signal = sr.signal in ("STRONG BUY", "BUY")
-        strong_company = sr.combined_score >= 50 or buy_signal
-        solid_dividend = div_yield >= 2.0 and price_vol < 50 and yield_stability in ("Stable", "Moderate", "N/A")
-        sustainable = payout_pct is None or payout_pct < 95
-
-        if strong_company and solid_dividend and sustainable:
-            verdict = "Good dividend"
-        elif strong_company and div_yield >= 1.0 and price_vol < 40:
-            verdict = "Good dividend"
-        else:
-            verdict = "Bad dividend"
-
-        p = round(price, 2)
-        return DividendScreenerResult(
-            ticker=ticker,
-            company_name=sr.company_name,
-            sector=sr.sector,
-            price=p,
-            dividend_yield_pct=round(div_yield, 2),
-            yield_stability=yield_stability,
-            price_volatility_pct=round(price_vol, 1),
-            payout_ratio_pct=round(payout_pct, 1) if payout_pct is not None else None,
-            dividend_score=score,
-            verdict=verdict,
-            signal=sr.signal,
-            combined_score=sr.combined_score,
-            insider_score=sr.insider_score,
-            ml_bullish_pct=sr.ml_bullish_pct,
-            fair_value=sr.fair_value,
-            valuation_verdict=getattr(sr, "valuation_verdict", "N/A") or "N/A",
-            last_price=p,
-            volume_trend=getattr(sr, "volume_trend", "—") or "—",
-            trade_frequency_label=getattr(sr, "trade_frequency_label", "—") or "—",
-            return_1d_pct=getattr(sr, "return_1d_pct", None),
-            return_1w_pct=getattr(sr, "return_1w_pct", None),
-            return_1m_pct=getattr(sr, "return_1m_pct", None),
-            return_1y_pct=getattr(sr, "return_1y_pct", None),
-            trade_frequency_adv=getattr(sr, "trade_frequency_adv", 0.0) or 0.0,
-            dividend_yield=round(div_yield, 2),
-        )
-    except Exception as exc:
-        logger.debug("build_dividend_result_from_screener %s: %s", ticker, exc)
-        return None
+def _sort_short_term_momentum(results: list) -> list:
+    """Sort Short-term momentum results: rising frequency first, then undervalued, then by combined score."""
+    def key(r):
+        rising = 0 if (getattr(r, "volume_trend", "") or "").strip() == "Up" else 1
+        und = 0 if (getattr(r, "valuation_verdict", "") or "").strip() == "Undervalued" else 1
+        return (rising, und, -getattr(r, "combined_score", 0))
+    return sorted(results, key=key)
 
 
 # ║  Dashboard, Charts, Insider Intel, Model Results                   ║
@@ -2220,9 +2169,9 @@ import re
 import html as html_mod
 
 
-def fetch_news(ticker: str, company_name: str = "") -> List[dict]:
+def fetch_news_impl(ticker: str, company_name: str = "") -> List[dict]:
     """
-    Fetch recent news from multiple free sources.
+    Fetch recent news from multiple free sources (implementation).
     Returns list of {title, source, link, published, summary}.
     """
     news_items: List[dict] = []
@@ -2325,6 +2274,11 @@ def fetch_news(ticker: str, company_name: str = "") -> List[dict]:
     return news_items[:30]  # Cap at 30 most recent
 
 
+def fetch_news(ticker: str, company_name: str = "") -> List[dict]:
+    """Fetch news for ticker. Uses shared DataFetcher."""
+    return _get_data_fetcher().fetch_news(ticker, company_name)
+
+
 def _simple_sentiment(text: str) -> str:
     """Very basic keyword-based sentiment classification."""
     text_lower = text.lower()
@@ -2400,8 +2354,26 @@ def _news_stance_and_summary(news_items: list) -> tuple:
     return stance, summary
 
 
+def _suggested_hold_period_from_analyst(analyst_signal: Optional[str]) -> str:
+    """Suggested hold period based on analyst rating only (no app opinion)."""
+    if not analyst_signal:
+        return "Suggested: Reassess in 2–4 weeks (no analyst rating)."
+    s = (analyst_signal or "").strip()
+    if s in ("STRONG BUY",):
+        return "Suggested hold: 6–18 months"
+    if s in ("BUY",):
+        return "Suggested hold: 3–12 months"
+    if s in ("NEUTRAL", "No analyst rating"):
+        return "Suggested: Reassess in 2–4 weeks"
+    if s in ("SELL",):
+        return "Suggested: Reduce exposure; reassess in 2–4 weeks"
+    if s in ("STRONG SELL",):
+        return "Suggested: Reduce exposure or short duration (weeks)"
+    return "Suggested: Reassess in 2–4 weeks"
+
+
 def _signal_to_action_verdict(signal: str) -> str:
-    """Map screener signal to Action Verdict for display: BUY, SHORT, or Mixed signals/Unknown."""
+    """Map analyst signal to display: BUY, SHORT, or Mixed/No rating."""
     if not signal:
         return "Mixed signals/Unknown"
     s = (signal or "").strip()
@@ -2409,13 +2381,15 @@ def _signal_to_action_verdict(signal: str) -> str:
         return "BUY"
     if s in ("SELL", "STRONG SELL"):
         return "SHORT"
+    if s == "No analyst rating":
+        return "No analyst rating"
     return "Mixed signals/Unknown"
 
 
 def _holding_period_text(action: str, term: str) -> str:
-    """Return recommended time horizon for any verdict: BUY/SHORT holding or short duration, IGNORE reassess. Used for all assets."""
+    """Return recommended time horizon for any verdict: BUY/SHORT holding or short duration, IGNORE reassess. Used for all assets. Every verdict gets a timeline."""
     if action == "IGNORE":
-        return "Recommended: No position; reassess in 2–4 weeks."
+        return "Recommended timeline: Reassess in 2–4 weeks."
     if action not in ("BUY", "SHORT") or not term:
         return ""
     if term == "Long-term":
@@ -2441,29 +2415,29 @@ def _action_verdict(
     """
     Based on all analysis inputs, return (action, term).
     action: "BUY" | "SHORT" | "IGNORE"
-    term: "Long-term" | "Short-term" for BUY/SHORT; "Reassess in 2-4 weeks" for IGNORE (so recommended time is shown for all).
+    term: "Long-term" | "Short-term" for BUY/SHORT; "Reassess in 2-4 weeks" for IGNORE.
+    Confidence bar is low (0.40) so more stocks get BUY/SHORT; Mixed only when factors are exactly tied.
     """
     strong_conviction = conviction in ("VERY HIGH", "HIGH")
-    mixed = conviction == "LOW (mixed signals)" or (num_bull_factors > 0 and num_bear_factors > 0 and abs(num_bull_factors - num_bear_factors) <= 1)
+    factor_lead = num_bull_factors - num_bear_factors
     ignore_term = "Reassess in 2-4 weeks"
 
-    # IGNORE: low confidence, mixed signals, or strong conflicts (return term so UI can show recommended reassess time)
-    if confidence < 0.52:
+    # IGNORE only when confidence is very low
+    if confidence < 0.40:
         return "IGNORE", ignore_term
-    if mixed and not strong_conviction:
+    # Strong conflict: ML says buy but news bearish and overvalued (or vice versa for short)
+    if direction == 1 and news_stance == "BEARISH" and valuation_overvalued and not strong_conviction:
         return "IGNORE", ignore_term
-    if direction == 1 and news_stance == "BEARISH" and valuation_overvalued:
+    if direction == 0 and news_stance == "BULLISH" and valuation_undervalued and not strong_conviction:
         return "IGNORE", ignore_term
-    if direction == 0 and news_stance == "BULLISH" and valuation_undervalued:
-        return "IGNORE", ignore_term
+    # When bull/bear factors are tied, still follow ML direction (no IGNORE for tie)
 
+    # Base verdict on analysis direction; term on valuation + conviction
     if direction == 1:
-        # Bullish: BUY
         if valuation_undervalued and strong_conviction:
             return "BUY", "Long-term"
         return "BUY", "Short-term"
     else:
-        # Bearish: SHORT
         if valuation_overvalued and strong_conviction:
             return "SHORT", "Long-term"
         return "SHORT", "Short-term"
@@ -3448,6 +3422,10 @@ class StockPredictorApp(tk.Tk):
         self._last_news_data = None
         self._last_info = {}
 
+        # ── OOP services (shared cache + single ML pipeline) ──────────
+        self._data_fetcher = _get_data_fetcher()
+        self._ml_pipeline = MLPipeline()
+
         # ── Live tracking state ──────────────────────────────────────
         self._screener_running = False
         self._screener_stop_flag = False
@@ -3592,12 +3570,10 @@ class StockPredictorApp(tk.Tk):
         self._tab_insider = tk.Frame(self._nb, bg=BG)
         self._tab_models = tk.Frame(self._nb, bg=BG)
         self._tab_screener = tk.Frame(self._nb, bg=BG)
-        self._tab_dividend_screener = tk.Frame(self._nb, bg=BG)
         self._tab_market_sectors = tk.Frame(self._nb, bg=BG)
         self._tab_alerts = tk.Frame(self._nb, bg=BG)
         self._tab_valuation = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_screener, text="  Screener  ")
-        self._nb.add(self._tab_dividend_screener, text="  Dividend Screener  ")
         self._nb.add(self._tab_market_sectors, text="  Market & Sectors  ")
         self._nb.add(self._tab_alerts, text="  Alerts  ")
         self._nb.add(self._tab_dash, text="  Dashboard  ")
@@ -3607,11 +3583,7 @@ class StockPredictorApp(tk.Tk):
         self._nb.add(self._tab_models, text="  Model Results  ")
         self._nb.add(self._tab_valuation, text="  Valuation  ")
 
-        self._dividend_results: List[DividendScreenerResult] = []
-        self._dividend_screener_running = False
-
         self._build_screener()
-        self._build_dividend_screener()
         self._build_market_sectors()
         self._build_alerts()
         self._build_dashboard()
@@ -3691,23 +3663,28 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
         self._news_stance_summary.pack(anchor="w", pady=(4, 0))
 
-        # ── ACTION VERDICT (Buy / Short / Mixed signals/Unknown + Long/Short term) ────
-        _, verdict_card = _make_card(f, title="Action Verdict",
+        # ── Analyst recommendation (Yahoo Finance; no app opinion) ────
+        _, verdict_card = _make_card(f, title="Analyst Recommendation",
                                       border_color=BLUE_C, padx=16, pady=12,
                                       margin_x=16, margin_y=(2, 4))
         self._action_verdict_label = tk.Label(
             verdict_card,
-            text="Run analysis to see whether to BUY, SHORT, or Mixed signals/Unknown — and Long-term vs Short-term.",
+            text="Run analysis to see analyst consensus (Buy / Sell / Hold) from Yahoo Finance.",
             font=("Segoe UI", 14, "bold"), bg=BG_CARD, fg=DIM)
         self._action_verdict_label.pack(anchor="w")
         self._action_verdict_detail = tk.Label(
             verdict_card, text="",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
         self._action_verdict_detail.pack(anchor="w", pady=(4, 0))
+        self._action_hold_period_label = tk.Label(
+            verdict_card, text="",
+            font=("Segoe UI", 11, "bold"), bg=BG_CARD, fg=ACCENT, wraplength=800, justify="left")
+        self._action_hold_period_label.pack(anchor="w", pady=(6, 0))
         self._action_holding_label = tk.Label(
             verdict_card, text="",
-            font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=ACCENT, wraplength=800, justify="left")
-        # Always shown after analysis with recommended time for BUY/SHORT/Mixed (see _update_ui)
+            font=("Segoe UI", 9), bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
+        self._action_holding_label.pack(anchor="w", pady=(2, 0))
+        # Hold period + source set in _update_ui
 
         # ── LIVE PRICE TICKER BOX ────────────────────────────────────
         _, live_card = _make_card(f, title=None, border_color="#1a2535",
@@ -4298,7 +4275,7 @@ class StockPredictorApp(tk.Tk):
         self._screener_filter_var = tk.StringVar(value="None")
         filter_opts = [
             "None", "Long term safe", "Short term safe", "Long term risky", "Short term risky",
-            "Fast", "Slow", "Dividend focused",
+            "Fast", "Slow", "Dividend focused", "Short-term momentum",
         ]
         self._screener_filter_combo = ttk.Combobox(
             ctrl_opts, textvariable=self._screener_filter_var,
@@ -4355,15 +4332,15 @@ class StockPredictorApp(tk.Tk):
         ctrl_opts2 = tk.Frame(ctrl, bg=BG_CARD)
         ctrl_opts2.pack(fill="x", pady=(4, 0))
 
-        # Volume trend filter: directly below Fair value row
-        tk.Label(ctrl_opts2, text="Vol trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        # Trade frequency trend filter: directly below Fair value row
+        tk.Label(ctrl_opts2, text="Trade freq trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
         self._screener_volume_trend_var = tk.StringVar(value="No filter")
         self._screener_vol_trend_btn = tk.Menubutton(
             ctrl_opts2, textvariable=self._screener_volume_trend_var,
             font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
             padx=8, pady=2, cursor="hand2")
         self._screener_vol_trend_menu = tk.Menu(self._screener_vol_trend_btn, tearoff=0)
-        for opt in ("No filter", "Rising volume", "Falling volume", "No change"):
+        for opt in ("No filter", "Rising", "Falling", "No change"):
             self._screener_vol_trend_menu.add_radiobutton(
                 label=opt, variable=self._screener_volume_trend_var, value=opt,
                 command=self._on_screener_sort_or_filter_change)
@@ -4482,7 +4459,7 @@ class StockPredictorApp(tk.Tk):
 
         scr_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price",
                     "Day %", "1w %", "1m %", "1y %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
-                    "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Vol Δ",
+                    "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Freq Δ",
                     "Valuation", "Fair $", "Alerts", "Type")
         self._screen_tree = ttk.Treeview(tree_frame, columns=scr_cols,
                                           show="headings", height=20,
@@ -4493,7 +4470,7 @@ class StockPredictorApp(tk.Tk):
             "Rank": 45, "Signal": 95, "Ticker": 65, "Company": 130, "Sector": 90,
             "Price": 80, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
             "Buys": 42, "Sells": 42, "Net": 42, "Key Insiders": 160, "Last Trade": 85,
-            "Since Buy %": 80, "Vol": 58, "Vol Δ": 52, "Valuation": 95, "Fair $": 72, "Alerts": 45,
+            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "Alerts": 45,
             "Type": 72,
         }
         for c in scr_cols:
@@ -4614,202 +4591,6 @@ class StockPredictorApp(tk.Tk):
             "  4. RANK — Combine insider score (55%) + ML confidence (45%)\n"
             "  5. LIVE TRACK — Prices update every second after scan completes\n\n"
             "Double-click any row to analyze it — full dashboard, news, charts, and more.")
-
-    def _build_dividend_screener(self):
-        """Build the Dividend Screener tab — stable stocks with high, stable dividend yields."""
-        f = self._tab_dividend_screener
-
-        _, ctrl = _make_card(f, title=None, border_color=GREEN_C,
-                              padx=16, pady=12, margin_x=12, margin_y=(8, 4))
-        ctrl_top = tk.Frame(ctrl, bg=BG_CARD)
-        ctrl_top.pack(fill="x")
-        tk.Label(ctrl_top, text="Dividend Screener", font=FONT_H2,
-                 bg=BG_CARD, fg=GREEN_C).pack(side="left")
-        self._div_scan_btn = tk.Button(
-            ctrl_top, text="  Scan for Dividend Stocks", font=("Segoe UI", 10, "bold"),
-            bg=GREEN_C, fg="#000", activebackground="#00b894",
-            relief="flat", padx=14, pady=3, cursor="hand2",
-            command=self._run_dividend_screener)
-        self._div_scan_btn.pack(side="right")
-
-        # Show N stocks (no limit)
-        ctrl_opts = tk.Frame(ctrl, bg=BG_CARD)
-        ctrl_opts.pack(fill="x", pady=(8, 0))
-        tk.Label(ctrl_opts, text="Show", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
-        self._div_show_count_var = tk.StringVar(value="100")
-        self._div_show_entry = tk.Entry(
-            ctrl_opts, textvariable=self._div_show_count_var,
-            font=FONT_MONO_SM, width=5, bg=BG_SECTION, fg=FG,
-            insertbackground=FG, relief="flat",
-            highlightthickness=1, highlightcolor=ACCENT, highlightbackground=BG_CARD_BORDER)
-        self._div_show_entry.pack(side="left", padx=2, ipady=2)
-        self._div_show_entry.bind("<Return>", lambda e: self._apply_dividend_show_limit())
-        self._div_show_entry.bind("<FocusOut>", lambda e: self._apply_dividend_show_limit())
-        tk.Label(ctrl_opts, text="assets", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 12))
-
-        # Filter (same options as main screener)
-        tk.Label(ctrl_opts, text="Filter:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._div_filter_var = tk.StringVar(value="None")
-        div_filter_opts = [
-            "None", "Long term safe", "Short term safe", "Long term risky", "Short term risky",
-            "Fast", "Slow", "Dividend focused",
-        ]
-        self._div_filter_combo = ttk.Combobox(
-            ctrl_opts, textvariable=self._div_filter_var,
-            values=div_filter_opts, width=18, state="readonly")
-        self._div_filter_combo.pack(side="left", padx=2)
-        self._div_filter_var.trace_add("write", lambda *a: self._apply_dividend_show_limit())
-
-        # Volume sort
-        tk.Label(ctrl_opts, text="Volume:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._div_volume_sort_var = tk.StringVar(value="No filter")
-        self._div_volume_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._div_volume_sort_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
-        self._div_volume_menu = tk.Menu(self._div_volume_btn, tearoff=0)
-        for opt in ("No filter", "Highest to lowest", "Lowest to highest"):
-            self._div_volume_menu.add_radiobutton(
-                label=opt, variable=self._div_volume_sort_var, value=opt,
-                command=self._apply_dividend_show_limit)
-        self._div_volume_btn["menu"] = self._div_volume_menu
-        self._div_volume_btn.pack(side="left", padx=2)
-
-        # Price sort
-        tk.Label(ctrl_opts, text="Price:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._div_price_sort_var = tk.StringVar(value="No filter")
-        self._div_price_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._div_price_sort_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
-        self._div_price_menu = tk.Menu(self._div_price_btn, tearoff=0)
-        for opt in ("No filter", "Lowest to highest", "Highest to lowest"):
-            self._div_price_menu.add_radiobutton(
-                label=opt, variable=self._div_price_sort_var, value=opt,
-                command=self._apply_dividend_show_limit)
-        self._div_price_btn["menu"] = self._div_price_menu
-        self._div_price_btn.pack(side="left", padx=2)
-
-        # Fair value filter
-        tk.Label(ctrl_opts, text="Fair value:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._div_fair_value_filter_var = tk.StringVar(value="No filter")
-        self._div_fv_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._div_fair_value_filter_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
-        self._div_fv_menu = tk.Menu(self._div_fv_btn, tearoff=0)
-        for opt in ("No filter", "Undervalued only", "Overvalued only", "Fair value only"):
-            self._div_fv_menu.add_radiobutton(
-                label=opt, variable=self._div_fair_value_filter_var, value=opt,
-                command=self._apply_dividend_show_limit)
-        self._div_fv_btn["menu"] = self._div_fv_menu
-        self._div_fv_btn.pack(side="left", padx=2)
-
-        # Second row of filters (wrap below)
-        ctrl_opts2_div = tk.Frame(ctrl, bg=BG_CARD)
-        ctrl_opts2_div.pack(fill="x", pady=(4, 0))
-
-        tk.Label(ctrl_opts2_div, text="Vol trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
-        self._div_volume_trend_var = tk.StringVar(value="No filter")
-        self._div_vol_trend_btn = tk.Menubutton(
-            ctrl_opts2_div, textvariable=self._div_volume_trend_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
-        self._div_vol_trend_menu = tk.Menu(self._div_vol_trend_btn, tearoff=0)
-        for opt in ("No filter", "Rising volume", "Falling volume", "No change"):
-            self._div_vol_trend_menu.add_radiobutton(
-                label=opt, variable=self._div_volume_trend_var, value=opt,
-                command=self._apply_dividend_show_limit)
-        self._div_vol_trend_btn["menu"] = self._div_vol_trend_menu
-        self._div_vol_trend_btn.pack(side="left", padx=2)
-
-        tk.Label(ctrl_opts2_div, text="Performance:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._div_performance_var = tk.StringVar(value="No filter")
-        self._div_perf_btn = tk.Menubutton(
-            ctrl_opts2_div, textvariable=self._div_performance_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
-        self._div_perf_menu = tk.Menu(self._div_perf_btn, tearoff=0)
-        for opt in ("No filter", "Up", "Down", "Neutral"):
-            self._div_perf_menu.add_radiobutton(
-                label=opt, variable=self._div_performance_var, value=opt,
-                command=self._apply_dividend_show_limit)
-        self._div_perf_btn["menu"] = self._div_perf_menu
-        self._div_perf_btn.pack(side="left", padx=2)
-
-        tk.Label(ctrl_opts2_div, text="Over:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._div_timeframe_var = tk.StringVar(value="No filter")
-        self._div_tf_btn = tk.Menubutton(
-            ctrl_opts2_div, textvariable=self._div_timeframe_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat", padx=8, pady=2, cursor="hand2")
-        self._div_tf_menu = tk.Menu(self._div_tf_btn, tearoff=0)
-        for opt in ("No filter", "Today", "Week", "Month", "Year"):
-            self._div_tf_menu.add_radiobutton(
-                label=opt, variable=self._div_timeframe_var, value=opt,
-                command=self._apply_dividend_show_limit)
-        self._div_tf_btn["menu"] = self._div_tf_menu
-        self._div_tf_btn.pack(side="left", padx=2)
-
-        _, info_card = _make_card(f, title=None, padx=12, pady=6,
-                                   margin_x=12, margin_y=(2, 2))
-        self._div_status = tk.Label(
-            info_card,
-            text="Same universe and full analysis as the main screener (ML + insider + valuation), but lists only dividend-paying stocks. "
-                 "Good dividend = strong company (BUY signal) + stable, sustainable yield; Bad dividend = avoid or cautious.",
-            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=1000, justify="left")
-        self._div_status.pack(anchor="w")
-        self._div_progress = tk.Label(info_card, text="", font=FONT_SM, bg=BG_CARD, fg=ACCENT)
-        self._div_progress.pack(anchor="w", pady=(2, 0))
-
-        _, tree_card = _make_card(f, title=None, padx=4, pady=4,
-                                   fill="both", expand=True, margin_x=12, margin_y=(2, 2))
-        tree_frame = tk.Frame(tree_card, bg=BG_CARD)
-        tree_frame.pack(fill="both", expand=True)
-
-        style = ttk.Style()
-        style.configure("Div.Treeview", background=BG_SECTION, foreground=FG,
-                        fieldbackground=BG_SECTION, rowheight=24, font=FONT_SM)
-        style.configure("Div.Treeview.Heading", background=BG_CARD_ALT, foreground=GREEN_C,
-                        font=("Segoe UI", 8, "bold"))
-        style.map("Div.Treeview", background=[("selected", "#1a3d2e")])
-
-        div_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price",
-                    "1d %", "1w %", "1m %", "1y %", "Score", "Div Yield %", "Stability", "Payout %", "Div Score", "Verdict")
-        self._div_tree = ttk.Treeview(tree_frame, columns=div_cols,
-                                       show="headings", height=18, style="Div.Treeview")
-        col_widths = {"Rank": 45, "Signal": 95, "Ticker": 65, "Company": 120, "Sector": 85, "Price": 65,
-                      "1d %": 52, "1w %": 52, "1m %": 52, "1y %": 52,
-                      "Score": 52, "Div Yield %": 75, "Stability": 75, "Payout %": 60,
-                      "Div Score": 65, "Verdict": 110}
-        for c in div_cols:
-            self._div_tree.heading(c, text=c)
-            self._div_tree.column(c, width=col_widths.get(c, 80), anchor="center", minwidth=40)
-        for c in ("Company", "Sector", "Verdict", "Signal"):
-            self._div_tree.column(c, anchor="w")
-
-        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self._div_tree.yview)
-        hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=self._div_tree.xview)
-        self._div_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self._div_tree.grid(row=0, column=0, sticky="nsew")
-        vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="ew")
-        tree_frame.grid_rowconfigure(0, weight=1)
-        tree_frame.grid_columnconfigure(0, weight=1)
-
-        self._div_tree.tag_configure("good", background="#0d3320", foreground=GREEN_C)
-        self._div_tree.tag_configure("bad", background="#2e1a1a", foreground=RED_C)
-        self._div_tree.tag_configure("strong_buy", foreground=GREEN_C)
-        self._div_tree.tag_configure("buy", foreground="#7bed9f")
-        self._div_tree.tag_configure("neutral", foreground=ACCENT)
-        self._div_tree.tag_configure("sell", foreground=RED_C)
-        self._div_tree.tag_configure("strong_sell", foreground="#ff4757")
-
-        self._div_tree.bind("<Double-1>", self._on_dividend_row_double_click)
-
-        _, detail_card = _make_card(f, title=None, padx=8, pady=6,
-                                     fill="x", margin_x=12, margin_y=(2, 8))
-        self._div_detail = scrolledtext.ScrolledText(
-            detail_card, font=FONT_MONO_SM, bg=BG_SECTION, fg=FG,
-            height=6, wrap="word", highlightthickness=0)
-        self._div_detail.pack(fill="x")
-        self._div_detail.insert("1.0",
-            "Click 'Scan for Dividend Stocks' to scan all screener tickers and list only those with dividends. "
-            "Uses same analysis as main screener (insider + ML + valuation). Verdict: Good dividend = strong company + stable yield.")
 
     def _build_market_sectors(self):
         """Build Market & Sectors tab: overall market sentiment + sector list (Bullish/Bearish)."""
@@ -5047,174 +4828,6 @@ class StockPredictorApp(tk.Tk):
                         "Market Alert",
                         f"{a.scope}: {a.scope_name}\n\n{a.title}\n\nSuggested action: {a.suggested_action}\n\n{a.body[:400]}",
                     )
-
-    def _on_dividend_row_double_click(self, event=None):
-        """Double-click on dividend row: load that ticker into search and run analysis."""
-        sel = self._div_tree.selection()
-        if not sel:
-            return
-        vals = self._div_tree.item(sel[0], "values")
-        if len(vals) >= 3:
-            ticker_cell = str(vals[2])  # Ticker column (Rank=0, Signal=1, Ticker=2)
-            ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
-            self._ticker_var.set(ticker)
-            self._run_analysis()
-
-    def _run_dividend_screener(self):
-        """Start the dividend screener scan in a background thread."""
-        if self._dividend_screener_running:
-            return
-        self._dividend_screener_running = True
-        self._div_scan_btn.config(state="disabled", text="Scanning...")
-        self._div_progress.config(text="Starting dividend scan...")
-        threading.Thread(target=self._dividend_screener_worker, daemon=True).start()
-
-    def _dividend_screener_worker(self):
-        """Background: same universe as regular screener, run full analysis (screen_single_stock), keep only dividend stocks, rank by score + dividend."""
-        results: List[DividendScreenerResult] = []
-        start = time.time()
-
-        def progress_cb(msg):
-            self.after(0, lambda m=msg: self._div_progress.config(text=f"LIVE: {m}"))
-
-        try:
-            progress_cb("Discovering tickers (same as main screener)...")
-            discovered = discover_insider_tickers(
-                lookback_days=SCREENER_LOOKBACK_DAYS, progress_cb=progress_cb)
-        except Exception as exc:
-            logger.warning("Dividend discovery failed, using seed: %s", exc)
-            discovered = list(
-                set(SCREENER_SEED) | set(DOW_JONES_30) | set(NASDAQ_100)
-                | set(DIVIDEND_SCREENER_SEED)
-            )
-        universe = list(discovered)
-        total = len(universe)
-        progress_cb(f"Scanning {total} tickers for dividend stocks (full analysis)...")
-        max_workers = min(4, total)
-        completed = 0
-
-        def scan_one(ticker: str):
-            try:
-                sr = screen_single_stock(ticker)
-                if sr is None or (getattr(sr, "dividend_yield", 0) or 0) <= 0:
-                    return (ticker, None)
-                div_r = build_dividend_result_from_screener(sr)
-                return (ticker, div_r)
-            except Exception:
-                return (ticker, None)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futures = {ex.submit(scan_one, t): t for t in universe}
-            for fut in concurrent.futures.as_completed(futures):
-                ticker = futures[fut]
-                try:
-                    t, r = fut.result()
-                    if r is not None:
-                        results.append(r)
-                except Exception:
-                    pass
-                completed += 1
-                self.after(0, lambda c=completed, tot=total, tkr=ticker:
-                           self._div_progress.config(
-                               text=f"LIVE: Scanning {c}/{tot}: {tkr}... ({len(results)} dividend stocks)"))
-        results.sort(key=lambda x: (-x.combined_score, -x.dividend_score, -x.dividend_yield_pct))
-        self._dividend_results = results
-        elapsed = time.time() - start
-        self.after(0, lambda: self._finalize_dividend_screener(results, total, elapsed))
-
-    def _sort_dividend_by_volume(self, results: list) -> list:
-        """Sort dividend results by volume: No filter, Highest to lowest, or Lowest to highest (uses _div_* vars)."""
-        mode = (getattr(self, "_div_volume_sort_var", None) or tk.StringVar(value="No filter")).get()
-        mode = (mode or "No filter").strip()
-        if mode == "No filter":
-            return sorted(results, key=lambda r: (-getattr(r, "combined_score", 0), -getattr(r, "dividend_score", 0)))
-        if mode == "Lowest to highest":
-            return sorted(results, key=lambda r: (getattr(r, "trade_frequency_adv", 0), -getattr(r, "combined_score", 0)))
-        return sorted(results, key=lambda r: (-getattr(r, "trade_frequency_adv", 0), -getattr(r, "combined_score", 0)))
-
-    def _get_filtered_dividend_results(self, results: list) -> list:
-        """Apply same filter/sort pipeline as main screener to dividend results (uses _div_* vars)."""
-        if not results:
-            return []
-        sorted_results = self._sort_dividend_by_volume(list(results))
-        price_sort = (getattr(self, "_div_price_sort_var", None) or tk.StringVar(value="No filter")).get()
-        price_sort = (price_sort or "No filter").strip()
-        if price_sort == "Lowest to highest":
-            sorted_results = sorted(sorted_results, key=lambda r: getattr(r, "last_price", None) or getattr(r, "price", 0) or 0)
-        elif price_sort == "Highest to lowest":
-            sorted_results = sorted(sorted_results, key=lambda r: -(getattr(r, "last_price", None) or getattr(r, "price", 0) or 0))
-        filter_name = (getattr(self, "_div_filter_var", None) or tk.StringVar(value="None")).get()
-        filtered = _filter_screener_results(sorted_results, (filter_name or "None").strip())
-        fv_filter = (getattr(self, "_div_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
-        perf = (getattr(self, "_div_performance_var", None) or tk.StringVar(value="No filter")).get()
-        tf = (getattr(self, "_div_timeframe_var", None) or tk.StringVar(value="Today")).get()
-        filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
-        vol_trend = (getattr(self, "_div_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
-        return filtered
-
-    def _apply_dividend_show_limit(self):
-        """When user changes 'Show N' or any filter, redraw dividend table from _dividend_results."""
-        if not getattr(self, "_dividend_results", None):
-            return
-        try:
-            show_limit = int(self._div_show_count_var.get() or 100)
-        except (ValueError, TypeError):
-            show_limit = 100
-        show_limit = max(1, show_limit)
-        filtered = self._get_filtered_dividend_results(self._dividend_results)
-        self._populate_dividend_table(filtered[:show_limit])
-
-    def _populate_dividend_table(self, results_to_show: list):
-        """Fill the dividend tree with the given list (already limited by show count)."""
-        for row in self._div_tree.get_children():
-            self._div_tree.delete(row)
-        def _fmt_pct(v):
-            if v is None:
-                return "—"
-            return f"{'+' if v >= 0 else ''}{v:.2f}%"
-        for rank, r in enumerate(results_to_show, 1):
-            tag = "good" if r.verdict == "Good dividend" else "bad"
-            signal = getattr(r, "signal", "NEUTRAL")
-            signal_display = signal if signal != "NEUTRAL" else "Mixed signals"
-            score = getattr(r, "combined_score", 0)
-            payout_str = f"{r.payout_ratio_pct:.0f}%" if r.payout_ratio_pct is not None else "—"
-            div_sign = "✓" if r.verdict == "Good dividend" else "✗"
-            ticker_display = f"{div_sign} {r.ticker}"
-            sig_tag = signal.replace(" ", "_").lower() if signal else "neutral"
-            if sig_tag not in ("strong_buy", "buy", "neutral", "sell", "strong_sell"):
-                sig_tag = "neutral"
-            d1 = _fmt_pct(getattr(r, "return_1d_pct", None))
-            d2 = _fmt_pct(getattr(r, "return_1w_pct", None))
-            d3 = _fmt_pct(getattr(r, "return_1m_pct", None))
-            d4 = _fmt_pct(getattr(r, "return_1y_pct", None))
-            self._div_tree.insert("", "end", values=(
-                rank, signal_display, ticker_display, r.company_name[:20], r.sector[:12], f"${r.price:,.2f}",
-                d1, d2, d3, d4, f"{score:.0f}", f"{r.dividend_yield_pct:.2f}%", r.yield_stability, payout_str,
-                f"{r.dividend_score:.0f}", r.verdict,
-            ), tags=(tag, sig_tag))
-
-    def _finalize_dividend_screener(self, results: list, total: int, elapsed: float):
-        """Populate dividend table and re-enable button. Applies same filters as main screener."""
-        self._dividend_screener_running = False
-        self._div_scan_btn.config(state="normal", text="  Scan for Dividend Stocks")
-        ts = dt.datetime.now().strftime("%H:%M:%S")
-        self._div_progress.config(text=f"Done at {ts} — {len(results)} dividend stocks in {int(elapsed)}s")
-
-        try:
-            show_limit = int(self._div_show_count_var.get() or 100)
-        except (ValueError, TypeError):
-            show_limit = 100
-        show_limit = max(1, show_limit)
-        filtered = self._get_filtered_dividend_results(results)
-        self._populate_dividend_table(filtered[:show_limit])
-
-        self._div_detail.delete("1.0", "end")
-        self._div_detail.insert("1.0",
-            f"Scan complete. {len(results)} dividend stocks (from {total} scanned). Ranked by combined score + dividend quality. "
-            f"Good dividend = BUY/STRONG BUY company + stable sustainable yield.\n\n"
-            f"Top 5: " + ", ".join(r.ticker for r in filtered[:5]) + ".")
 
     # ── Screener row interaction ─────────────────────────────────────
     def _on_screener_select(self, event=None):
@@ -5561,6 +5174,8 @@ class StockPredictorApp(tk.Tk):
             sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
+        if filter_name == "Short-term momentum":
+            filtered = _sort_short_term_momentum(filtered)
         signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
         filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
@@ -5605,6 +5220,8 @@ class StockPredictorApp(tk.Tk):
             sorted_results = sorted(sorted_results, key=lambda r: -r.last_price)
         filter_name = (self._screener_filter_var.get() or "None").strip()
         filtered = _filter_screener_results(sorted_results, filter_name)
+        if filter_name == "Short-term momentum":
+            filtered = _sort_short_term_momentum(filtered)
         signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
         filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
@@ -5631,6 +5248,7 @@ class StockPredictorApp(tk.Tk):
         rank_desc = {"No filter": "RANKED BY COMBINED SCORE ONLY",
                      "Lowest to highest": "RANKED BY VOLUME (lowest first), THEN COMBINED SCORE",
                      "Highest to lowest": "RANKED BY VOLUME (highest first), THEN COMBINED SCORE"}.get(vol_mode, "RANKED BY COMBINED SCORE ONLY")
+        filter_name = (self._screener_filter_var.get() or "None").strip()
         lines = [
             "=" * 75,
             f"  INSIDER SCREENER — SCAN #{self._screener_scan_count} at {timestamp}",
@@ -5642,6 +5260,8 @@ class StockPredictorApp(tk.Tk):
             f"  Lookback: {SCREENER_LOOKBACK_DAYS} days  |  "
             f"Scoring: 55% insider + 45% ML",
         ]
+        if filter_name == "Short-term momentum":
+            lines.append("  Filter: Short-term momentum — Undervalued, high or rising trade frequency, analyst Buy/Strong Buy, generally bullish (ML/insider/returns) even if down lately. Candidates for short-term mean reversion.")
         if self._screener_auto:
             lines.append(
                 f"  Auto-refresh: every {self._screen_interval_var.get()} min "
@@ -5725,10 +5345,11 @@ class StockPredictorApp(tk.Tk):
             horizon = self._horizon_var.get()
 
             self._set_status(f"Fetching data for {ticker} (price, info, insider)...")
+            fetcher = self._data_fetcher
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-                fut_price = ex.submit(fetch_stock_data, ticker, period)
-                fut_info = ex.submit(fetch_company_info, ticker)
-                fut_insider = ex.submit(fetch_all_insider_data, ticker)
+                fut_price = ex.submit(fetcher.fetch_stock_data, ticker, period)
+                fut_info = ex.submit(fetcher.fetch_company_info, ticker)
+                fut_insider = ex.submit(fetcher.fetch_all_insider_data, ticker)
                 try:
                     price_df = fut_price.result(timeout=60)
                 except Exception:
@@ -5749,48 +5370,20 @@ class StockPredictorApp(tk.Tk):
             self._flags = flags
 
             self._set_status("Engineering features...")
-            feature_df = build_feature_matrix(price_df, insider_df, target_horizon=horizon)
+            feature_df = self._ml_pipeline.build_features(price_df, insider_df, target_horizon=horizon)
             self._feature_df = feature_df
 
             self._set_status("Training ML models (RF, GBM, LR, Ensemble)...")
-            X_train, X_test, y_train, y_test, feat_names = prepare_data(feature_df)
-            results = train_and_evaluate(X_train, X_test, y_train, y_test, feat_names)
+            results, best_name, direction, confidence = self._ml_pipeline.train_and_predict(feature_df)
             self._model_results = results
+            confidence = float(confidence)
 
-            best_name = max(results, key=lambda k: results[k].f1)
-            meta = {"Target", "Target_Return", "Open", "High", "Low", "Close", "Volume"}
-            feat_cols = [c for c in feature_df.columns if c not in meta]
-            full_model = build_ensemble()
-            full_model.fit(feature_df[feat_cols], feature_df["Target"])
-            direction, confidence = predict_next(full_model, feature_df[feat_cols])
-
-            # ── Multi-horizon predictions (1W / 2W / 1M) ───────────
             self._set_status("Training multi-horizon models (1W, 2W, 1M)...")
-            multi_horizon_preds = {}
-            for h_label, h_days in [("1W", 5), ("2W", 10), ("1M", 21)]:
-                try:
-                    h_feat = build_feature_matrix(price_df, insider_df, target_horizon=h_days)
-                    h_meta = {"Target", "Target_Return", "Open", "High", "Low", "Close", "Volume"}
-                    h_cols = [c for c in h_feat.columns if c not in h_meta]
-                    h_model = build_ensemble()
-                    h_model.fit(h_feat[h_cols], h_feat["Target"])
-                    h_dir, h_conf = predict_next(h_model, h_feat[h_cols])
-                    # Estimate expected return from recent Target_Return distribution
-                    recent_rets = h_feat["Target_Return"].tail(60)
-                    avg_up = recent_rets[recent_rets > 0].mean() if (recent_rets > 0).any() else 0.02
-                    avg_dn = recent_rets[recent_rets <= 0].mean() if (recent_rets <= 0).any() else -0.02
-                    est_return = (avg_up * h_conf) if h_dir == 1 else (avg_dn * h_conf)
-                    multi_horizon_preds[h_label] = {
-                        "direction": h_dir, "confidence": h_conf,
-                        "est_return": est_return, "days": h_days,
-                    }
-                except Exception as exc:
-                    logger.warning("Multi-horizon %s failed: %s", h_label, exc)
-                    multi_horizon_preds[h_label] = None
+            multi_horizon_preds = self._ml_pipeline.multi_horizon_predict(price_df, insider_df)
 
             self._set_status(f"Fetching current news for {ticker}...")
             try:
-                news_items = fetch_news(ticker, info.get("name", ticker))
+                news_items = self._data_fetcher.fetch_news(ticker, info.get("name", ticker))
             except Exception:
                 news_items = []
             self._news_items = news_items
@@ -5969,13 +5562,13 @@ class StockPredictorApp(tk.Tk):
             news_label = "N/A"
             news_color = DIM
 
-        # Vol Trend uses larger font so ▲▲/▼▼/── are more obvious
+        # Trade frequency trend uses larger font so ▲▲/▼▼/── are more obvious
         VOL_TREND_FONT = ("Segoe UI", 16, "bold")
         stats = [
             (f"${last_price:,.2f}", "Last Close", FG, None),
             (f"{ret_1d:+.2f}%", "1-Day Return", GREEN_C if ret_1d >= 0 else RED_C, None),
             (trade_freq_val, "Trade Freq", ACCENT, None),
-            (vol_trend_val, "Vol Trend", vol_trend_color, VOL_TREND_FONT),
+            (vol_trend_val, "Trade Freq Trend", vol_trend_color, VOL_TREND_FONT),
             (news_label, "News Sentiment", news_color, None),
             (f"{results[best_name].accuracy*100:.1f}%", "Best Accuracy", ACCENT, None),
             (f"{results[best_name].roc_auc:.3f}", "ROC AUC", ACCENT, None),
@@ -6107,45 +5700,40 @@ class StockPredictorApp(tk.Tk):
                 f"High ML confidence ({confidence*100:.1f}%)")
 
         strength = len(bull_factors) - len(bear_factors)
-        if abs(strength) >= 4:
+        # Broader conviction bands: more analyses get HIGH so BUY/SHORT is more common
+        if abs(strength) >= 3:
             conviction = "VERY HIGH"
-        elif abs(strength) >= 2:
-            conviction = "HIGH"
         elif abs(strength) >= 1:
-            conviction = "MODERATE"
+            conviction = "HIGH"
         else:
-            conviction = "LOW (mixed signals)"
+            conviction = "LOW (mixed signals)"  # tie; verdict still follows ML direction
 
-        # ── Action Verdict (BUY / SHORT / IGNORE + Long/Short term) ───
-        action, term = _action_verdict(
-            direction, confidence, valuation_undervalued, valuation_overvalued,
-            stance, conviction, len(bull_factors), len(bear_factors),
-        )
-        if action == "BUY":
+        # ── Action = real analyst consensus only (Yahoo Finance); no app opinion ───
+        expert_signal, expert_detail = self._data_fetcher.fetch_analyst_signal(ticker)
+        av_text = expert_signal if expert_signal else "No analyst rating"
+        av_detail = expert_detail if expert_detail else "Analyst consensus not available (e.g. Yahoo Finance)."
+        if av_text in ("STRONG BUY", "BUY"):
             av_color = GREEN_C
-            av_text = f"BUY  —  {term}" if term else "BUY"
-            av_detail = "Analysis supports buying. " + ("Undervalued + strong conviction → hold long-term." if term == "Long-term" else "Consider as a shorter-term trade.")
-        elif action == "SHORT":
+        elif av_text in ("SELL", "STRONG SELL"):
             av_color = RED_C
-            av_text = f"SHORT  —  {term}" if term else "SHORT"
-            av_detail = "Analysis supports shorting. " + ("Overvalued + strong conviction → short long-term." if term == "Long-term" else "Consider as a shorter-term trade.")
         else:
             av_color = ORANGE_C
-            av_text = "Mixed signals/Unknown"
-            av_detail = "Mixed or conflicting signals; no clear edge. Stay on the sidelines."
         cache = getattr(self, "_dashboard_verdict_cache", None)
         if cache is not None:
-            cache[ticker] = action  # BUY | SHORT | IGNORE
+            cache[ticker] = "BUY" if av_text in ("STRONG BUY", "BUY") else ("SHORT" if av_text in ("SELL", "STRONG SELL") else "IGNORE")
         self._action_verdict_label.config(text=f"{ticker}  →  {av_text}", fg=av_color)
         self._action_verdict_detail.config(text=av_detail, fg=FG)
-        holding_text = _holding_period_text(action, term)
-        self._action_holding_label.config(text=holding_text)
-        self._action_holding_label.pack(anchor="w", pady=(4, 0))
+        hold_period_text = _suggested_hold_period_from_analyst(av_text)
+        self._action_hold_period_label.config(text=hold_period_text, fg=ACCENT)
+        self._action_hold_period_label.pack(anchor="w", pady=(6, 0))
+        source_text = "Source: Analyst consensus (Yahoo Finance). Not investment advice."
+        self._action_holding_label.config(text=source_text, fg=DIM)
+        self._action_holding_label.pack(anchor="w", pady=(2, 0))
 
-        holding_line = _holding_period_text(action, term)
+        holding_line = f"{hold_period_text}\n  {source_text}"
         lines = [
             f"{'='*70}",
-            f"  ACTION VERDICT:  {av_text}  —  {av_detail}",
+            f"  ANALYST RECOMMENDATION:  {av_text}  —  {av_detail}",
             f"{'='*70}",
         ]
         if holding_line:
