@@ -526,6 +526,7 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
     )
 
     try:
+        shares = info.get("sharesOutstanding", 0.0) or 0.0
         # ── Extract fundamentals (with fallbacks when Yahoo blocks detailed info) ─
         eps = info.get("trailingEps") or info.get("epsTrailingTwelveMonths", 0.0) or 0.0
         if not eps or eps == 0:
@@ -533,10 +534,19 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                 fin = getattr(stock, "financials", None)
                 if fin is not None and not fin.empty and "Net Income" in fin.columns:
                     ni = fin["Net Income"].dropna()
+                    if len(ni) > 0 and shares and shares > 0:
+                        eps = float(ni.iloc[0]) / float(shares)
+            except Exception:
+                pass
+        if (not eps or eps == 0) and shares:
+            try:
+                q = getattr(stock, "quarterly_income_stmt", None)
+                if q is not None and not q.empty and "Net Income" in q.columns:
+                    ni = q["Net Income"].dropna()
                     if len(ni) > 0:
-                        sh = info.get("sharesOutstanding") or 0
-                        if sh and sh > 0:
-                            eps = float(ni.iloc[0]) / float(sh)
+                        ttm_ni = float(ni.iloc[:4].sum()) if len(ni) >= 4 else float(ni.iloc[0])
+                        if ttm_ni and shares > 0:
+                            eps = ttm_ni / float(shares)
             except Exception:
                 pass
         result.eps = eps
@@ -556,12 +566,32 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         result.eps_growth_5y = eps_growth_pct
 
         book_value = info.get("bookValue", 0.0) or 0.0
+        if (not book_value or book_value <= 0) and shares > 0:
+            try:
+                bal = getattr(stock, "quarterly_balance_sheet", None) or getattr(stock, "balance_sheet", None)
+                if bal is not None and not bal.empty:
+                    eq = None
+                    if "Total Stockholder Equity" in bal.columns:
+                        eq = bal["Total Stockholder Equity"].dropna()
+                    elif "Stockholders Equity" in bal.columns:
+                        eq = bal["Stockholders Equity"].dropna()
+                    if eq is not None and len(eq) > 0 and shares > 0:
+                        book_value = float(eq.iloc[0]) / float(shares)
+            except Exception:
+                pass
         result.book_value_per_share = book_value
 
         fcf = info.get("freeCashflow", 0.0) or 0.0
+        if (not fcf or fcf == 0) and shares > 0:
+            try:
+                cf = getattr(stock, "cashflow", None)
+                if cf is not None and not cf.empty and "Free Cash Flow" in cf.columns:
+                    fcf_series = cf["Free Cash Flow"].dropna()
+                    if len(fcf_series) > 0:
+                        fcf = float(fcf_series.iloc[0])
+            except Exception:
+                pass
         result.free_cash_flow = fcf
-
-        shares = info.get("sharesOutstanding", 0.0) or 0.0
 
         rev_growth = info.get("revenueGrowth", 0.0) or 0.0
 
@@ -636,6 +666,14 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
 #  REPORT GENERATOR
 # ─────────────────────────────────────────────────────────────────────
 
+def _dividend_yield_to_pct(dy: Optional[float]) -> float:
+    """Convert dividend yield to display percent. Yahoo may return 0.04 (4%) or 4.0 (4%)."""
+    if dy is None or dy == 0:
+        return 0.0
+    dy = float(dy)
+    return dy * 100 if 0 < dy < 1 else dy
+
+
 def generate_valuation_report(result: ValuationResult) -> str:
     """Format a ValuationResult into a readable text report."""
     lines = []
@@ -692,7 +730,7 @@ def generate_valuation_report(result: ValuationResult) -> str:
         ("Free Cash Flow", v.free_cash_flow, "${:,.0f}"),
         ("EPS Growth Est", v.eps_growth_5y, "{:.1f}%/yr"),
         ("Revenue Growth", (v.revenue_growth or 0) * 100, "{:.1f}%/yr"),
-        ("Dividend Yield", (v.dividend_yield or 0) * 100, "{:.2f}%"),
+        ("Dividend Yield", _dividend_yield_to_pct(v.dividend_yield), "{:.2f}%"),
         ("Debt/Equity", v.debt_to_equity, "{:.2f}"),
         ("Return on Equity", (v.roe or 0) * 100, "{:.1f}%"),
     ]

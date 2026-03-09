@@ -125,7 +125,8 @@ class DataFetcher:
         dy = info.get("dividendYield") or 0
         try:
             dy = float(dy)
-            if 0 < dy < 2:
+            # Yahoo often returns decimal (0.04 = 4%); only convert when clearly decimal (0 < x < 1)
+            if 0 < dy < 1:
                 dy = dy * 100
         except (TypeError, ValueError):
             dy = 0
@@ -1578,6 +1579,93 @@ def _compute_trade_frequency(price_df: pd.DataFrame) -> dict:
                 out["trend"] = "Down"
             else:
                 out["trend"] = "Flat"
+    return out
+
+
+def _suggest_buy_sell_prices(
+    price_df: pd.DataFrame,
+    insider_df: pd.DataFrame,
+    vol_metrics: dict,
+    net_insider: int = 0,
+) -> dict:
+    """
+    Suggest buy and sell price levels based on frequency trends and buyer/seller patterns.
+    Returns dict: suggested_buy, suggested_sell, reasoning (all optional).
+    """
+    out = {"suggested_buy": None, "suggested_sell": None, "reasoning": ""}
+    if price_df is None or price_df.empty or "Close" not in price_df.columns:
+        return out
+    closes = price_df["Close"].dropna()
+    if len(closes) < 10:
+        return out
+    current = float(closes.iloc[-1])
+    # Recent range: 20-day and 60-day
+    lookback_20 = min(20, len(closes))
+    lookback_60 = min(60, len(closes))
+    low_20 = float(closes.iloc[-lookback_20:].min())
+    high_20 = float(closes.iloc[-lookback_20:].max())
+    low_60 = float(closes.iloc[-lookback_60:].min())
+    high_60 = float(closes.iloc[-lookback_60:].max())
+    # Percentiles for support/resistance
+    p15 = float(np.percentile(closes.iloc[-lookback_20:], 15))
+    p85 = float(np.percentile(closes.iloc[-lookback_20:], 85))
+    # Insider average buy/sell price (from value/shares if available)
+    avg_buy_price = None
+    avg_sell_price = None
+    if insider_df is not None and not insider_df.empty:
+        for col in ("value", "shares", "transaction_type"):
+            if col not in insider_df.columns:
+                break
+        else:
+            insider = insider_df.copy()
+            insider["date"] = pd.to_datetime(insider["date"], errors="coerce")
+            insider = insider.dropna(subset=["date"])
+            txt = insider["transaction_type"].astype(str).str.lower()
+            buys = insider[txt.str.contains("purchase|buy|acquisition|award", regex=True, na=False)]
+            sells = insider[txt.str.contains("sale|sell|dispos", regex=True, na=False)]
+            for side, df_side in (("buy", buys), ("sell", sells)):
+                if df_side.empty:
+                    continue
+                val = pd.to_numeric(df_side["value"], errors="coerce").replace(0, np.nan)
+                sh = pd.to_numeric(df_side["shares"], errors="coerce").replace(0, np.nan)
+                price_per_share = val / sh
+                price_per_share = price_per_share.dropna()
+                if not price_per_share.empty:
+                    avg = float(price_per_share.mean())
+                    if side == "buy":
+                        avg_buy_price = avg
+                    else:
+                        avg_sell_price = avg
+    trend = (vol_metrics.get("trend") or "—").strip()
+    # Build suggested buy: prefer support zone (recent low / p15) and insider buy cluster
+    buy_candidates = [low_20, p15]
+    if avg_buy_price is not None and low_60 <= avg_buy_price <= high_60:
+        buy_candidates.append(avg_buy_price)
+    suggested_buy = round(min(buy_candidates), 2) if buy_candidates else round(low_20, 2)
+    # Suggested sell: resistance (recent high / p85) and insider sell cluster
+    sell_candidates = [high_20, p85]
+    if avg_sell_price is not None and low_60 <= avg_sell_price <= high_60 * 1.2:
+        sell_candidates.append(avg_sell_price)
+    suggested_sell = max(sell_candidates) if sell_candidates else high_20
+    suggested_sell = round(suggested_sell, 2)
+    # Reasoning
+    parts = []
+    if trend == "Up":
+        parts.append("Trade frequency trend is up")
+    elif trend == "Down":
+        parts.append("Trade frequency trend is down")
+    if net_insider > 0:
+        parts.append("net insider buying")
+    elif net_insider < 0:
+        parts.append("net insider selling")
+    if avg_buy_price is not None:
+        parts.append(f"insider buy avg ${avg_buy_price:,.2f}")
+    if avg_sell_price is not None:
+        parts.append(f"insider sell avg ${avg_sell_price:,.2f}")
+    parts.append(f"20d range ${low_20:,.2f}–${high_20:,.2f}")
+    out["suggested_buy"] = suggested_buy
+    out["suggested_sell"] = suggested_sell
+    out["reasoning"] = "; ".join(parts) if parts else "Based on recent price range."
     return out
 
 
@@ -3671,6 +3759,23 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
         self._fair_value_detail.pack(anchor="w", pady=(4, 0))
 
+        # ── Suggested Buy / Sell (frequency + insider patterns) ───────
+        _, buy_sell_card = _make_card(f, title="Suggested Buy / Sell",
+                                       border_color=GREEN_C, padx=16, pady=10,
+                                       margin_x=16, margin_y=(2, 4))
+        self._buy_price_label = tk.Label(
+            buy_sell_card, text="Buy: —",
+            font=("Segoe UI", 13, "bold"), bg=BG_CARD, fg=GREEN_C)
+        self._buy_price_label.pack(anchor="w")
+        self._sell_price_label = tk.Label(
+            buy_sell_card, text="Sell: —",
+            font=("Segoe UI", 13, "bold"), bg=BG_CARD, fg=RED_C)
+        self._sell_price_label.pack(anchor="w", pady=(2, 0))
+        self._buy_sell_reason_label = tk.Label(
+            buy_sell_card, text="",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
+        self._buy_sell_reason_label.pack(anchor="w", pady=(4, 0))
+
         # ── NEWS SENTIMENT (Bullish / Bearish / Neutral) ─────────────
         _, news_stance_card = _make_card(f, title="News Sentiment",
                                           border_color=ORANGE_C, padx=16, pady=10,
@@ -5270,8 +5375,8 @@ class StockPredictorApp(tk.Tk):
             div_y = getattr(r, "dividend_yield", 0) or 0
             try:
                 div_pct = float(div_y)
-                if 0 < div_pct <= 1:
-                    div_pct = div_pct * 100
+                if 0 < div_pct < 1:
+                    div_pct = div_pct * 100  # decimal (0.01) -> percent (1.0)
                 div_str = f"{div_pct:.2f}%" if div_pct > 0 else "—"
             except (TypeError, ValueError):
                 div_str = "—"
@@ -5592,13 +5697,13 @@ class StockPredictorApp(tk.Tk):
         last_price = float(price_df["Close"].iloc[-1]) if price_df is not None and len(price_df) > 0 else 0.0
         if getattr(self, "_screener_fair_value_cache", None) and self._screener_fair_value_cache[0] == ticker and self._screener_fair_value_cache[1] is not None:
             screener_fv = self._screener_fair_value_cache
-        if valuation and getattr(valuation, "composite_fair_value", None) and valuation.composite_fair_value and valuation.composite_fair_value > 0 and getattr(valuation, "composite_verdict", "") != "DATA LIMITED":
+        if valuation and getattr(valuation, "composite_fair_value", None) and valuation.composite_fair_value and valuation.composite_fair_value > 0:
             v = valuation
             curr, fv = v.current_price, v.composite_fair_value
             prem = v.composite_premium_pct or 0
             data_limited = getattr(v, "composite_verdict", "") == "DATA LIMITED"
             if data_limited:
-                fv_verdict = "Data limited (showing current price)"
+                fv_verdict = "Current price (limited data)"
                 fv_color = DIM
                 self._fair_value_verdict.config(
                     text=f"{ticker}  →  {fv_verdict}", fg=fv_color)
@@ -5607,7 +5712,8 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Insufficient fundamental data for full valuation.", fg=DIM)
+                    text="Earnings/balance sheet data unavailable (Yahoo may rate-limit). Price shown for reference. Try Valuation tab or run again later.",
+                    fg=DIM)
             elif curr > 0 and fv > 0:
                 valuation_undervalued = curr < fv * 0.90
                 valuation_overvalued = curr > fv * 1.10
@@ -5669,13 +5775,13 @@ class StockPredictorApp(tk.Tk):
                 price_to_show = last_price
             if price_to_show and price_to_show > 0:
                 self._fair_value_verdict.config(
-                    text=f"{ticker}  →  Current price (full fair value unavailable)", fg=DIM)
+                    text=f"{ticker}  →  Current price (valuation data limited)", fg=DIM)
                 self._fair_value_big.config(
                     text=f"Current price: ${price_to_show:,.2f}", fg=ACCENT)
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Insufficient fundamental data for full valuation. Price shown for reference.",
+                    text="Earnings/balance sheet data unavailable. Price shown for reference. Try Valuation tab or run again later.",
                     fg=DIM)
             else:
                 self._fair_value_verdict.config(
@@ -5710,6 +5816,23 @@ class StockPredictorApp(tk.Tk):
         vol_trend_val = {"Up": "▲▲  UP", "Down": "▼▼  DOWN", "Flat": "──  FLAT"}.get(vol_metrics["trend"], "—")
         vol_trend_color = GREEN_C if vol_metrics["trend"] == "Up" else RED_C if vol_metrics["trend"] == "Down" else DIM
 
+        # Suggested Buy / Sell from frequency trends and insider patterns
+        net_insider = 0
+        if insider_df is not None and not insider_df.empty and "transaction_type" in insider_df.columns:
+            txt = insider_df["transaction_type"].astype(str).str.lower()
+            n_buys = txt.str.contains("purchase|buy|acquisition|award", regex=True, na=False).sum()
+            n_sells = txt.str.contains("sale|sell|dispos", regex=True, na=False).sum()
+            net_insider = int(n_buys - n_sells)
+        buy_sell = _suggest_buy_sell_prices(price_df, insider_df, vol_metrics, net_insider)
+        if getattr(self, "_buy_price_label", None) is not None:
+            self._buy_price_label.config(
+                text=f"Consider buying near:  ${buy_sell['suggested_buy']:,.2f}" if buy_sell.get("suggested_buy") else "Buy: —")
+            self._sell_price_label.config(
+                text=f"Consider selling near: ${buy_sell['suggested_sell']:,.2f}" if buy_sell.get("suggested_sell") else "Sell: —")
+            self._buy_sell_reason_label.config(
+                text=buy_sell.get("reasoning") or "Based on recent price range and insider activity.",
+                fg=DIM)
+
         # News sentiment summary
         if news_items:
             pos_n = sum(1 for n in news_items if _simple_sentiment(
@@ -5726,8 +5849,8 @@ class StockPredictorApp(tk.Tk):
         div_yield = info.get("dividend_yield") or (getattr(valuation, "dividend_yield", None) if valuation else None)
         try:
             div_pct = float(div_yield) if div_yield is not None else None
-            if div_pct is not None and div_pct <= 1 and div_pct > 0:
-                div_pct = div_pct * 100  # e.g. 0.04 -> 4%
+            if div_pct is not None and 0 < div_pct < 1:
+                div_pct = div_pct * 100  # decimal (0.01) -> percent (1.0)
         except (TypeError, ValueError):
             div_pct = None
         div_display = f"{div_pct:.2f}%" if div_pct and div_pct > 0 else "—"
@@ -6595,7 +6718,7 @@ class StockPredictorApp(tk.Tk):
             stat_items.append((f"${v.eps:.2f}", "EPS (TTM)", FG))
         dy = getattr(v, "dividend_yield", None)
         if dy is not None and float(dy) > 0:
-            dy_pct = float(dy) * 100 if float(dy) <= 1 else float(dy)
+            dy_pct = float(dy) * 100 if 0 < float(dy) < 1 else float(dy)
             stat_items.append((f"{dy_pct:.2f}%", "Dividend Yield", FG))
         for val, label, clr in stat_items[:7]:
             _make_stat_box(self._val_stats_frame, val, label, color=clr,
