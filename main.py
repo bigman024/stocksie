@@ -19,6 +19,7 @@ import datetime as dt
 import logging
 import os
 import sys
+import webbrowser
 import threading
 import time
 import tkinter as tk
@@ -319,6 +320,7 @@ class Alert:
     reason: str
     timestamp: str
     full_summary: str = ""  # full summary sentence (no truncation), for popup
+    article_url: str = ""   # link to source article (when alert is from news)
 
 
 def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, str]]]:
@@ -349,6 +351,7 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                 summary = (n.get("summary") or "")
                 text = (title + " " + summary).lower()
                 one_line = title or summary
+                article_link = (n.get("link") or "").strip()
                 for phrase in CATALYST_BULLISH:
                     if phrase in text:
                         short = _short_alert_summary(one_line, "BUY")
@@ -363,6 +366,7 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                             reason=f"News catalyst: {phrase}",
                             timestamp=ts,
                             full_summary=full,
+                            article_url=article_link,
                         ))
                         break
                 for phrase in CATALYST_BEARISH:
@@ -379,6 +383,7 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                             reason=f"News catalyst: {phrase}",
                             timestamp=ts,
                             full_summary=full,
+                            article_url=article_link,
                         ))
                         break
         except Exception as exc:
@@ -4800,6 +4805,8 @@ class StockPredictorApp(tk.Tk):
         self._alerts_tree.tag_configure("warning", foreground=ORANGE_C)
         self._alerts_tree.tag_configure("info", foreground=FG)
         self._alerts_tree.bind("<Double-1>", self._on_alert_row_double_click)
+        self._alerts_tree.bind("<ButtonRelease-1>", self._on_alert_row_click)
+        self._alerts_open_link_after_id = None
 
         self.after(600, lambda: threading.Thread(target=self._alerts_worker, daemon=True).start())
 
@@ -4847,8 +4854,34 @@ class StockPredictorApp(tk.Tk):
                         f"{a.scope}: {a.scope_name}\n\n{a.title}\n\nSuggested action: {a.suggested_action}\n\n{a.body[:400]}",
                     )
 
+    def _on_alert_row_click(self, event=None):
+        """Single-click on alert row: if alert has an article link, open it after a short delay (so double-click opens popup only)."""
+        if getattr(self, "_alerts_open_link_after_id", None):
+            self.after_cancel(self._alerts_open_link_after_id)
+            self._alerts_open_link_after_id = None
+        sel = self._alerts_tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        try:
+            idx = int(iid)
+        except ValueError:
+            return
+        if idx < 0 or idx >= len(self._alerts_list):
+            return
+        a = self._alerts_list[idx]
+        url = getattr(a, "article_url", None) or ""
+        if url and url.startswith(("http://", "https://")):
+            def _open():
+                self._alerts_open_link_after_id = None
+                webbrowser.open(url)
+            self._alerts_open_link_after_id = self.after(300, _open)
+
     def _on_alert_row_double_click(self, event=None):
         """Double-click on alert row: open full-screen popup with entire summary and red X to close."""
+        if getattr(self, "_alerts_open_link_after_id", None):
+            self.after_cancel(self._alerts_open_link_after_id)
+            self._alerts_open_link_after_id = None
         sel = self._alerts_tree.selection()
         if not sel:
             return
@@ -4882,6 +4915,14 @@ class StockPredictorApp(tk.Tk):
         top_bar.pack_propagate(False)
         tk.Label(top_bar, text=f"  {a.scope}: {a.scope_name}  —  {a.level}",
                  font=("Segoe UI", 12, "bold"), bg=BG_CARD, fg=ORANGE_C).pack(side="left", pady=8)
+        article_url = getattr(a, "article_url", None) or ""
+        if article_url and article_url.startswith(("http://", "https://")):
+            open_btn = tk.Button(
+                top_bar, text="  Open article  ", font=("Segoe UI", 10, "bold"),
+                bg=ACCENT, fg="#000", activebackground="#00b894", activeforeground="#000",
+                relief="flat", padx=10, pady=2, cursor="hand2",
+                command=lambda: webbrowser.open(article_url))
+            open_btn.pack(side="right", padx=4, pady=6)
         close_btn = tk.Button(
             top_bar, text="  ✕  ", font=("Segoe UI", 14, "bold"),
             bg=RED_C, fg="#fff", activebackground="#cc3344", activeforeground="#fff",
