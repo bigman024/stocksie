@@ -4460,7 +4460,7 @@ class StockPredictorApp(tk.Tk):
         scr_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price",
                     "Day %", "1w %", "1m %", "1y %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
                     "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Freq Δ",
-                    "Valuation", "Fair $", "Alerts", "Type")
+                    "Valuation", "Fair $", "Div %", "Alerts", "Type")
         self._screen_tree = ttk.Treeview(tree_frame, columns=scr_cols,
                                           show="headings", height=20,
                                           style="Screener.Treeview")
@@ -4470,7 +4470,7 @@ class StockPredictorApp(tk.Tk):
             "Rank": 45, "Signal": 95, "Ticker": 65, "Company": 130, "Sector": 90,
             "Price": 80, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
             "Buys": 42, "Sells": 42, "Net": 42, "Key Insiders": 160, "Last Trade": 85,
-            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "Alerts": 45,
+            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "Div %": 52, "Alerts": 45,
             "Type": 72,
         }
         for c in scr_cols:
@@ -5121,6 +5121,14 @@ class StockPredictorApp(tk.Tk):
             vol_trend_str = {"Up": "▲▲", "Down": "▼▼", "Flat": "──"}.get(r.volume_trend, "—")
             val_str = r.valuation_verdict if r.valuation_verdict else "N/A"
             fair_str = f"${r.fair_value:,.2f}" if r.fair_value is not None else "—"
+            div_y = getattr(r, "dividend_yield", 0) or 0
+            try:
+                div_pct = float(div_y)
+                if 0 < div_pct <= 1:
+                    div_pct = div_pct * 100
+                div_str = f"{div_pct:.2f}%" if div_pct > 0 else "—"
+            except (TypeError, ValueError):
+                div_str = "—"
             # Action sign left of ticker: ▲ Buy, ▼ Short, — Mixed/Unknown
             action_sign = "▲" if r.signal in ("STRONG BUY", "BUY") else ("▼" if r.signal in ("SELL", "STRONG SELL") else "—")
             ticker_display = f"{action_sign} {r.ticker}"
@@ -5132,7 +5140,7 @@ class StockPredictorApp(tk.Tk):
                 f"{r.ml_bullish_pct:.0f}", r.total_buys, r.total_sells,
                 f"{'+' if r.net_insider >= 0 else ''}{r.net_insider}", r.notable_insiders[:25],
                 r.most_recent_trade, f"{sign}{r.price_change_since:.1f}%", vol_str, vol_trend_str,
-                val_str, fair_str, r.flags if r.flags > 0 else "-", asset_type_display,
+                val_str, fair_str, div_str, r.flags if r.flags > 0 else "-", asset_type_display,
             ), tags=tags)
             self._screener_base_prices[r.ticker] = r.last_price
 
@@ -5507,19 +5515,25 @@ class StockPredictorApp(tk.Tk):
                 fg=DIM)
             self._screener_fair_value_cache = None
         else:
-            # Show current price as reference when full valuation unavailable (DATA LIMITED)
+            # Show current price as reference when full valuation unavailable (DATA LIMITED / None / error)
+            price_to_show = None
             if valuation and getattr(valuation, "current_price", None) and valuation.current_price > 0:
+                price_to_show = valuation.current_price
+            elif last_price and last_price > 0:
+                price_to_show = last_price
+            if price_to_show and price_to_show > 0:
                 self._fair_value_verdict.config(
-                    text=f"{ticker}  →  Data limited (showing current price)", fg=DIM)
+                    text=f"{ticker}  →  Current price (full fair value unavailable)", fg=DIM)
                 self._fair_value_big.config(
-                    text=f"Current price: ${valuation.current_price:,.2f}", fg=ACCENT)
+                    text=f"Current price: ${price_to_show:,.2f}", fg=ACCENT)
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Insufficient fundamental data for full valuation. Run analysis or refresh.", fg=DIM)
+                    text="Insufficient fundamental data for full valuation. Price shown for reference.",
+                    fg=DIM)
             else:
                 self._fair_value_verdict.config(
-                    text="Fair value not available (insufficient fundamental data)", fg=DIM)
+                    text="Fair value not available (run analysis to see price)", fg=DIM)
                 self._fv_live_frame.pack_forget()
                 self._fair_value_big.config(text="")
                 self._live_price_big.config(text="")
@@ -5562,11 +5576,23 @@ class StockPredictorApp(tk.Tk):
             news_label = "N/A"
             news_color = DIM
 
+        # Dividend yield from company info or valuation (when applicable)
+        div_yield = info.get("dividend_yield") or (getattr(valuation, "dividend_yield", None) if valuation else None)
+        try:
+            div_pct = float(div_yield) if div_yield is not None else None
+            if div_pct is not None and div_pct <= 1 and div_pct > 0:
+                div_pct = div_pct * 100  # e.g. 0.04 -> 4%
+        except (TypeError, ValueError):
+            div_pct = None
+        div_display = f"{div_pct:.2f}%" if div_pct and div_pct > 0 else "—"
+        div_color = GREEN_C if div_pct and div_pct >= 2 else (ACCENT if div_pct else DIM)
+
         # Trade frequency trend uses larger font so ▲▲/▼▼/── are more obvious
         VOL_TREND_FONT = ("Segoe UI", 16, "bold")
         stats = [
             (f"${last_price:,.2f}", "Last Close", FG, None),
             (f"{ret_1d:+.2f}%", "1-Day Return", GREEN_C if ret_1d >= 0 else RED_C, None),
+            (div_display, "Div Yield", div_color, None),
             (trade_freq_val, "Trade Freq", ACCENT, None),
             (vol_trend_val, "Trade Freq Trend", vol_trend_color, VOL_TREND_FONT),
             (news_label, "News Sentiment", news_color, None),
@@ -5827,12 +5853,12 @@ class StockPredictorApp(tk.Tk):
             f"{'  |  Auto-refresh ON' if self._dash_auto else ''}")
 
         # ── Switch to Dashboard so user sees the stock analysis page ──
-        self._nb.select(4)  # 4 = Dashboard tab
+        self._nb.select(3)  # 3 = Dashboard tab
 
         # ── Auto-jump to Dashboard if triggered from screener ────────
         if self._jump_after_analysis:
             self._jump_after_analysis = False
-            self._nb.select(4)  # Switch to Dashboard tab
+            self._nb.select(3)  # Switch to Dashboard tab
             # Update screener selection bar with jump buttons
             self._screen_sel_label.config(
                 text=f"Viewing: {ticker}  |  Click tabs below or use the tab bar above",
@@ -6421,7 +6447,11 @@ class StockPredictorApp(tk.Tk):
             stat_items.append((f"{v.pb_ratio:.1f}x", "Price/Book", FG))
         if v.eps:
             stat_items.append((f"${v.eps:.2f}", "EPS (TTM)", FG))
-        for val, label, clr in stat_items[:6]:
+        dy = getattr(v, "dividend_yield", None)
+        if dy is not None and float(dy) > 0:
+            dy_pct = float(dy) * 100 if float(dy) <= 1 else float(dy)
+            stat_items.append((f"{dy_pct:.2f}%", "Dividend Yield", FG))
+        for val, label, clr in stat_items[:7]:
             _make_stat_box(self._val_stats_frame, val, label, color=clr,
                            bg=BG_CARD_ALT, border_color="#2d1f4a")
 

@@ -502,12 +502,14 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
             current_price = float(current_price_override)
         else:
             # Fallback 2: get from history (often works when info is blocked)
-            try:
-                hist = stock.history(period="5d")
-                if not hist.empty and "Close" in hist.columns:
-                    current_price = float(hist["Close"].iloc[-1])
-            except Exception:
-                pass
+            for period in ("5d", "1mo", "3mo", "1y"):
+                try:
+                    hist = stock.history(period=period)
+                    if not hist.empty and "Close" in hist.columns:
+                        current_price = float(hist["Close"].iloc[-1])
+                        break
+                except Exception:
+                    continue
     if not current_price:
         logger.warning("Could not get price for %s", ticker)
         return ValuationResult(
