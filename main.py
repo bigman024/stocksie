@@ -311,13 +311,14 @@ CATALYST_BEARISH = (
 class Alert:
     """Single alert: market/sector/industry trend or catalyst with suggested action."""
     level: str           # "ALERT" | "WARNING" | "INFO"
-    title: str
+    title: str           # short summary for table (may end with "...")
     body: str
     scope: str           # "Market" | "Sector" | "Industry"
     scope_name: str      # e.g. "Technology", "S&P 500"
     suggested_action: str  # "BUY" | "SHORT" | "WATCH"
     reason: str
     timestamp: str
+    full_summary: str = ""  # full summary sentence (no truncation), for popup
 
 
 def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, str]]]:
@@ -329,10 +330,15 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
     ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
 
     def _short_alert_summary(one_line: str, action: str, max_len: int = 55) -> str:
-        """One-line summary ending with ', so it's a BUY/SHORT'."""
+        """One-line summary ending with ', so it's a BUY/SHORT' (truncated for table)."""
         s = (one_line or "").strip()
         if len(s) > max_len:
             s = s[: max_len - 3].rstrip() + "..."
+        return f"{s}, so it's a {action}" if s else f"So it's a {action}"
+
+    def _full_alert_summary(one_line: str, action: str) -> str:
+        """Full summary sentence ending with ', so it's a BUY/SHORT' (no truncation)."""
+        s = (one_line or "").strip()
         return f"{s}, so it's a {action}" if s else f"So it's a {action}"
 
     def _scan_news_for_alerts(ticker: str, scope: str, scope_name: str) -> None:
@@ -342,9 +348,11 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                 title = (n.get("title") or "")
                 summary = (n.get("summary") or "")
                 text = (title + " " + summary).lower()
+                one_line = title or summary
                 for phrase in CATALYST_BULLISH:
                     if phrase in text:
-                        short = _short_alert_summary(title or summary, "BUY")
+                        short = _short_alert_summary(one_line, "BUY")
+                        full = _full_alert_summary(one_line, "BUY")
                         alerts.append(Alert(
                             level="ALERT",
                             title=short,
@@ -354,11 +362,13 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                             suggested_action="BUY",
                             reason=f"News catalyst: {phrase}",
                             timestamp=ts,
+                            full_summary=full,
                         ))
                         break
                 for phrase in CATALYST_BEARISH:
                     if phrase in text:
-                        short = _short_alert_summary(title or summary, "SHORT")
+                        short = _short_alert_summary(one_line, "SHORT")
+                        full = _full_alert_summary(one_line, "SHORT")
                         alerts.append(Alert(
                             level="ALERT",
                             title=short,
@@ -368,6 +378,7 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                             suggested_action="SHORT",
                             reason=f"News catalyst: {phrase}",
                             timestamp=ts,
+                            full_summary=full,
                         ))
                         break
         except Exception as exc:
@@ -385,7 +396,9 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
             pass
         if stock_sent != "—" and abs(stock_pct) >= ALERT_MOVE_THRESHOLD_PCT:
             action = "BUY" if stock_sent == "Bullish" else "SHORT"
-            short = _short_alert_summary(f"Market {stock_sent.lower()} (SPY {stock_pct:+.2f}%)", action, max_len=50)
+            one_line = f"Market {stock_sent.lower()} (SPY {stock_pct:+.2f}%)"
+            short = _short_alert_summary(one_line, action, max_len=50)
+            full = _full_alert_summary(one_line, action)
             alerts.append(Alert(
                 level="ALERT",
                 title=short,
@@ -395,6 +408,7 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                 suggested_action=action,
                 reason="Significant price move",
                 timestamp=ts,
+                full_summary=full,
             ))
         try:
             sectors = fut_sectors.result(timeout=20)
@@ -402,7 +416,9 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                 if sent == "—" or abs(pct) < ALERT_MOVE_THRESHOLD_PCT:
                     continue
                 action = "BUY" if sent == "Bullish" else "SHORT"
-                short = _short_alert_summary(f"{name} sector {sent.lower()} ({ticker} {pct:+.2f}%)", action, max_len=50)
+                one_line = f"{name} sector {sent.lower()} ({ticker} {pct:+.2f}%)"
+                short = _short_alert_summary(one_line, action, max_len=50)
+                full = _full_alert_summary(one_line, action)
                 alerts.append(Alert(
                     level="WARNING",
                     title=short,
@@ -412,6 +428,7 @@ def generate_market_alerts() -> Tuple[List[Alert], List[Tuple[str, str, float, s
                     suggested_action=action,
                     reason="Sector price move",
                     timestamp=ts,
+                    full_summary=full,
                 ))
         except Exception:
             sectors = []
@@ -4782,6 +4799,7 @@ class StockPredictorApp(tk.Tk):
         self._alerts_tree.tag_configure("alert", foreground=RED_C)
         self._alerts_tree.tag_configure("warning", foreground=ORANGE_C)
         self._alerts_tree.tag_configure("info", foreground=FG)
+        self._alerts_tree.bind("<Double-1>", self._on_alert_row_double_click)
 
         self.after(600, lambda: threading.Thread(target=self._alerts_worker, daemon=True).start())
 
@@ -4828,6 +4846,93 @@ class StockPredictorApp(tk.Tk):
                         "Market Alert",
                         f"{a.scope}: {a.scope_name}\n\n{a.title}\n\nSuggested action: {a.suggested_action}\n\n{a.body[:400]}",
                     )
+
+    def _on_alert_row_double_click(self, event=None):
+        """Double-click on alert row: open full-screen popup with entire summary and red X to close."""
+        sel = self._alerts_tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        try:
+            idx = int(iid)
+        except ValueError:
+            return
+        if idx < 0 or idx >= len(self._alerts_list):
+            return
+        a = self._alerts_list[idx]
+        self._show_alert_popup(a)
+
+    def _alert_one_sentence_summary(self, a: Alert) -> str:
+        """Generate a one-sentence summary of the alert from its details."""
+        return f"{a.scope} ({a.scope_name}): {a.reason} — suggested action: {a.suggested_action}."
+
+    def _show_alert_popup(self, a: Alert):
+        """Open a full-view popup for one alert with full summary and red X exit button."""
+        pop = tk.Toplevel(self)
+        pop.title(f"Alert — {a.scope}: {a.scope_name}")
+        pop.geometry("900x700")
+        pop.minsize(500, 400)
+        pop.configure(bg=BG)
+        pop.transient(self)
+        pop.grab_set()
+
+        # Top bar with red X exit button (top right)
+        top_bar = tk.Frame(pop, bg=BG_CARD, height=44)
+        top_bar.pack(fill="x", side="top")
+        top_bar.pack_propagate(False)
+        tk.Label(top_bar, text=f"  {a.scope}: {a.scope_name}  —  {a.level}",
+                 font=("Segoe UI", 12, "bold"), bg=BG_CARD, fg=ORANGE_C).pack(side="left", pady=8)
+        close_btn = tk.Button(
+            top_bar, text="  ✕  ", font=("Segoe UI", 14, "bold"),
+            bg=RED_C, fg="#fff", activebackground="#cc3344", activeforeground="#fff",
+            relief="flat", padx=12, pady=2, cursor="hand2",
+            command=pop.destroy)
+        close_btn.pack(side="right", padx=8, pady=6)
+
+        # Scrollable content area with full summary
+        content_frame = tk.Frame(pop, bg=BG, padx=16, pady=12)
+        content_frame.pack(fill="both", expand=True)
+        canvas = tk.Canvas(content_frame, bg=BG, highlightthickness=0)
+        vsb = ttk.Scrollbar(content_frame, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=BG)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=vsb.set)
+
+        def _on_frame_configure(_):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        inner.bind("<Configure>", _on_frame_configure)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        # One-sentence summary of the alert details
+        summary_text = self._alert_one_sentence_summary(a)
+        tk.Label(inner, text="Summary", font=("Segoe UI", 10, "bold"),
+                 bg=BG, fg=DIM).pack(anchor="w", pady=(0, 4))
+        tk.Label(inner, text=summary_text, font=("Segoe UI", 14, "bold"),
+                 bg=BG, fg=ACCENT, wraplength=820, justify="left").pack(anchor="w", pady=(0, 12))
+        tk.Label(inner, text=f"Time: {a.timestamp}  |  Suggested action: {a.suggested_action}",
+                 font=FONT_SM, bg=BG, fg=FG).pack(anchor="w", pady=(0, 8))
+        tk.Label(inner, text="Reason:", font=("Segoe UI", 10, "bold"),
+                 bg=BG, fg=DIM).pack(anchor="w", pady=(8, 4))
+        tk.Label(inner, text=a.reason, font=FONT_SM, bg=BG, fg=FG,
+                 wraplength=820, justify="left").pack(anchor="w", pady=(0, 8))
+        tk.Label(inner, text="Details:", font=("Segoe UI", 10, "bold"),
+                 bg=BG, fg=DIM).pack(anchor="w", pady=(8, 4))
+        body_text = scrolledtext.ScrolledText(
+            inner, font=FONT_MONO, bg=BG_SECTION, fg=FG,
+            wrap="word", height=6, padx=10, pady=10,
+            highlightthickness=0)
+        body_text.pack(fill="both", expand=True, pady=(0, 8))
+        body_text.insert("1.0", summary_text or "(No summary)")
+        body_text.config(state="disabled")
+
+        def _close_on_escape(event):
+            pop.destroy()
+
+        pop.bind("<Escape>", _close_on_escape)
+        pop.protocol("WM_DELETE_WINDOW", pop.destroy)
 
     # ── Screener row interaction ─────────────────────────────────────
     def _on_screener_select(self, event=None):
