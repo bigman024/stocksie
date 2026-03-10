@@ -18,7 +18,6 @@ import concurrent.futures
 import datetime as dt
 import logging
 import os
-from zoneinfo import ZoneInfo
 import sys
 import webbrowser
 import threading
@@ -3608,9 +3607,10 @@ class StockPredictorApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Stock Market Prediction App")
-        self.geometry("1280x820")
         self.configure(bg=BG)
-        self.minsize(1024, 700)
+        # Set window size after delay; if you get "bad screen distance 0 4", set env TK_NO_GEOMETRY=1 and run again
+        if not os.environ.get("TK_NO_GEOMETRY"):
+            self.after(500, self._apply_window_geometry)
 
         self._price_df = None
         self._insider_df = None
@@ -3671,6 +3671,24 @@ class StockPredictorApp(tk.Tk):
         self.after(200, lambda: self.attributes("-topmost", False))
         self.focus_force()
 
+    def _apply_window_geometry(self):
+        """Set size and minsize only when screen dimensions are valid to avoid 'bad screen distance' on Windows."""
+        try:
+            self.update_idletasks()
+            w = self.winfo_screenwidth()
+            h = self.winfo_screenheight()
+            # Skip entirely if Tk reports bad dimensions (e.g. 0 and 4) — avoids "bad screen distance 0 4"
+            if w is None or h is None or w <= 0 or h <= 0 or w < 320 or h < 240:
+                return
+            if w > 7680 or h > 4320:
+                w, h = 1280, 820
+            geom_w = min(1280, max(320, w - 80))
+            geom_h = min(820, max(240, h - 80))
+            self.geometry(f"{int(geom_w)}x{int(geom_h)}")
+            self.minsize(max(320, min(1024, geom_w)), max(240, min(700, geom_h)))
+        except (Exception, tk.TclError):
+            pass
+
     def _build_ui(self):
         # ── Top bar with border ──────────────────────────────────────
         top_border = tk.Frame(self, bg=BG_CARD_BORDER)
@@ -3727,14 +3745,10 @@ class StockPredictorApp(tk.Tk):
             font=("Segoe UI", 9, "bold"), bg="#161922", fg=DIM, padx=8, pady=4)
         self._market_sentiment_label.pack(side="right")
 
-        # Live clock (local)
+        # Live clock
         self._clock_var = tk.StringVar(value="")
         tk.Label(status_frame, textvariable=self._clock_var, font=FONT_MONO_SM,
                  bg="#161922", fg=ACCENT, padx=12, pady=4).pack(side="right")
-        # Eastern time clock
-        self._clock_est_var = tk.StringVar(value="")
-        tk.Label(status_frame, textvariable=self._clock_est_var, font=FONT_MONO_SM,
-                 bg="#161922", fg=DIM, padx=(0, 4), pady=4).pack(side="right")
 
         self._progress = ttk.Progressbar(self, mode="indeterminate", length=200)
         self._progress.pack(fill="x", side="bottom")
@@ -4072,12 +4086,21 @@ class StockPredictorApp(tk.Tk):
     def _start_clock(self):
         """Tick the live clock and update live prices on UI every second."""
         now = dt.datetime.now().strftime("%H:%M:%S")
-        self._clock_var.set(f"LIVE  {now}")
+        # Eastern (EST/EDT) in same label — no extra widgets
         try:
-            now_est = dt.datetime.now(ZoneInfo("America/New_York")).strftime("%H:%M:%S")
-            self._clock_est_var.set(f"ET  {now_est}")
+            utc = dt.datetime.utcnow()
+            d = utc.date()
+            march1 = d.replace(month=3, day=1)
+            nov1 = d.replace(month=11, day=1)
+            second_sun_march = march1 + dt.timedelta(days=(6 - march1.weekday()) % 7 + 7)
+            first_sun_nov = nov1 + dt.timedelta(days=(6 - nov1.weekday()) % 7)
+            is_edt = second_sun_march <= d < first_sun_nov
+            off = -4 if is_edt else -5
+            et = utc + dt.timedelta(hours=off)
+            self._clock_var.set(f"LIVE  {now}   ET  {et.strftime('%H:%M:%S')}")
         except Exception:
-            self._clock_est_var.set("")
+            self._clock_var.set(f"LIVE  {now}")
+        # Update dashboard live price display
         # Update dashboard live price display
         self._update_dash_live_price()
         # Update screener live prices (rotates through tickers)
