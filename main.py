@@ -18,12 +18,13 @@ import concurrent.futures
 import datetime as dt
 import logging
 import os
+from zoneinfo import ZoneInfo
 import sys
 import webbrowser
 import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # Headless (e.g. Render): no tkinter so API can import this module. Prefer try/except
 # so we work even when RENDER env is not set (e.g. Render may not set it at import time).
@@ -3726,10 +3727,14 @@ class StockPredictorApp(tk.Tk):
             font=("Segoe UI", 9, "bold"), bg="#161922", fg=DIM, padx=8, pady=4)
         self._market_sentiment_label.pack(side="right")
 
-        # Live clock
+        # Live clock (local)
         self._clock_var = tk.StringVar(value="")
         tk.Label(status_frame, textvariable=self._clock_var, font=FONT_MONO_SM,
                  bg="#161922", fg=ACCENT, padx=12, pady=4).pack(side="right")
+        # Eastern time clock
+        self._clock_est_var = tk.StringVar(value="")
+        tk.Label(status_frame, textvariable=self._clock_est_var, font=FONT_MONO_SM,
+                 bg="#161922", fg=DIM, padx=(0, 4), pady=4).pack(side="right")
 
         self._progress = ttk.Progressbar(self, mode="indeterminate", length=200)
         self._progress.pack(fill="x", side="bottom")
@@ -4068,6 +4073,11 @@ class StockPredictorApp(tk.Tk):
         """Tick the live clock and update live prices on UI every second."""
         now = dt.datetime.now().strftime("%H:%M:%S")
         self._clock_var.set(f"LIVE  {now}")
+        try:
+            now_est = dt.datetime.now(ZoneInfo("America/New_York")).strftime("%H:%M:%S")
+            self._clock_est_var.set(f"ET  {now_est}")
+        except Exception:
+            self._clock_est_var.set("")
         # Update dashboard live price display
         self._update_dash_live_price()
         # Update screener live prices (rotates through tickers)
