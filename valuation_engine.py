@@ -67,6 +67,11 @@ SECTOR_PB_AVERAGES = {
     "N/A":                      3.0,
 }
 
+# Cap PEG growth so fair value = EPS × growth doesn't explode (e.g. 200% growth → $2000/share)
+PEG_MAX_GROWTH_PCT = 50.0
+# Composite fair value sanity cap: never report above this multiple of current price
+COMPOSITE_FV_MAX_MULTIPLE = 3.0
+
 
 @dataclass
 class ValuationMethod:
@@ -196,8 +201,9 @@ def _peg_fair_value(
 
     actual_pe = current_price / eps
     peg = actual_pe / eps_growth_pct
-    # Fair value = EPS × growth_rate (PEG of 1.0 is fair)
-    fair_value = eps * eps_growth_pct
+    # Fair value = EPS × growth_rate (PEG of 1.0 is fair); cap growth so we don't get $5000+ FV
+    growth_capped = min(eps_growth_pct, PEG_MAX_GROWTH_PCT)
+    fair_value = eps * growth_capped
     premium = (current_price / fair_value - 1) * 100
     verdict = _verdict_from_peg(peg)
 
@@ -385,25 +391,33 @@ def _graham_number(
 def _composite(methods: list) -> tuple:
     """
     Weighted average of available method premiums.
+    Caps composite fair value at 3x current price so display never shows $5000+.
     Returns (composite_premium_pct, composite_fair_value, methods_used, confidence)
     """
     total_weight = 0.0
     weighted_premium = 0.0
     weighted_fv = 0.0
     methods_used = 0
+    current_price = None
 
     for m in methods:
-        if m is not None and m.premium_pct is not None and m.fair_value is not None:
-            total_weight += m.weight
-            weighted_premium += m.premium_pct * m.weight
-            weighted_fv += m.fair_value * m.weight
-            methods_used += 1
+        if m is None or m.premium_pct is None or m.fair_value is None:
+            continue
+        if current_price is None:
+            current_price = m.current_price
+        total_weight += m.weight
+        weighted_premium += m.premium_pct * m.weight
+        weighted_fv += m.fair_value * m.weight
+        methods_used += 1
 
     if total_weight == 0:
         return None, None, 0, "LOW"
 
     composite_premium = weighted_premium / total_weight
     composite_fv = weighted_fv / total_weight
+    # Sanity cap: never report composite fair value above 3x current price
+    if current_price and current_price > 0 and composite_fv > current_price * COMPOSITE_FV_MAX_MULTIPLE:
+        composite_fv = current_price * COMPOSITE_FV_MAX_MULTIPLE
 
     confidence = "LOW" if methods_used <= 1 else "MEDIUM" if methods_used <= 3 else "HIGH"
     return round(composite_premium, 1), round(composite_fv, 2), methods_used, confidence
