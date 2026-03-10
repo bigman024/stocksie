@@ -5790,7 +5790,7 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Earnings/balance sheet data unavailable (Yahoo may rate-limit). Price shown for reference. Try Valuation tab or run again later.",
+                    text="Full fair value unavailable (Yahoo data limited). Current price shown; use Short-term (10d) below or Valuation tab.",
                     fg=DIM)
             elif curr > 0 and fv > 0:
                 valuation_undervalued = curr < fv * 0.90
@@ -5859,7 +5859,7 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Earnings/balance sheet data unavailable. Price shown for reference. Try Valuation tab or run again later.",
+                    text="Valuation data limited. Current price shown; use Short-term (10d) average below or Valuation tab.",
                     fg=DIM)
             else:
                 self._fair_value_verdict.config(

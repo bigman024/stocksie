@@ -27,6 +27,7 @@ Verdict thresholds:
 """
 
 import logging
+import time as _time
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any
 import numpy as np
@@ -476,14 +477,26 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
     logger.info("Running valuation analysis for %s", ticker)
 
     stock = yf.Ticker(ticker)
-    try:
-        raw_info = stock.info or {}
-    except Exception as e:
-        logger.debug("Yahoo info failed for %s: %s", ticker, e)
-        raw_info = {}
+    raw_info = {}
+    for attempt in range(2):
+        try:
+            raw_info = stock.info or {}
+            if raw_info:
+                break
+            if attempt == 0:
+                _time.sleep(2.0)  # rate-limit backoff before retry
+        except Exception as e:
+            logger.debug("Yahoo info failed for %s (attempt %s): %s", ticker, attempt + 1, e)
+            if attempt == 0:
+                _time.sleep(2.0)
     # Merge passed company_info so we have sector/name even when Yahoo info is empty (e.g. 401)
     info = dict(company_info or {})
     info.update(raw_info)
+    # Normalize main.py keys to Yahoo-style so valuation sees them
+    if info.get("dividend_yield") is not None and "dividendYield" not in info:
+        info["dividendYield"] = info["dividend_yield"]
+    if info.get("market_cap") is not None and "marketCap" not in info:
+        info["marketCap"] = info["market_cap"]
     # Normalize keys from fetch_company_info (main.py) to Yahoo-style
     if "name" in info and "shortName" not in info:
         info["shortName"] = info["name"]
@@ -526,27 +539,46 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
     )
 
     try:
-        shares = info.get("sharesOutstanding", 0.0) or 0.0
+        shares = (info.get("sharesOutstanding") or info.get("floatShares") or 0.0) or 0.0
+        if not shares and current_price and current_price > 0:
+            mcap = info.get("marketCap") or info.get("market_cap")
+            if mcap and float(mcap) > 0:
+                shares = float(mcap) / float(current_price)
         # ── Extract fundamentals (with fallbacks when Yahoo blocks detailed info) ─
         eps = info.get("trailingEps") or info.get("epsTrailingTwelveMonths", 0.0) or 0.0
-        if not eps or eps == 0:
+        # Try income statement DataFrames with multiple possible column names (yfinance version variance)
+        ni_cols = ("Net Income", "Net Income Common Stockholders", "NetIncome")
+        for attr in ("financials", "income_stmt"):
+            if eps and eps != 0:
+                break
             try:
-                fin = getattr(stock, "financials", None)
-                if fin is not None and not fin.empty and "Net Income" in fin.columns:
-                    ni = fin["Net Income"].dropna()
+                fin = getattr(stock, attr, None)
+                if fin is None or fin.empty:
+                    continue
+                for col in ni_cols:
+                    if col not in fin.columns:
+                        continue
+                    ni = fin[col].dropna()
                     if len(ni) > 0 and shares and shares > 0:
                         eps = float(ni.iloc[0]) / float(shares)
+                        break
+                if eps and eps != 0:
+                    break
             except Exception:
                 pass
         if (not eps or eps == 0) and shares:
             try:
                 q = getattr(stock, "quarterly_income_stmt", None)
-                if q is not None and not q.empty and "Net Income" in q.columns:
-                    ni = q["Net Income"].dropna()
-                    if len(ni) > 0:
-                        ttm_ni = float(ni.iloc[:4].sum()) if len(ni) >= 4 else float(ni.iloc[0])
-                        if ttm_ni and shares > 0:
-                            eps = ttm_ni / float(shares)
+                if q is not None and not q.empty:
+                    for col in ni_cols:
+                        if col not in q.columns:
+                            continue
+                        ni = q[col].dropna()
+                        if len(ni) > 0:
+                            ttm_ni = float(ni.iloc[:4].sum()) if len(ni) >= 4 else float(ni.iloc[0])
+                            if ttm_ni and shares > 0:
+                                eps = ttm_ni / float(shares)
+                                break
             except Exception:
                 pass
         result.eps = eps
@@ -566,29 +598,41 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         result.eps_growth_5y = eps_growth_pct
 
         book_value = info.get("bookValue", 0.0) or 0.0
+        eq_cols = (
+            "Total Stockholder Equity", "Stockholders Equity", "StockholdersEquity",
+            "TotalEquityGrossMinorityInterest", "Common Stock Equity", "CommonStockEquity",
+        )
         if (not book_value or book_value <= 0) and shares > 0:
-            try:
-                bal = getattr(stock, "quarterly_balance_sheet", None) or getattr(stock, "balance_sheet", None)
-                if bal is not None and not bal.empty:
-                    eq = None
-                    if "Total Stockholder Equity" in bal.columns:
-                        eq = bal["Total Stockholder Equity"].dropna()
-                    elif "Stockholders Equity" in bal.columns:
-                        eq = bal["Stockholders Equity"].dropna()
-                    if eq is not None and len(eq) > 0 and shares > 0:
-                        book_value = float(eq.iloc[0]) / float(shares)
-            except Exception:
-                pass
+            for attr in ("balance_sheet", "quarterly_balance_sheet"):
+                try:
+                    bal = getattr(stock, attr, None)
+                    if bal is None or bal.empty:
+                        continue
+                    for col in eq_cols:
+                        if col not in bal.columns:
+                            continue
+                        eq = bal[col].dropna()
+                        if len(eq) > 0 and shares > 0:
+                            book_value = float(eq.iloc[0]) / float(shares)
+                            break
+                    if book_value and book_value > 0:
+                        break
+                except Exception:
+                    pass
         result.book_value_per_share = book_value
 
         fcf = info.get("freeCashflow", 0.0) or 0.0
+        fcf_cols = ("Free Cash Flow", "FreeCashFlow")
         if (not fcf or fcf == 0) and shares > 0:
             try:
                 cf = getattr(stock, "cashflow", None)
-                if cf is not None and not cf.empty and "Free Cash Flow" in cf.columns:
-                    fcf_series = cf["Free Cash Flow"].dropna()
-                    if len(fcf_series) > 0:
-                        fcf = float(fcf_series.iloc[0])
+                if cf is not None and not cf.empty:
+                    for col in fcf_cols:
+                        if col in cf.columns:
+                            fcf_series = cf[col].dropna()
+                            if len(fcf_series) > 0:
+                                fcf = float(fcf_series.iloc[0])
+                                break
             except Exception:
                 pass
         result.free_cash_flow = fcf
