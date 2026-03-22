@@ -56,10 +56,13 @@ That's it! The GUI window will open.
 
 | Tab | What it shows |
 |-----|---------------|
-| **Dashboard** | Prediction result, confidence %, quick stats, full summary |
-| **Charts** | Price chart with moving averages, Bollinger Bands, RSI, volume, insider trade markers (▲ buy / ▼ sell) |
-| **Insider Intel** | Suspicious trading pattern report — cluster trades, outsized trades, pre-move trades, contrarian buys |
-| **Model Results** | Accuracy comparison table for all 4 models + top 20 feature importance chart |
+| **Screener** | Insider scan + filters; **Recommended picks** (top 20) auto-refreshes every 10 minutes from a random subset of the index universe |
+| **Alerts** | Market-moving news feed |
+| **Dashboard** | Prediction, fair value, quant analyst, news, summary |
+| **Insider & Models** | Insider intelligence report + model comparison + feature importance |
+| **Valuation** | Composite valuation detail |
+
+**Screener filters** include optional **Momentum penny (Sykes-style)** — low price + momentum + RVOL/tactical heuristics (educational, not any third-party course).
 
 ---
 
@@ -97,6 +100,15 @@ The app scans SEC EDGAR Form-4 filings and Yahoo Finance insider data to detect:
 - **Contrarian Buys** — Insiders buying during down-trends
 
 Each alert gets a severity score (0-100) weighted by the insider's title (C-suite and board members score highest).
+
+### Quantitative Analyst (`quant_analyst.py`)
+After you run **Search & Analyze**, the **Dashboard** includes a **Quantitative Analyst** card that synthesizes:
+- **Long-term:** composite fair value vs price, valuation confidence, insider score, news stance  
+- **Short-term:** ML direction + confidence, tactical tape score (RVOL, ATR%, liquidity from `tactical_metrics.py`), price vs 10-day average  
+- **Stance & conflicts:** a single aggregate label plus explicit trade-offs when signals disagree  
+- **News materiality:** keyword scan for earnings, legal, M&A, macro, etc.  
+
+Use **Methodology (limits & signals)** in that card for the full explanation. **Educational only — not investment advice.**
 
 ---
 

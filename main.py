@@ -8,6 +8,9 @@ HOW TO RUN
 1.  pip install -r requirements.txt   (one-time setup)
 2.  python main.py                    (or press the green Run button in PyCharm)
 
+Main window: **Overview** (one stock — search, fair value, insiders, valuation) and **Screener**
+(multi-ticker scan). Market news and ML model tables open in separate windows from the top bar.
+
 Everything is in this single file — no package imports needed.
 """
 
@@ -18,6 +21,7 @@ import concurrent.futures
 import datetime as dt
 import logging
 import os
+import random
 import sys
 import webbrowser
 import threading
@@ -82,7 +86,17 @@ from valuation_engine import (
     generate_valuation_report,
     ValuationResult,
 )
-# ── Market-moving news feed (Alerts tab) ─────────────────────────────
+from tactical_metrics import compute_tactical_metrics
+from quant_analyst import (
+    compute_quant_verdict,
+    format_verdict_for_summary,
+    METHODOLOGY_FULL,
+)
+from trading_strategy import (
+    batch_strategy_for_screener_row,
+    batch_strategy_from_dashboard,
+)
+# ── Market-moving news feed (Market news window) ───────────────────
 import market_news
 # ── Buy & Sell Targets (technical levels) ─────────────────────────────
 import buy_sell_targets
@@ -1729,6 +1743,12 @@ class ScreenerResult:
     return_1w_pct: Optional[float] = None
     return_1m_pct: Optional[float] = None
     return_1y_pct: Optional[float] = None
+    # Tactical (short-term tradeability: RVOL, ATR%, liquidity, range)
+    tactical_score: float = 0.0           # 0–100
+    tactical_tier: str = "—"              # A / B / C / D
+    atr_pct: float = 0.0                  # ATR(14) as % of price
+    rvol: float = 1.0                   # last vol / 20d avg
+    dollar_adv_millions: float = 0.0    # avg dollar volume (millions/day)
 
 
 def _score_insider_activity(insider_df: pd.DataFrame, price_df: pd.DataFrame) -> dict:
@@ -2015,6 +2035,15 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         elif st.get("verdict"):
             short_term_verdict = st["verdict"]  # e.g. "Need at least 10 days of data"
 
+        st_prem = st.get("premium_pct") if st.get("ok") else None
+        tac = compute_tactical_metrics(
+            price_df,
+            float(last_price),
+            short_term_premium_pct=st_prem,
+            volume_trend=vol_metrics.get("trend", "—"),
+            adv=vol_metrics.get("adv", 0.0),
+        )
+
         # Composite signal: blends analyst consensus, ML+insider score, and valuation
         expert_signal: Optional[str] = None
         if asset_type == "stock":
@@ -2050,10 +2079,70 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             return_1w_pct=return_1w_pct,
             return_1m_pct=return_1m_pct,
             return_1y_pct=return_1y_pct,
+            tactical_score=tac.get("tactical_score", 0.0),
+            tactical_tier=tac.get("tactical_tier", "—"),
+            atr_pct=tac.get("atr_pct", 0.0),
+            rvol=tac.get("rvol", 1.0),
+            dollar_adv_millions=tac.get("dollar_adv_millions", 0.0),
         )
     except Exception as exc:
         logger.warning("Screener failed for %s: %s", ticker, exc)
         return None
+
+
+# Screener: auto “top picks” row (subset of index universe — full scan would be too slow)
+LAUNCH_REC_POOL_SIZE = 40
+LAUNCH_REC_TOP_N = 20
+LAUNCH_REC_REFRESH_MS = 600_000  # 10 minutes
+
+
+def _launch_pick_score(r: ScreenerResult) -> float:
+    """Higher = better for ranking launch recommendations (blended model)."""
+    tac = float(getattr(r, "tactical_score", 0) or 0)
+    base = float(r.combined_score or 0)
+    val = (r.valuation_verdict or "").strip()
+    bonus = 0.0
+    if val == "Undervalued":
+        bonus += 8.0
+    elif val == "Fair":
+        bonus += 2.0
+    elif val == "Overvalued":
+        bonus -= 6.0
+    sig = (r.signal or "").strip()
+    if "STRONG BUY" in sig:
+        bonus += 6.0
+    elif sig == "BUY":
+        bonus += 4.0
+    elif "STRONG SELL" in sig or sig == "STRONG SELL":
+        bonus -= 8.0
+    elif "SELL" in sig:
+        bonus -= 4.0
+    ml = float(getattr(r, "ml_bullish_pct", 50) or 50)
+    ins = float(getattr(r, "insider_score", 50) or 50)
+    return base + tac * 0.12 + bonus + (ml - 50.0) * 0.08 + (ins - 50.0) * 0.06
+
+
+def _recommended_action_for_pick(r: ScreenerResult) -> str:
+    """Short suggested action for launch picks (educational, not advice)."""
+    sig = (r.signal or "").strip()
+    val = (r.valuation_verdict or "").strip()
+    tac = float(getattr(r, "tactical_score", 0) or 0)
+    rvol = float(getattr(r, "rvol", 1.0) or 1.0)
+    if sig in ("STRONG BUY", "BUY") and val == "Undervalued" and tac >= 55:
+        return "Research long — value + setup"
+    if sig in ("STRONG BUY", "BUY") and tac >= 56 and rvol >= 1.15:
+        return "Tactical long — momentum"
+    if sig in ("STRONG BUY", "BUY"):
+        return "Cautious long — confirm thesis"
+    if val == "Undervalued" and sig == "NEUTRAL":
+        return "Value watchlist"
+    if sig in ("SELL", "STRONG SELL") and tac >= 50:
+        return "Avoid / fade strength"
+    if sig in ("SELL", "STRONG SELL"):
+        return "Avoid / trim bias"
+    if tac >= 58:
+        return "Tradeable — size risk"
+    return "Watch / no edge"
 
 
 def _filter_screener_results_by_action(results: list, action_tab: str) -> list:
@@ -2098,6 +2187,20 @@ def _filter_screener_results_by_fair_value(results: list, fv_filter: str) -> lis
         return [r for r in results if (r.valuation_verdict or "").strip() == "Overvalued"]
     if fv_filter == "Fair value only":
         return [r for r in results if (r.valuation_verdict or "").strip() == "Fair"]
+    return list(results)
+
+
+def _filter_screener_results_by_tactical_tier(results: list, tac_filter: str) -> list:
+    """Filter by tactical tier / score: No filter / A-tier only / B+ only / Movers (60+ score)."""
+    if not results or not tac_filter or tac_filter == "No filter":
+        return list(results)
+    tac_filter = tac_filter.strip()
+    if tac_filter == "A-tier only":
+        return [r for r in results if getattr(r, "tactical_tier", "") == "A"]
+    if tac_filter == "B+ only":
+        return [r for r in results if getattr(r, "tactical_tier", "") in ("A", "B")]
+    if tac_filter == "Movers (score ≥60)":
+        return [r for r in results if getattr(r, "tactical_score", 0) >= 60]
     return list(results)
 
 
@@ -2251,15 +2354,25 @@ def _filter_screener_results(results: list, filter_name: str) -> list:
             if getattr(r, "dividend_yield", 0) >= 2.0:
                 out.append(r)
         elif filter_name == "Short-term momentum":
-            # High or rising trade frequency + undervalued + analyst bullish + generally bullish (even if down lately)
-            # Criteria: underpriced, expert says buy, likely to mean-revert (insider/ML tilt); allow recent pullback
+            # Tactical quality + underpriced + participation (not just fair value vs 10d)
+            tac = getattr(r, "tactical_score", 0) or 0
+            rvol = getattr(r, "rvol", 1.0) or 1.0
+            atrp = getattr(r, "atr_pct", 0) or 0
+            dadv = getattr(r, "dollar_adv_millions", 0) or 0
+            if tac < 52:
+                continue
+            if rvol < 1.1:
+                continue
+            if atrp < 0.6:
+                continue
+            if dadv < 0.5:
+                continue
             if not is_undervalued:
                 continue
             if not (rising_freq or vol_label == "High"):
                 continue
             if not is_buy:
                 continue
-            # "Generally bullish recently, even if down lately": not crashed; some bullish tilt from ML/insider/returns
             ret_1m = getattr(r, "return_1m_pct", None)
             ret_1w = getattr(r, "return_1w_pct", None)
             ml = getattr(r, "ml_bullish_pct", 50) or 50
@@ -2275,19 +2388,71 @@ def _filter_screener_results(results: list, filter_name: str) -> list:
             )
             if not_crashed and bullish_tilt:
                 out.append(r)
+        elif filter_name == "Tactical movers":
+            # High RVOL + meaningful ATR% + liquidity — assets with room to move and real activity
+            tac = getattr(r, "tactical_score", 0) or 0
+            rvol = getattr(r, "rvol", 1.0) or 1.0
+            atrp = getattr(r, "atr_pct", 0) or 0
+            dadv = getattr(r, "dollar_adv_millions", 0) or 0
+            if tac < 58:
+                continue
+            if rvol < 1.15:
+                continue
+            if atrp < 0.8:
+                continue
+            if dadv < 1.0:
+                continue
+            out.append(r)
+        elif filter_name == "Momentum penny (Sykes-style)":
+            # Low-priced + momentum + tape participation (public themes, not any course).
+            if (r.asset_type or "stock") != "stock":
+                continue
+            lp = float(r.last_price or 0)
+            if lp < 0.25 or lp > 12.0:
+                continue
+            tac = getattr(r, "tactical_score", 0) or 0
+            rvol = getattr(r, "rvol", 1.0) or 1.0
+            atrp = getattr(r, "atr_pct", 0) or 0
+            dadv = getattr(r, "dollar_adv_millions", 0) or 0
+            d1 = getattr(r, "return_1d_pct", None)
+            w1 = getattr(r, "return_1w_pct", None)
+            mom_ok = (d1 is not None and d1 >= 0.7) or (w1 is not None and w1 >= 2.0)
+            if not mom_ok:
+                continue
+            if tac < 50:
+                continue
+            if rvol < 1.12:
+                continue
+            if atrp < 0.35:
+                continue
+            if dadv < 0.25:
+                continue
+            out.append(r)
         else:
             out.append(r)
     return out
 
 
+def _sort_sykes_style(results: list) -> list:
+    """Sort penny-momentum filter: day % move, then tactical score."""
+    def key(r):
+        d1 = getattr(r, "return_1d_pct", None)
+        w1 = getattr(r, "return_1w_pct", None)
+        mom = max(d1 or 0.0, (w1 or 0.0) / 4.0)
+        tac = getattr(r, "tactical_score", 0) or 0
+        return (-mom, -tac, -getattr(r, "combined_score", 0))
+    return sorted(results, key=key)
+
+
 def _sort_short_term_momentum(results: list) -> list:
-    """Sort Short-term momentum results: signal group first (Buy→Mixed→Sell), then rising frequency, then undervalued, then by combined score."""
+    """Sort Short-term momentum: signal, volume, undervalued, tactical score, combined score."""
     _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
     def key(r):
         sg = _SG.get(getattr(r, "signal", "NEUTRAL"), 2)
         rising = 0 if (getattr(r, "volume_trend", "") or "").strip() == "Up" else 1
         und = 0 if (getattr(r, "valuation_verdict", "") or "").strip() == "Undervalued" else 1
-        return (sg, rising, und, -getattr(r, "combined_score", 0))
+        tac = -(getattr(r, "tactical_score", 0) or 0)
+        return (sg, rising, und, tac, -getattr(r, "combined_score", 0))
     return sorted(results, key=key)
 
 
@@ -3651,17 +3816,27 @@ class StockPredictorApp(tk.Tk):
         self._analyzed_from_screener = ""     # last analyzed from screener
         self._screener_fair_value_cache = None  # (ticker, fair_value, last_price, verdict) when analyzing from screener
         self._dashboard_verdict_cache = {}    # ticker -> "BUY" | "SHORT" | "IGNORE" (from dashboard analysis)
+        # Screener tab: auto top-20 recommendations (background scan)
+        self._launch_rec_gen = 0
+        self._launch_rec_after_id = None
+        self._launch_rec_running = False
 
         self._build_ui()
         self._start_clock()                   # start the live clock
         self._start_live_prices()             # start price polling thread
         self.after(60_000, self._auto_refresh_tick)  # 1-minute master auto-refresh
+        self.after(2500, self._schedule_launch_recommendations)
         # Force window to front when run from background (e.g. terminal)
         self.after(100, self._bring_to_front)
         self.protocol("WM_DELETE_WINDOW", self._on_app_close)
 
     def _on_app_close(self):
         """Handle window close: shutdown CEF if used, then destroy."""
+        if getattr(self, "_launch_rec_after_id", None):
+            try:
+                self.after_cancel(self._launch_rec_after_id)
+            except Exception:
+                pass
         self._shutdown_cef()
         self.destroy()
 
@@ -3729,12 +3904,26 @@ class StockPredictorApp(tk.Tk):
             command=self._run_analysis)
         self._run_btn.pack(side="left", padx=(8, 0))
 
+        tk.Button(
+            entry_frame, text="Market news", font=FONT_SM,
+            bg=BG_SECTION, fg=ACCENT, activebackground=BG_CARD,
+            relief="flat", padx=10, pady=4, cursor="hand2",
+            command=self._show_alerts_window,
+        ).pack(side="left", padx=(12, 4))
+        tk.Button(
+            entry_frame, text="ML models", font=FONT_SM,
+            bg=BG_SECTION, fg=DIM, activebackground=BG_CARD,
+            relief="flat", padx=8, pady=4, cursor="hand2",
+            command=self._show_models_window,
+        ).pack(side="left", padx=(0, 0))
+
         # ── Status / progress ────────────────────────────────────────
         status_border = tk.Frame(self, bg=BG_CARD_BORDER)
         status_border.pack(fill="x", side="bottom")
         status_frame = tk.Frame(status_border, bg="#161922")
         status_frame.pack(fill="x", pady=(1, 0))
-        self._status_var = tk.StringVar(value="Enter a ticker in the search bar and click Search & Analyze, or use the Screener tab.")
+        self._status_var = tk.StringVar(
+            value="Enter a ticker and click Search & Analyze, or open the Screener tab. Use Market news / ML models (top right) for extras.")
         tk.Label(status_frame, textvariable=self._status_var, font=FONT_SM,
                  bg="#161922", fg=DIM, anchor="w", padx=12, pady=4).pack(side="left", fill="x", expand=True)
 
@@ -3767,27 +3956,20 @@ class StockPredictorApp(tk.Tk):
         self._nb.pack(fill="both", expand=True, padx=8, pady=(4, 0))
 
         self._tab_dash = tk.Frame(self._nb, bg=BG)
-        self._tab_insider = tk.Frame(self._nb, bg=BG)
-        self._tab_models = tk.Frame(self._nb, bg=BG)
         self._tab_screener = tk.Frame(self._nb, bg=BG)
-        self._tab_market_sectors = tk.Frame(self._nb, bg=BG)
-        self._tab_alerts = tk.Frame(self._nb, bg=BG)
-        self._tab_valuation = tk.Frame(self._nb, bg=BG)
+        # Two tabs only: Overview (search + full stock read) and Screener.
+        self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
-        self._nb.add(self._tab_market_sectors, text="  Market & Sectors  ")
-        self._nb.add(self._tab_alerts, text="  Alerts  ")
-        self._nb.add(self._tab_dash, text="  Dashboard  ")
-        self._nb.add(self._tab_insider, text="  Insider Intel  ")
-        self._nb.add(self._tab_models, text="  Model Results  ")
-        self._nb.add(self._tab_valuation, text="  Valuation  ")
 
         self._build_screener()
-        self._build_market_sectors()
-        self._build_alerts()
+        self._build_market_sectors()  # inits index vars only (Market tab removed)
         self._build_dashboard()
-        self._build_insider()
-        self._build_models()
-        self._build_valuation()
+        # Insider report + detailed valuation live on Overview (scroll below summary).
+        self._build_insider(self._dash_inner)
+        self._build_valuation(self._dash_inner)
+        self._build_models_dialog()
+        self._build_alerts_dialog()
+        self.after(500, lambda: threading.Thread(target=self._market_sentiment_worker, daemon=True).start())
 
     # ── Tab builders ─────────────────────────────────────────────────
     def _build_dashboard(self):
@@ -3803,6 +3985,18 @@ class StockPredictorApp(tk.Tk):
         dash_canvas.bind("<Configure>", lambda e: dash_canvas.itemconfig("inner", width=e.width))
 
         f = self._dash_inner
+
+        # Short guide (reduces tab confusion — everything for one stock is on this page)
+        _, hint_card = _make_card(
+            f, title=None, border_color=BG_CARD_BORDER, padx=16, pady=10,
+            margin_x=16, margin_y=(8, 4))
+        tk.Label(
+            hint_card,
+            text="How to use:  (1) Type a ticker above → Search & Analyze for price outlook, fair value, insiders, and news.  "
+                 "(2) Or use the Screener tab to find ideas and double-click a row.  "
+                 "Market-wide headlines = Market news button · Accuracy tables = ML models.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=920, justify="left",
+        ).pack(anchor="w")
 
         # ── PREDICTION RESULT BOX ────────────────────────────────────
         _, pred_card = _make_card(f, title=None, border_color=ACCENT,
@@ -3854,6 +4048,69 @@ class StockPredictorApp(tk.Tk):
             self._short_term_fv_frame, text="",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
         self._short_term_fv_detail.pack(anchor="w", pady=(2, 0))
+        # Tactical (RVOL / ATR% / liquidity) — short-term tradeability vs fair value alone
+        self._tactical_dash_frame = tk.Frame(fv_card, bg=BG_CARD)
+        self._tactical_dash_label = tk.Label(
+            self._tactical_dash_frame, text="",
+            font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=ACCENT)
+        self._tactical_dash_label.pack(anchor="w")
+        self._tactical_dash_detail = tk.Label(
+            self._tactical_dash_frame, text="",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
+        self._tactical_dash_detail.pack(anchor="w", pady=(2, 0))
+
+        # ── Quantitative Analyst (unified long/short horizon + stance) ──
+        _, qa_card = _make_card(
+            f, title="Quantitative Analyst",
+            border_color=ACCENT, padx=16, pady=12,
+            margin_x=16, margin_y=(2, 4))
+        self._qa_headline = tk.Label(
+            qa_card,
+            text="Run Search & Analyze for a unified quant-style read (fundamental + tactical + ML + news).",
+            font=("Segoe UI", 12, "bold"), bg=BG_CARD, fg=DIM, wraplength=920, justify="left")
+        self._qa_headline.pack(anchor="w")
+        self._qa_long_label = tk.Label(
+            qa_card, text="", font=FONT_SM, bg=BG_CARD, fg=FG,
+            wraplength=920, justify="left")
+        self._qa_long_label.pack(anchor="w", pady=(6, 0))
+        self._qa_short_label = tk.Label(
+            qa_card, text="", font=FONT_SM, bg=BG_CARD, fg=FG,
+            wraplength=920, justify="left")
+        self._qa_short_label.pack(anchor="w", pady=(2, 0))
+        self._qa_batch_1_2w_label = tk.Label(
+            qa_card, text="",
+            font=FONT_XS, bg=BG_CARD, fg=DIM,
+            wraplength=920, justify="left")
+        self._qa_batch_1_2w_label.pack(anchor="w", pady=(4, 0))
+        self._qa_stance_label = tk.Label(
+            qa_card, text="", font=("Segoe UI", 11, "bold"), bg=BG_CARD, fg=ACCENT,
+            wraplength=920, justify="left")
+        self._qa_stance_label.pack(anchor="w", pady=(4, 0))
+        self._qa_materiality = tk.Label(
+            qa_card, text="", font=FONT_XS, bg=BG_CARD, fg=DIM,
+            wraplength=920, justify="left")
+        self._qa_materiality.pack(anchor="w", pady=(4, 0))
+        self._qa_bullets = scrolledtext.ScrolledText(
+            qa_card, font=FONT_SM, bg=BG_SECTION, fg=FG, height=8,
+            relief="flat", wrap="word", highlightthickness=1,
+            highlightbackground=BG_CARD_BORDER, insertbackground=FG)
+        self._qa_bullets.pack(fill="x", pady=(6, 0))
+        self._qa_conflicts = tk.Label(
+            qa_card, text="", font=FONT_SM, bg=BG_CARD, fg=ORANGE_C,
+            wraplength=920, justify="left")
+        self._qa_conflicts.pack(anchor="w", pady=(4, 0))
+        qa_btn_row = tk.Frame(qa_card, bg=BG_CARD)
+        qa_btn_row.pack(anchor="w", pady=(6, 0))
+        self._qa_method_btn = tk.Button(
+            qa_btn_row, text="Methodology (limits & signals)", font=FONT_SM,
+            bg=BG_SECTION, fg=ACCENT, relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._show_quant_methodology)
+        self._qa_method_btn.pack(side="left")
+        self._qa_disclaimer = tk.Label(
+            qa_btn_row,
+            text="Educational synthesis — not investment advice.",
+            font=FONT_XS, bg=BG_CARD, fg=DIM)
+        self._qa_disclaimer.pack(side="left", padx=(12, 0))
 
         # ── Buy & Sell Targets (technical entry/exit levels) ──────────
         _, buy_sell_card = _make_card(f, title=None, border_color=GREEN_C, padx=16, pady=10,
@@ -3924,26 +4181,15 @@ class StockPredictorApp(tk.Tk):
             live_card, text="← Screener", font=("Segoe UI", 9, "bold"),
             bg="#3d5afe", fg="#fff", activebackground="#304ffe",
             relief="flat", padx=8, pady=1, cursor="hand2",
-            command=lambda: self._jump_to_tab(0))
+            command=lambda: self._jump_to_tab(1))
         self._back_to_screener_btn.pack(side="right", padx=(0, 12))
 
         self._why_btn = tk.Button(
-            live_card, text="Why? → Alerts", font=("Segoe UI", 9, "bold"),
+            live_card, text="Why? → Market news", font=("Segoe UI", 9, "bold"),
             bg="#ff6d00", fg="#fff", activebackground="#e65100",
             relief="flat", padx=10, pady=1, cursor="hand2",
-            command=lambda: self._jump_to_tab(2))
+            command=self._show_alerts_window)
         self._why_btn.pack(side="right", padx=(0, 8))
-
-        # ── View [asset] graph on Google Finance (link block) ───
-        _, gf_card = _make_card(f, title=None, border_color=BLUE_C, padx=16, pady=10,
-                                 margin_x=16, margin_y=(2, 4))
-        self._dash_google_finance_inner = tk.Frame(gf_card, bg=BG_CARD)
-        self._dash_google_finance_inner.pack(fill="x")
-        tk.Label(
-            self._dash_google_finance_inner,
-            text="Run analysis on a stock to see a link to its graph on Google Finance.",
-            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
-        ).pack(anchor="w")
 
         # ── News Affecting [TICKER] (relevance + why-it-affects only) ───
         _, mi_card = _make_card(f, title=None, border_color=ORANGE_C, padx=16, pady=10,
@@ -3987,9 +4233,9 @@ class StockPredictorApp(tk.Tk):
         self._summary_text.pack(fill="both", expand=True)
         self._summary_text.insert("1.0",
             "\n\n    Use the search bar at the top: enter a ticker (e.g. AAPL, MSFT) and click\n"
-            "    'Search & Analyze'. You'll get the prediction, Fair Value Tracker, News Sentiment\n"
-            "    (bullish/bearish/neutral), and full analysis. You can also use the Screener tab\n"
-            "    to discover stocks with insider activity and double-click to analyze.\n")
+            "    'Search & Analyze'. This Overview tab shows prediction, fair value, insiders\n"
+            "    (scroll down), detailed valuation (below that), and news. Use the Screener tab\n"
+            "    to discover ideas; double-click a row to analyze here.\n")
 
     def _embed_chart_url(self, ticker: str, exchange: str = "NASDAQ") -> str:
         """Return Google Finance quote/chart URL for this stock (exchange required for page to load)."""
@@ -3999,13 +4245,27 @@ class StockPredictorApp(tk.Tk):
         ex = (exchange or "NASDAQ").strip().upper() or "NASDAQ"
         return f"https://www.google.com/finance/quote/{t}:{ex}"
 
+    def _show_quant_methodology(self):
+        """Popup explaining how the Quantitative Analyst synthesis works."""
+        win = tk.Toplevel(self)
+        win.title("Quantitative Analyst — Methodology")
+        win.geometry("700x560")
+        win.configure(bg=BG)
+        txt = scrolledtext.ScrolledText(
+            win, wrap="word", font=("Consolas", 10), bg=BG_SECTION, fg=FG,
+            insertbackground=FG, relief="flat", padx=10, pady=10)
+        txt.pack(fill="both", expand=True, padx=8, pady=8)
+        txt.insert("1.0", METHODOLOGY_FULL.strip())
+        txt.config(state="disabled")
+
     def _shutdown_cef(self):
         """Shutdown CEF on app destroy (no-op when Charts/CEF removed)."""
         pass
 
-    def _build_insider(self):
+    def _build_insider(self, parent):
+        """Insider SEC report — lives on Overview (scroll below summary)."""
         # Header card
-        _, hdr_card = _make_card(self._tab_insider, title="Insider Intelligence",
+        _, hdr_card = _make_card(parent, title="Insider Intelligence",
                                   title_fg=ORANGE_C, border_color=ORANGE_C,
                                   padx=16, pady=10, margin_y=(8, 4))
         tk.Label(hdr_card, text="SEC EDGAR Form 4 filings + Yahoo Finance insider data  |  "
@@ -4014,7 +4274,7 @@ class StockPredictorApp(tk.Tk):
                  justify="left").pack(anchor="w")
 
         # Report text in its own card
-        _, text_card = _make_card(self._tab_insider, title=None,
+        _, text_card = _make_card(parent, title=None,
                                    padx=8, pady=8, fill="both", expand=True,
                                    margin_y=(2, 8))
         self._insider_text = scrolledtext.ScrolledText(
@@ -4024,16 +4284,27 @@ class StockPredictorApp(tk.Tk):
             highlightcolor=BG_CARD_BORDER)
         self._insider_text.pack(fill="both", expand=True)
         self._insider_text.insert("1.0",
-            "\n\n    Select a stock from the Screener tab to view insider intelligence.\n\n"
-            "    Double-click any row in the Screener to analyze it here.\n")
+            "\n\n    Run Search & Analyze on a ticker to see insider intelligence here.\n\n"
+            "    Or use the Screener tab and double-click a row.\n")
 
-    def _build_models(self):
+    def _build_models_dialog(self):
+        """ML accuracy + feature importance — separate window (advanced)."""
+        win = tk.Toplevel(self)
+        win.title("ML models (advanced)")
+        win.geometry("1000x720")
+        win.configure(bg=BG)
+        win.withdraw()
+        win.protocol("WM_DELETE_WINDOW", lambda: win.withdraw())
+        self._models_win = win
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+
         # ── Model Comparison Table Card ──────────────────────────────
-        _, table_card = _make_card(self._tab_models, title="Model Performance Comparison",
+        _, table_card = _make_card(body, title="Model Performance Comparison",
                                     title_fg=ACCENT, padx=12, pady=10,
                                     margin_x=12, margin_y=(8, 4))
         self._models_placeholder = tk.Label(
-            table_card, text="Select a stock from the Screener tab to view model results.",
+            table_card, text="Run Search & Analyze on a ticker to view model results.",
             font=FONT, bg=BG_CARD, fg=DIM, pady=10)
         self._models_placeholder.pack(fill="x")
 
@@ -4063,7 +4334,7 @@ class StockPredictorApp(tk.Tk):
         self._model_tree.pack(fill="x", pady=(4, 0))
 
         # ── Feature Importance Chart Card ────────────────────────────
-        _, fi_card = _make_card(self._tab_models, title="Feature Importance",
+        _, fi_card = _make_card(body, title="Feature Importance",
                                  title_fg=ACCENT, padx=8, pady=8,
                                  fill="both", expand=True,
                                  margin_x=12, margin_y=(4, 8))
@@ -4081,6 +4352,18 @@ class StockPredictorApp(tk.Tk):
         for spine in ax.spines.values():
             spine.set_visible(False)
         self._fi_canvas.draw()
+
+    def _show_models_window(self):
+        if getattr(self, "_models_win", None):
+            self._models_win.deiconify()
+            self._models_win.lift()
+            self._models_win.focus_force()
+
+    def _show_alerts_window(self):
+        if getattr(self, "_alerts_win", None):
+            self._alerts_win.deiconify()
+            self._alerts_win.lift()
+            self._alerts_win.focus_force()
 
     # ── Live clock + second-by-second price tracking ────────────────
     def _start_clock(self):
@@ -4231,31 +4514,31 @@ class StockPredictorApp(tk.Tk):
         if not children:
             return
 
-        # ── Update every row: Price (col 5), Day % (col 7) ──────────
+        # ── Update every row: Price (col 6), Day % (col 8) — after 1-2w column ──────────
         updated_count = 0
         for iid in children:
             vals = list(self._screen_tree.item(iid, "values"))
-            if len(vals) < 7:
+            if len(vals) < 9:
                 continue
-            # Ticker column (Rank=0, Signal=1, Ticker=2, ...)
-            ticker_cell = str(vals[2])
+            # Ticker column (Rank=0, Signal=1, 1-2w=2, Ticker=3, ...)
+            ticker_cell = str(vals[3])
             ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
             data = self._live_prices.get(ticker)
             if data is None:
                 continue
 
             new_price, day_pct, ts = data
-            old_price_str = str(vals[5])
+            old_price_str = str(vals[6])
 
             # Format new values
             new_price_str = f"${new_price:,.2f}"
             day_sign = "+" if day_pct >= 0 else ""
             new_day_str = f"{day_sign}{day_pct:.2f}%"
 
-            # Only write to treeview if something changed (avoids flicker); Day % is index 7 (after Price, Div Yield)
-            if new_price_str != old_price_str or new_day_str != str(vals[7]):
-                vals[5] = new_price_str
-                vals[7] = new_day_str
+            # Only write to treeview if something changed (avoids flicker); Day % after Price, Div Yield
+            if new_price_str != old_price_str or new_day_str != str(vals[8]):
+                vals[6] = new_price_str
+                vals[8] = new_day_str
                 self._screen_tree.item(iid, values=vals)
                 updated_count += 1
 
@@ -4378,7 +4661,7 @@ class StockPredictorApp(tk.Tk):
 
     # ── Dashboard: View [asset] graph on Google Finance ───
     def _update_dashboard_google_finance_link(self, ticker: str, company_name: str = "", exchange: str = "NASDAQ"):
-        """Update the Dashboard block with a link to this stock's graph on Google Finance."""
+        """Optional Google Finance link (card removed to reduce clutter)."""
         inner = getattr(self, "_dash_google_finance_inner", None)
         if not inner:
             return
@@ -4456,13 +4739,13 @@ class StockPredictorApp(tk.Tk):
         if not articles:
             tk.Label(
                 inner,
-                text=f"No market-moving news found for {ticker_display} right now. Check back soon or view all market news in the Alerts tab.",
+                text=f"No market-moving news found for {ticker_display} right now. Check back soon or open Market news (top bar).",
                 font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
             ).pack(anchor="w", pady=(0, 6))
             btn = tk.Button(
-                inner, text="View all market news (Alerts tab) →", font=FONT_SM, bg=BG_CARD, fg=ACCENT,
+                inner, text="Open Market news window →", font=FONT_SM, bg=BG_CARD, fg=ACCENT,
                 relief="flat", cursor="hand2", anchor="w",
-                command=lambda: self._jump_to_tab(2))
+                command=self._show_alerts_window)
             btn.pack(anchor="w", pady=(4, 0))
             return
 
@@ -4512,7 +4795,45 @@ class StockPredictorApp(tk.Tk):
 
     def _build_screener(self):
         """Build the Insider Screener tab — scans multiple stocks and ranks them."""
-        f = self._tab_screener
+        # Scrollable outer shell (whole tab scrolls on short windows; matches Dashboard)
+        sc_canvas = tk.Canvas(self._tab_screener, bg=BG, highlightthickness=0)
+        sc_scroll = ttk.Scrollbar(self._tab_screener, orient="vertical", command=sc_canvas.yview)
+        self._screener_inner = tk.Frame(sc_canvas, bg=BG)
+        self._screener_inner.bind(
+            "<Configure>",
+            lambda e: sc_canvas.configure(scrollregion=sc_canvas.bbox("all")),
+        )
+        sc_canvas.create_window((0, 0), window=self._screener_inner, anchor="nw", tags="inner")
+        sc_canvas.configure(yscrollcommand=sc_scroll.set)
+        sc_canvas.pack(side="left", fill="both", expand=True)
+        sc_scroll.pack(side="right", fill="y")
+        sc_canvas.bind("<Configure>", lambda e: sc_canvas.itemconfig("inner", width=e.width))
+        self._screener_canvas = sc_canvas
+
+        f = self._screener_inner
+
+        # ── Auto recommendations (top 20; background refresh every 10 min) ──
+        _, rec_card = _make_card(
+            f, title="Recommended picks (auto-refresh every 10 min)",
+            border_color=GREEN_C, padx=12, pady=8, margin_x=12, margin_y=(8, 4))
+        self._launch_rec_status = tk.Label(
+            rec_card,
+            text="Loading recommendations… (scans a random subset of the index universe; first run may take a few minutes)",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=1100, justify="left")
+        self._launch_rec_status.pack(anchor="w")
+        _lcols = ("rank", "ticker", "combined", "signal", "w12", "action", "tac")
+        self._launch_rec_tree = ttk.Treeview(
+            rec_card, columns=_lcols, show="headings", height=10)
+        _lhead = {
+            "rank": "#", "ticker": "Ticker", "combined": "Combined",
+            "signal": "Signal", "w12": "~1–2w batch", "action": "Suggested action", "tac": "Tac",
+        }
+        _lw = {"rank": 36, "ticker": 72, "combined": 78, "signal": 100, "w12": 200, "action": 220, "tac": 48}
+        for c in _lcols:
+            self._launch_rec_tree.heading(c, text=_lhead[c])
+            self._launch_rec_tree.column(c, width=_lw[c], anchor="w")
+        self._launch_rec_tree.pack(fill="x", pady=(6, 0))
+        self._launch_rec_tree.bind("<Double-1>", self._on_launch_rec_double_click)
 
         # ── Top control card ─────────────────────────────────────────
         _, ctrl = _make_card(f, title=None, border_color=ORANGE_C,
@@ -4573,7 +4894,8 @@ class StockPredictorApp(tk.Tk):
         self._screener_filter_var = tk.StringVar(value="None")
         filter_opts = [
             "None", "Long term safe", "Short term safe", "Long term risky", "Short term risky",
-            "Fast", "Slow", "Dividend focused", "Short-term momentum",
+            "Fast", "Slow", "Dividend focused", "Short-term momentum", "Tactical movers",
+            "Momentum penny (Sykes-style)",
         ]
         self._screener_filter_combo = ttk.Combobox(
             ctrl_opts, textvariable=self._screener_filter_var,
@@ -4589,7 +4911,7 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
             padx=8, pady=2, cursor="hand2")
         self._screener_volume_menu = tk.Menu(self._screener_volume_btn, tearoff=0)
-        for opt in ("No filter", "Highest to lowest", "Lowest to highest"):
+        for opt in ("No filter", "Highest to lowest", "Lowest to highest", "Tactical score (high first)"):
             self._screener_volume_menu.add_radiobutton(
                 label=opt, variable=self._screener_volume_sort_var, value=opt,
                 command=self._on_volume_sort_change)
@@ -4640,6 +4962,21 @@ class StockPredictorApp(tk.Tk):
                 command=self._on_screener_sort_or_filter_change)
         self._screener_st_fv_btn["menu"] = self._screener_st_fv_menu
         self._screener_st_fv_btn.pack(side="left", padx=2)
+
+        # Tactical tier (RVOL/ATR/liquidity score): filter table by A/B/movers
+        tk.Label(ctrl_opts, text="Tactical:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_tactical_filter_var = tk.StringVar(value="No filter")
+        self._screener_tac_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_tactical_filter_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_tac_menu = tk.Menu(self._screener_tac_btn, tearoff=0)
+        for opt in ("No filter", "A-tier only", "B+ only", "Movers (score ≥60)"):
+            self._screener_tac_menu.add_radiobutton(
+                label=opt, variable=self._screener_tactical_filter_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_tac_btn["menu"] = self._screener_tac_menu
+        self._screener_tac_btn.pack(side="left", padx=2)
 
         # Second row of filters (below Fair value): overflow filters go here so they wrap below instead of off-screen
         ctrl_opts2 = tk.Frame(ctrl, bg=BG_CARD)
@@ -4754,26 +5091,28 @@ class StockPredictorApp(tk.Tk):
         style.map("Screener.Treeview",
                    background=[("selected", "#2a3050")])
 
-        scr_cols = ("Rank", "Signal", "Ticker", "Company", "Sector", "Price", "Div Yield",
+        scr_cols = ("Rank", "Signal", "1-2w", "Ticker", "Company", "Sector", "Price", "Div Yield",
                     "Day %", "1w %", "1m %", "1y %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
                     "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Freq Δ",
-                    "Valuation", "Fair $", "10d", "ST Fair $", "Alerts", "Type")
+                    "Valuation", "Fair $", "10d", "ST Fair $", "Tac", "Tr", "ATR%", "RVOL", "$ADV",
+                    "Alerts", "Type")
         self._screen_tree = ttk.Treeview(tree_frame, columns=scr_cols,
                                           show="headings", height=20,
                                           style="Screener.Treeview")
 
         # Column widths
         col_widths = {
-            "Rank": 45, "Signal": 95, "Ticker": 65, "Company": 130, "Sector": 90,
+            "Rank": 45, "Signal": 95, "1-2w": 200, "Ticker": 65, "Company": 130, "Sector": 90,
             "Price": 80, "Div Yield": 58, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
             "Buys": 42, "Sells": 42, "Net": 42, "Key Insiders": 160, "Last Trade": 85,
-            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "10d": 52, "ST Fair $": 72, "Alerts": 45,
+            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "10d": 52, "ST Fair $": 72,
+            "Tac": 42, "Tr": 32, "ATR%": 48, "RVOL": 44, "$ADV": 52, "Alerts": 45,
             "Type": 72,
         }
         for c in scr_cols:
             self._screen_tree.heading(c, text=c)
             w = col_widths.get(c, 70)
-            anchor = "w" if c in ("Company", "Key Insiders", "Sector", "Signal") else "center"
+            anchor = "w" if c in ("Company", "Key Insiders", "Sector", "Signal", "1-2w") else "center"
             self._screen_tree.column(c, width=w, anchor=anchor, minwidth=35)
 
         # Scrollbar
@@ -4824,21 +5163,17 @@ class StockPredictorApp(tk.Tk):
             activebackground="#00b894", command=self._analyze_selected_stock,
             **btn_style)
         self._sel_dash_btn = tk.Button(
-            self._sel_btn_frame, text="Dashboard", bg="#3d5afe", fg="#fff",
+            self._sel_btn_frame, text="Overview", bg="#3d5afe", fg="#fff",
             activebackground="#304ffe",
-            command=lambda: self._jump_to_tab(3), **btn_style)
-        self._sel_insider_btn = tk.Button(
-            self._sel_btn_frame, text="Insider Intel", bg="#3d5afe", fg="#fff",
-            activebackground="#304ffe",
-            command=lambda: self._jump_to_tab(4), **btn_style)
-        self._sel_models_btn = tk.Button(
-            self._sel_btn_frame, text="Models", bg="#3d5afe", fg="#fff",
-            activebackground="#304ffe",
-            command=lambda: self._jump_to_tab(5), **btn_style)
+            command=lambda: self._jump_to_tab(0), **btn_style)
+        self._sel_details_btn = tk.Button(
+            self._sel_btn_frame, text="ML models", bg="#2d3436", fg="#dfe6e9",
+            activebackground="#636e72",
+            command=self._show_models_window, **btn_style)
 
         # Pack all buttons but hide jump buttons until analysis runs
         self._sel_analyze_btn.pack(side="left", padx=2)
-        for b in (self._sel_dash_btn, self._sel_insider_btn, self._sel_models_btn):
+        for b in (self._sel_dash_btn, self._sel_details_btn):
             b.pack(side="left", padx=2)
             b.pack_forget()
 
@@ -4881,80 +5216,15 @@ class StockPredictorApp(tk.Tk):
             "Double-click any row to analyze it — full dashboard, news, charts, and more.")
 
     def _build_market_sectors(self):
-        """Build Market & Sectors tab: overall market sentiment + sector list (Bullish/Bearish)."""
-        f = self._tab_market_sectors
+        """Market & Sectors tab removed; init vars for background sentiment (status bar)."""
         self._sector_sentiment_list: List[Tuple[str, str, float, str]] = []
-
-        _, hdr = _make_card(f, title=None, border_color=BLUE_C, padx=16, pady=10, margin_y=(8, 4))
-        tk.Label(hdr, text="Market & Sector Sentiment", font=FONT_H2, bg=BG_CARD, fg=BLUE_C).pack(side="left")
-        self._market_refresh_btn = tk.Button(
-            hdr, text="Refresh", font=FONT_SM, bg=ACCENT, fg="#000",
-            relief="flat", padx=12, cursor="hand2", command=self._refresh_market_sectors)
-        self._market_refresh_btn.pack(side="right")
-
-        # Choose stock and bond markets to compare
-        choose_row = tk.Frame(f, bg=BG)
-        choose_row.pack(fill="x", padx=12, pady=(4, 0))
-        tk.Label(choose_row, text="Stock market:", font=FONT_SM, bg=BG, fg=DIM).pack(side="left", padx=(0, 4))
         stock_display = [f"{label} ({ticker})" for label, ticker in STOCK_MARKET_OPTIONS]
-        self._stock_market_var = tk.StringVar(value=stock_display[0])
-        self._stock_market_combo = ttk.Combobox(
-            choose_row, textvariable=self._stock_market_var, values=stock_display,
-            width=22, state="readonly", font=FONT_SM)
-        self._stock_market_combo.pack(side="left", padx=(0, 16))
-        tk.Label(choose_row, text="Bond market:", font=FONT_SM, bg=BG, fg=DIM).pack(side="left", padx=(0, 4))
         bond_display = [f"{label} ({ticker})" for label, ticker in BOND_MARKET_OPTIONS]
-        self._bond_market_var = tk.StringVar(value=bond_display[0])
-        self._bond_market_combo = ttk.Combobox(
-            choose_row, textvariable=self._bond_market_var, values=bond_display,
-            width=24, state="readonly", font=FONT_SM)
-        self._bond_market_combo.pack(side="left", padx=(0, 8))
-
-        # Stock vs Bond comparison (side by side) — when bonds up, stocks often down and vice versa
-        comparison_row = tk.Frame(f, bg=BG)
-        comparison_row.pack(fill="x", padx=12, pady=(4, 0))
-        _, stock_card = _make_card(comparison_row, title="Stock Market", padx=16, pady=12,
-                                    margin_x=(0, 6), margin_y=0, fill="both", expand=True, side="left")
-        self._market_overall_label = tk.Label(
-            stock_card, text="Loading...", font=("Segoe UI", 16, "bold"), bg=BG_CARD, fg=DIM)
-        self._market_overall_label.pack(anchor="w")
-        self._market_overall_detail = tk.Label(
-            stock_card, text="Select index above (SPY, QQQ, etc.).", font=FONT_SM, bg=BG_CARD, fg=DIM)
-        self._market_overall_detail.pack(anchor="w", pady=(4, 0))
-
-        _, bond_card = _make_card(comparison_row, title="Bond Market", padx=16, pady=12,
-                                   margin_x=(6, 0), margin_y=0, fill="both", expand=True, side="left")
-        self._bond_overall_label = tk.Label(
-            bond_card, text="Loading...", font=("Segoe UI", 16, "bold"), bg=BG_CARD, fg=DIM)
-        self._bond_overall_label.pack(anchor="w")
-        self._bond_overall_detail = tk.Label(
-            bond_card, text="Select index above (AGG, TLT, etc.). Compare: bonds up often means stocks down.", font=FONT_SM, bg=BG_CARD, fg=DIM)
-        self._bond_overall_detail.pack(anchor="w", pady=(4, 0))
-
-        _, hint_card = _make_card(f, title=None, padx=12, pady=6, margin_x=12, margin_y=(4, 4))
-        tk.Label(hint_card, text="Tip: Stocks and bonds often move in opposite directions (risk-on vs risk-off). Compare the two above.",
-                 font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=700).pack(anchor="w")
-
-        _, sector_card = _make_card(f, title="Sector Sentiment (11 GICS sectors)", padx=12, pady=8,
-                                     fill="both", expand=True, margin_x=12, margin_y=(2, 8))
-        sc_cols = ("Sector", "ETF", "Today %", "Sentiment")
-        self._sector_tree = ttk.Treeview(sector_card, columns=sc_cols, show="headings", height=14)
-        for c in sc_cols:
-            self._sector_tree.heading(c, text=c)
-            self._sector_tree.column(c, width=180 if c == "Sector" else 80, anchor="w" if c == "Sector" else "center")
-        vsb = ttk.Scrollbar(sector_card, orient="vertical", command=self._sector_tree.yview)
-        self._sector_tree.configure(yscrollcommand=vsb.set)
-        self._sector_tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-        self._sector_tree.tag_configure("bull", foreground=GREEN_C)
-        self._sector_tree.tag_configure("bear", foreground=RED_C)
-
-        self.after(500, lambda: threading.Thread(target=self._market_sentiment_worker, daemon=True).start())
+        self._stock_market_var = tk.StringVar(value=stock_display[0] if stock_display else "S&P 500 (SPY)")
+        self._bond_market_var = tk.StringVar(value=bond_display[0] if bond_display else "Aggregate Bond (AGG)")
 
     def _refresh_market_sectors(self):
-        """Refresh market and sector sentiment (run in background)."""
-        self._market_overall_label.config(text="Updating...", fg=DIM)
-        self._bond_overall_label.config(text="Updating...", fg=DIM)
+        """Refresh market sentiment (no dedicated tab)."""
         threading.Thread(target=self._market_sentiment_worker, daemon=True).start()
 
     def _market_sentiment_worker(self):
@@ -4996,33 +5266,42 @@ class StockPredictorApp(tk.Tk):
             self._market_sentiment_label.config(fg=RED_C)
         else:
             self._market_sentiment_label.config(fg=DIM)
-        # Market tab — Stock card
-        if market_sentiment == "Bullish":
-            self._market_overall_label.config(
-                text=f"BULLISH ▲  ({stock_ticker} {market_pct:+.2f}% today)", fg=GREEN_C)
-        elif market_sentiment == "Bearish":
-            self._market_overall_label.config(
-                text=f"BEARISH ▼  ({stock_ticker} {market_pct:.2f}% today)", fg=RED_C)
-        else:
-            self._market_overall_label.config(text="—", fg=DIM)
-        # Market tab — Bond card (side by side for comparison)
-        if bond_sentiment == "Bullish":
-            self._bond_overall_label.config(
-                text=f"BULLISH ▲  ({bond_ticker} {bond_pct:+.2f}% today)", fg=GREEN_C)
-        elif bond_sentiment == "Bearish":
-            self._bond_overall_label.config(
-                text=f"BEARISH ▼  ({bond_ticker} {bond_pct:.2f}% today)", fg=RED_C)
-        else:
-            self._bond_overall_label.config(text="—", fg=DIM)
-        for row in self._sector_tree.get_children():
-            self._sector_tree.delete(row)
-        for name, ticker, pct, sent in sector_list:
-            tag = "bull" if sent == "Bullish" else "bear"
-            self._sector_tree.insert("", "end", values=(name, ticker, f"{pct:+.2f}%", sent), tags=(tag,))
+        # Optional Market tab widgets (removed — keep status bar only)
+        mo = getattr(self, "_market_overall_label", None)
+        if mo:
+            if market_sentiment == "Bullish":
+                mo.config(text=f"BULLISH ▲  ({stock_ticker} {market_pct:+.2f}% today)", fg=GREEN_C)
+            elif market_sentiment == "Bearish":
+                mo.config(text=f"BEARISH ▼  ({stock_ticker} {market_pct:.2f}% today)", fg=RED_C)
+            else:
+                mo.config(text="—", fg=DIM)
+        bo = getattr(self, "_bond_overall_label", None)
+        if bo:
+            if bond_sentiment == "Bullish":
+                bo.config(text=f"BULLISH ▲  ({bond_ticker} {bond_pct:+.2f}% today)", fg=GREEN_C)
+            elif bond_sentiment == "Bearish":
+                bo.config(text=f"BEARISH ▼  ({bond_ticker} {bond_pct:.2f}% today)", fg=RED_C)
+            else:
+                bo.config(text="—", fg=DIM)
+        st = getattr(self, "_sector_tree", None)
+        if st:
+            for row in st.get_children():
+                st.delete(row)
+            for name, ticker, pct, sent in sector_list:
+                tag = "bull" if sent == "Bullish" else "bear"
+                st.insert("", "end", values=(name, ticker, f"{pct:+.2f}%", sent), tags=(tag,))
 
-    def _build_alerts(self):
-        """Build Alerts tab: live Market-Moving News headlines feed."""
-        f = self._tab_alerts
+    def _build_alerts_dialog(self):
+        """Market-moving headlines — separate window (not a main tab)."""
+        win = tk.Toplevel(self)
+        win.title("Market news")
+        win.geometry("920x640")
+        win.configure(bg=BG)
+        win.withdraw()
+        win.protocol("WM_DELETE_WINDOW", lambda: win.withdraw())
+        self._alerts_win = win
+        f = tk.Frame(win, bg=BG)
+        f.pack(fill="both", expand=True, padx=8, pady=8)
         self._news_feed_headlines: List[market_news.MarketHeadline] = []
 
         _, hdr = _make_card(f, title=None, border_color=ORANGE_C, padx=16, pady=10, margin_y=(8, 4))
@@ -5208,14 +5487,14 @@ class StockPredictorApp(tk.Tk):
         if not sel:
             return
         vals = self._screen_tree.item(sel[0], "values")
-        if len(vals) < 6:
+        if len(vals) < 7:
             return
-        ticker_cell = str(vals[2])   # Ticker column (Rank=0, Signal=1, Ticker=2)
+        ticker_cell = str(vals[3])   # Ticker column (Rank=0, Signal=1, 1-2w=2, Ticker=3)
         ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
         signal = str(vals[1])
-        price = str(vals[5])
-        score = str(vals[11]) if len(vals) > 11 else ""  # Score column (after Div Yield)
-        company = str(vals[3]) if len(vals) > 3 else ""
+        price = str(vals[6])
+        score = str(vals[12]) if len(vals) > 12 else ""  # Score column
+        company = str(vals[4]) if len(vals) > 4 else ""
 
         self._selected_screener_ticker = ticker
 
@@ -5227,24 +5506,24 @@ class StockPredictorApp(tk.Tk):
         # Show Analyze button; show jump buttons only if already analyzed
         self._sel_analyze_btn.pack(side="left", padx=2)
         if self._analyzed_from_screener == ticker:
-            for b in (self._sel_dash_btn, self._sel_insider_btn, self._sel_models_btn):
+            for b in (self._sel_dash_btn, self._sel_details_btn):
                 b.pack(side="left", padx=2)
 
     def _on_screener_double_click(self, event=None):
-        """Double-click: immediately analyze the stock and jump to Dashboard."""
+        """Double-click: immediately analyze the stock and jump to Overview."""
         sel = self._screen_tree.selection()
         if not sel:
             return
         vals = self._screen_tree.item(sel[0], "values")
-        if len(vals) < 3:
+        if len(vals) < 4:
             return
-        ticker_cell = str(vals[2])   # Ticker column
+        ticker_cell = str(vals[3])   # Ticker column
         ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
         self._selected_screener_ticker = ticker
         self._analyze_selected_stock()
 
     def _analyze_selected_stock(self):
-        """Run full analysis on the screener-selected stock and switch to Dashboard."""
+        """Run full analysis on the screener-selected stock and switch to Overview."""
         ticker = self._selected_screener_ticker
         if not ticker:
             return
@@ -5264,7 +5543,7 @@ class StockPredictorApp(tk.Tk):
 
         # Update selection bar
         self._screen_sel_label.config(
-            text=f"Analyzing {ticker}... (will switch to Dashboard when ready)",
+            text=f"Analyzing {ticker}... (will switch to Overview when ready)",
             fg=ORANGE_C)
 
         # Run the full analysis (same as clicking "Analyze & Predict")
@@ -5275,7 +5554,7 @@ class StockPredictorApp(tk.Tk):
         self._analyzed_from_screener = ticker
 
     def _jump_to_tab(self, tab_index: int):
-        """Switch to a specific tab by index. 0=Dashboard, 1=Charts, 2=Insider, 3=Models, 4=Screener."""
+        """Switch tab: 0=Overview, 1=Screener."""
         try:
             self._nb.select(tab_index)
         except Exception:
@@ -5291,6 +5570,99 @@ class StockPredictorApp(tk.Tk):
         self._last_screener_start = time.time()
         threading.Thread(
             target=self._screener_worker, args=(tickers,), daemon=True).start()
+
+    # ── Launch recommendations (top 20; background; 10 min refresh) ──
+    def _schedule_launch_recommendations(self):
+        if getattr(self, "_launch_rec_running", False):
+            return
+        threading.Thread(target=self._launch_recommendations_worker, daemon=True).start()
+
+    def _launch_recommendations_worker(self):
+        self._launch_rec_running = True
+        self._launch_rec_gen += 1
+        gen = self._launch_rec_gen
+
+        def bump(msg):
+            if getattr(self, "_launch_rec_status", None):
+                self.after(0, lambda m=msg: self._launch_rec_status.config(text=m))
+
+        bump("Scanning index subset for top picks… (may take a few minutes)")
+        try:
+            u = list(self._current_universe or [])
+            k = min(LAUNCH_REC_POOL_SIZE, len(u))
+            pool = random.sample(u, k) if k < len(u) else u[:k]
+            results = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                futs = [ex.submit(screen_single_stock, t) for t in pool]
+                try:
+                    for fut in concurrent.futures.as_completed(futs, timeout=720):
+                        if gen != self._launch_rec_gen:
+                            return
+                        try:
+                            r = fut.result(timeout=120)
+                            if r and (r.asset_type or "stock") == "stock":
+                                results.append(r)
+                        except Exception:
+                            pass
+                except (concurrent.futures.TimeoutError, TimeoutError):
+                    logger.warning("Launch recommendations: batch timeout, using partial results")
+            results.sort(key=lambda x: -_launch_pick_score(x))
+            top = results[:LAUNCH_REC_TOP_N]
+            self.after(0, lambda: self._paint_launch_recommendations(top, gen))
+        except Exception as exc:
+            logger.warning("Launch recommendations: %s", exc)
+            self.after(0, lambda g=gen: self._launch_rec_status.config(
+                text=f"Recommendations unavailable: {exc}") if g == self._launch_rec_gen and getattr(self, "_launch_rec_status", None) else None)
+        finally:
+            self._launch_rec_running = False
+
+    def _paint_launch_recommendations(self, rows: list, gen: int):
+        if gen != self._launch_rec_gen:
+            return
+        tree = getattr(self, "_launch_rec_tree", None)
+        if not tree:
+            return
+        for iid in tree.get_children():
+            tree.delete(iid)
+        ts = dt.datetime.now().strftime("%H:%M:%S")
+        st = getattr(self, "_launch_rec_status", None)
+        if st:
+            st.config(
+                text=f"Top {len(rows)} from {LAUNCH_REC_POOL_SIZE}-ticker sample  |  Updated {ts}  |  Not financial advice.",
+                fg=DIM)
+        for i, r in enumerate(rows, 1):
+            tree.insert("", "end", values=(
+                i,
+                r.ticker,
+                f"{r.combined_score:.1f}",
+                r.signal,
+                batch_strategy_for_screener_row(r),
+                _recommended_action_for_pick(r),
+                f"{getattr(r, 'tactical_score', 0):.0f}",
+            ))
+        if self._launch_rec_after_id:
+            try:
+                self.after_cancel(self._launch_rec_after_id)
+            except Exception:
+                pass
+        self._launch_rec_after_id = self.after(LAUNCH_REC_REFRESH_MS, self._schedule_launch_recommendations)
+
+    def _on_launch_rec_double_click(self, event):
+        tree = getattr(self, "_launch_rec_tree", None)
+        if not tree:
+            return
+        sel = tree.selection()
+        if not sel:
+            return
+        vals = tree.item(sel[0], "values")
+        if len(vals) < 2:
+            return
+        tick = str(vals[1]).strip().upper()
+        if not tick:
+            return
+        self._ticker_var.set(tick)
+        self._jump_after_analysis = True
+        self._run_analysis()
 
     # ── Screener execution (live tracking) ─────────────────────────────
     def _run_screener(self):
@@ -5482,14 +5854,24 @@ class StockPredictorApp(tk.Tk):
             action_sign = "▲" if r.signal in ("STRONG BUY", "BUY") else ("▼" if r.signal in ("SELL", "STRONG SELL") else "—")
             ticker_display = f"{action_sign} {r.ticker}"
             signal_display = (r.signal if r.signal != "NEUTRAL" else "Mixed signals") + change_indicator
+            w12_str = batch_strategy_for_screener_row(r)
             asset_type_display = getattr(r, "asset_type", "stock").capitalize()
+            tac_sc = getattr(r, "tactical_score", 0) or 0
+            tac_tr = getattr(r, "tactical_tier", "—") or "—"
+            atrp = getattr(r, "atr_pct", 0) or 0
+            rvol = getattr(r, "rvol", 1.0) or 1.0
+            dadv = getattr(r, "dollar_adv_millions", 0) or 0
+            dadv_str = f"${dadv:.1f}M" if dadv >= 0.1 else "—"
             self._screen_tree.insert("", "end", values=(
-                rank, signal_display, ticker_display, r.company_name[:20], r.sector[:15],
+                rank, signal_display, w12_str, ticker_display, r.company_name[:20], r.sector[:15],
                 f"${r.last_price:,.2f}", div_str, day_str, w_str, m_str, y_str, f"{r.combined_score:.0f}", f"{r.insider_score:.0f}",
                 f"{r.ml_bullish_pct:.0f}", r.total_buys, r.total_sells,
                 f"{'+' if r.net_insider >= 0 else ''}{r.net_insider}", r.notable_insiders[:25],
                 r.most_recent_trade, f"{sign}{r.price_change_since:.1f}%", vol_str, vol_trend_str,
-                val_str, fair_str, st_verdict_display, st_fair_str, r.flags if r.flags > 0 else "-", asset_type_display,
+                val_str, fair_str, st_verdict_display, st_fair_str,
+                f"{tac_sc:.0f}", tac_tr, f"{atrp:.1f}%" if atrp > 0 else "—",
+                f"{rvol:.2f}" if rvol else "—", dadv_str,
+                r.flags if r.flags > 0 else "-", asset_type_display,
             ), tags=tags)
             self._screener_base_prices[r.ticker] = r.last_price
 
@@ -5498,6 +5880,11 @@ class StockPredictorApp(tk.Tk):
         _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
         mode = (getattr(self, "_screener_volume_sort_var", None) or tk.StringVar(value="No filter")).get()
         mode = (mode or "No filter").strip()
+        if mode == "Tactical score (high first)":
+            return sorted(
+                results,
+                key=lambda r: (_SG.get(r.signal, 2), -(getattr(r, "tactical_score", 0) or 0), -r.combined_score),
+            )
         if mode == "No filter":
             return sorted(results, key=lambda r: (_SG.get(r.signal, 2), -r.combined_score))
         if mode == "Lowest to highest":
@@ -5533,6 +5920,8 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results(sorted_results, filter_name)
         if filter_name == "Short-term momentum":
             filtered = _sort_short_term_momentum(filtered)
+        elif filter_name == "Momentum penny (Sykes-style)":
+            filtered = _sort_sykes_style(filtered)
         signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
         filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
@@ -5541,6 +5930,8 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
         st_fv_filter = (getattr(self, "_screener_short_term_fv_filter_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter or "No filter")
+        tac_filter = (getattr(self, "_screener_tactical_filter_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter or "No filter")
         perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
         tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
@@ -5583,6 +5974,8 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results(sorted_results, filter_name)
         if filter_name == "Short-term momentum":
             filtered = _sort_short_term_momentum(filtered)
+        elif filter_name == "Momentum penny (Sykes-style)":
+            filtered = _sort_sykes_style(filtered)
         signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
         filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
@@ -5591,6 +5984,8 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
         st_fv_filter = (getattr(self, "_screener_short_term_fv_filter_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter or "No filter")
+        tac_filter = (getattr(self, "_screener_tactical_filter_var", None) or tk.StringVar(value="No filter")).get()
+        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter or "No filter")
         perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
         tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
@@ -5610,7 +6005,9 @@ class StockPredictorApp(tk.Tk):
         vol_mode = (self._screener_volume_sort_var.get() or "No filter").strip()
         rank_desc = {"No filter": "RANKED BY COMBINED SCORE ONLY",
                      "Lowest to highest": "RANKED BY VOLUME (lowest first), THEN COMBINED SCORE",
-                     "Highest to lowest": "RANKED BY VOLUME (highest first), THEN COMBINED SCORE"}.get(vol_mode, "RANKED BY COMBINED SCORE ONLY")
+                     "Highest to lowest": "RANKED BY VOLUME (highest first), THEN COMBINED SCORE",
+                     "Tactical score (high first)": "RANKED BY TACTICAL SCORE (RVOL/ATR/liquidity), THEN COMBINED SCORE"}.get(
+                         vol_mode, "RANKED BY COMBINED SCORE ONLY")
         filter_name = (self._screener_filter_var.get() or "None").strip()
         lines = [
             "=" * 75,
@@ -5624,7 +6021,11 @@ class StockPredictorApp(tk.Tk):
             f"Scoring: 55% insider + 45% ML",
         ]
         if filter_name == "Short-term momentum":
-            lines.append("  Filter: Short-term momentum — Undervalued, high or rising trade frequency, analyst Buy/Strong Buy, generally bullish (ML/insider/returns) even if down lately. Candidates for short-term mean reversion.")
+            lines.append("  Filter: Short-term momentum — Requires tactical score ≥52, RVOL≥1.1, ATR%≥0.6, $ADV≥$0.5M + undervalued + volume + analyst buy. Mean-reversion setups with real participation.")
+        if filter_name == "Tactical movers":
+            lines.append("  Filter: Tactical movers — score ≥58, RVOL≥1.15, ATR%≥0.8, $ADV≥$1M. High activity + volatility; better odds of meaningful % moves than price vs 10d alone.")
+        if filter_name == "Momentum penny (Sykes-style)":
+            lines.append("  Filter: Momentum penny — $0.25–$12, day/week % move, RVOL≥1.12, tactical≥50, ATR%≥0.35, $ADV≥$0.25M. Heuristic only; not affiliated with any trader/course.")
         lines += [
             "",
             "  -- TOP PICKS (highest probability of upward movement) --",
@@ -5654,6 +6055,11 @@ class StockPredictorApp(tk.Tk):
                          f"Price since buy: {r.price_change_since:+.1f}%  |  "
                          f"Alerts: {r.flags}")
             lines.append(f"       Fair value: {fv_str}  |  Short-term (10d): {st_fv_str}  ({st_verdict})")
+            tac_t = getattr(r, "tactical_tier", "—")
+            tac_s = getattr(r, "tactical_score", 0) or 0
+            trvol = getattr(r, "rvol", 0) or 0
+            tatr = getattr(r, "atr_pct", 0) or 0
+            lines.append(f"       Tactical: tier {tac_t}  score {tac_s:.0f}  |  RVOL {trvol:.2f}  |  ATR% {tatr:.1f}")
             lines.append("")
 
         if len(sorted_results) > 10:
@@ -5823,7 +6229,7 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Full fair value unavailable (Yahoo data limited). Current price shown; use Short-term (10d) below or Valuation tab.",
+                    text="Full fair value unavailable (Yahoo data limited). Current price shown; use Short-term (10d) below or scroll to Detailed Valuation.",
                     fg=DIM)
             elif curr > 0 and fv > 0:
                 valuation_undervalued = curr < fv * 0.90
@@ -5892,7 +6298,7 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Valuation data limited. Current price shown; use Short-term (10d) average below or Valuation tab.",
+                    text="Valuation data limited. Current price shown; use Short-term (10d) average below or Detailed Valuation on this page.",
                     fg=DIM)
             else:
                 self._fair_value_verdict.config(
@@ -5904,6 +6310,30 @@ class StockPredictorApp(tk.Tk):
 
         # ── Short-term fair value (10-day average) ─────────────────────
         st = _short_term_fair_value(price_df, window=10)
+        tac_d = None
+        vm = {}
+        if price_df is not None and len(price_df) > 0:
+            vm = _compute_trade_frequency(price_df)
+            tac_d = compute_tactical_metrics(
+                price_df,
+                float(last_price),
+                short_term_premium_pct=st.get("premium_pct") if st.get("ok") else None,
+                volume_trend=vm.get("trend", "—"),
+                adv=vm.get("adv", 0.0),
+            )
+        if tac_d is None:
+            tac_d = {
+                "tactical_score": 0.0,
+                "tactical_tier": "—",
+                "rvol": 1.0,
+                "atr_pct": 0.0,
+                "dollar_adv_millions": 0.0,
+                "range_pct_20d": 0.0,
+            }
+        insider_dict = _score_insider_activity(
+            insider_df if insider_df is not None else pd.DataFrame(),
+            price_df if price_df is not None else pd.DataFrame(),
+        )
         if getattr(self, "_short_term_fv_frame", None):
             if st["ok"]:
                 sign = "+" if (st["premium_pct"] or 0) >= 0 else ""
@@ -5918,6 +6348,23 @@ class StockPredictorApp(tk.Tk):
                 self._short_term_fv_label.config(text=f"Short-term: {st['verdict']}", fg=DIM)
                 self._short_term_fv_detail.config(text="", fg=DIM)
                 self._short_term_fv_frame.pack(anchor="w", pady=(10, 0))
+
+        # Tactical metrics (RVOL / ATR% / liquidity) — tradeability
+        if getattr(self, "_tactical_dash_frame", None) and price_df is not None:
+            self._tactical_dash_label.config(
+                text=f"Tactical: {tac_d['tactical_tier']}  ({tac_d['tactical_score']:.0f}/100)  —  "
+                     f"RVOL {tac_d['rvol']:.2f}  |  ATR {tac_d['atr_pct']:.1f}%  |  "
+                     f"20d range {tac_d['range_pct_20d']:.1f}%  |  ~${tac_d['dollar_adv_millions']:.1f}M/day",
+                fg=ACCENT if tac_d["tactical_score"] >= 58 else DIM)
+            self._tactical_dash_detail.config(
+                text="Higher score = unusual volume, meaningful daily range vs price, and liquidity — "
+                     "better for short-term % moves than price vs 10d average alone.",
+                fg=DIM)
+            self._tactical_dash_frame.pack(anchor="w", pady=(10, 0))
+        elif getattr(self, "_tactical_dash_frame", None):
+            self._tactical_dash_frame.pack_forget()
+            self._tactical_dash_label.config(text="", fg=DIM)
+            self._tactical_dash_detail.config(text="", fg=DIM)
 
         # ── News Sentiment (Bullish / Bearish / Neutral) ──────────────
         stance, stance_summary = _news_stance_and_summary(news_items or [])
@@ -5939,7 +6386,7 @@ class StockPredictorApp(tk.Tk):
         ret_1d = price_df["Close"].pct_change().iloc[-1] * 100
 
         # Trade frequency (volume) for single-stock view (Quick Stats only)
-        vol_metrics = _compute_trade_frequency(price_df)
+        vol_metrics = vm if vm else _compute_trade_frequency(price_df)
         trade_freq_val = f"{vol_metrics['level']} ({vol_metrics['adv_display']})"
         vol_trend_val = {"Up": "▲▲  UP", "Down": "▼▼  DOWN", "Flat": "──  FLAT"}.get(vol_metrics["trend"], "—")
         vol_trend_color = GREEN_C if vol_metrics["trend"] == "Up" else RED_C if vol_metrics["trend"] == "Down" else DIM
@@ -6147,8 +6594,73 @@ class StockPredictorApp(tk.Tk):
         self._action_holding_label.config(text=source_text, fg=DIM)
         self._action_holding_label.pack(anchor="w", pady=(2, 0))
 
+        # ── Quantitative Analyst (unified synthesis; educational only) ───
+        qv = compute_quant_verdict(
+            ticker=ticker,
+            valuation=valuation,
+            tac_d=tac_d,
+            short_term=st,
+            ml_direction=int(direction),
+            ml_confidence=float(confidence),
+            insider=insider_dict,
+            news_stance=stance,
+            news_items=news_items or [],
+            insider_alert_count=len(flags),
+            analyst_consensus=av_text,
+        )
+        if getattr(self, "_qa_headline", None):
+            self._qa_headline.config(text=qv.headline, fg=ACCENT)
+            self._qa_long_label.config(
+                text=f"Long-term view: {qv.long_term}", fg=FG)
+            self._qa_short_label.config(
+                text=f"Short-term view: {qv.short_term}", fg=FG)
+            st_ver = ""
+            if st and isinstance(st, dict) and st.get("ok"):
+                st_ver = str(st.get("verdict", "") or "")
+            try:
+                dbatch = batch_strategy_from_dashboard(
+                    analyst_consensus=av_text,
+                    valuation_undervalued=valuation_undervalued,
+                    valuation_overvalued=valuation_overvalued,
+                    tactical_score=float(tac_d.get("tactical_score", 0) or 0),
+                    rvol=float(tac_d.get("rvol", 1) or 1),
+                    ml_direction=int(direction),
+                    ml_confidence=float(confidence),
+                    short_term_verdict=st_ver,
+                )
+            except Exception:
+                dbatch = "Mixed — no clear 1–2w edge"
+            if getattr(self, "_qa_batch_1_2w_label", None):
+                self._qa_batch_1_2w_label.config(
+                    text=f"~1–2 week batch style (educational, not advice): {dbatch}",
+                    fg=DIM)
+            _st_fg = ACCENT
+            if any(x in qv.stance for x in ("ACCUMULATE", "OPPORTUNITY", "LONG-TERM")):
+                _st_fg = GREEN_C
+            elif any(x in qv.stance for x in ("AVOID", "TRIM", "DEFENSIVE")):
+                _st_fg = RED_C
+            self._qa_stance_label.config(
+                text=f"Stance: {qv.stance}  |  Synthesis confidence: {qv.confidence_tier}",
+                fg=_st_fg)
+            self._qa_materiality.config(text=qv.news_materiality_line, fg=DIM)
+            self._qa_bullets.config(state="normal")
+            self._qa_bullets.delete("1.0", "end")
+            self._qa_bullets.insert("1.0", "\n".join(f"• {b}" for b in qv.bullets))
+            self._qa_bullets.config(state="disabled")
+            if qv.conflicts:
+                self._qa_conflicts.config(
+                    text="Trade-offs / conflicts:\n" + "\n".join(
+                        f"  ⚠ {c}" for c in qv.conflicts),
+                    fg=ORANGE_C)
+            else:
+                self._qa_conflicts.config(
+                    text="No major cross-signal conflicts flagged (still verify thesis).",
+                    fg=DIM)
+
         holding_line = f"{hold_period_text}\n  {source_text}"
         lines = [
+            format_verdict_for_summary(qv),
+            "",
             f"{'='*70}",
             f"  ANALYST RECOMMENDATION:  {av_text}  —  {av_detail}",
             f"{'='*70}",
@@ -6196,7 +6708,7 @@ class StockPredictorApp(tk.Tk):
             f"{price_df.index[-1].strftime('%Y-%m-%d')} ({len(price_df):,} days)  |  "
             f"Features: {feature_df.shape[1]}",
             "",
-            "  → Click 'Why? → Alerts' above for market-moving news; Dashboard shows news affecting this stock.",
+            "  → Use 'Why? → Market news' for headlines; this page shows news affecting this stock.",
             "",
             "  ⚠ For educational purposes only. Not financial advice.",
             f"{'='*70}",
@@ -6219,7 +6731,7 @@ class StockPredictorApp(tk.Tk):
                 f"{r.f1:.4f}", f"{r.roc_auc:.4f}", f"{r.cv_scores.mean():.4f}"))
         self._draw_feature_importance(results)
 
-        # Valuation tab
+        # Detailed valuation section (Overview)
         self._valuation_result = valuation
         self._draw_valuation(valuation)
 
@@ -6245,18 +6757,18 @@ class StockPredictorApp(tk.Tk):
             f"Analysis complete for {ticker}  |  "
             f"Last updated: {dt.datetime.now().strftime('%H:%M:%S')}")
 
-        # ── Switch to Dashboard so user sees the stock analysis page ──
-        self._nb.select(3)  # 3 = Dashboard tab
+        # ── Switch to Overview so user sees the stock analysis page ──
+        self._nb.select(0)  # 0 = Overview
 
-        # ── Auto-jump to Dashboard if triggered from screener ────────
+        # ── Auto-jump to Overview if triggered from screener ────────
         if self._jump_after_analysis:
             self._jump_after_analysis = False
-            self._nb.select(3)  # Switch to Dashboard tab
+            self._nb.select(0)
             # Update screener selection bar with jump buttons
             self._screen_sel_label.config(
-                text=f"Viewing: {ticker}  |  Click tabs below or use the tab bar above",
+                text=f"Viewing: {ticker}  |  Overview tab or Screener tab",
                 fg=GREEN_C)
-            for b in (self._sel_dash_btn, self._sel_insider_btn, self._sel_models_btn):
+            for b in (self._sel_dash_btn, self._sel_details_btn):
                 b.pack(side="left", padx=2)
 
     def _on_error(self, msg):
@@ -6675,11 +7187,11 @@ class StockPredictorApp(tk.Tk):
 
 
     # ================================================================
-    #  VALUATION TAB
+    #  DETAILED VALUATION (on Overview, below insiders)
     # ================================================================
-    def _build_valuation(self):
-        """Build the Valuation tab UI."""
-        f = self._tab_valuation
+    def _build_valuation(self, parent):
+        """Five-method valuation report — scrolls on Overview."""
+        f = parent
 
         _, hdr_card = _make_card(f, title=None,
                                   border_color="#7c3aed", bg="#120d1f",
@@ -6747,9 +7259,9 @@ class StockPredictorApp(tk.Tk):
             "hdr", foreground="#a78bfa",
             font=("Consolas", 11, "bold"))
         self._val_text.insert("1.0",
-            "\n\n    Select a stock from the Screener and double-click"
-            " to analyze.\n\n"
-            "    The Valuation tab shows whether the stock is:\n"
+            "\n\n    Run Search & Analyze (or Screener double-click)"
+            " to populate this section.\n\n"
+            "    This block shows whether the stock is:\n"
             "      OVERPRICED    — trading above estimated fair value\n"
             "      FAIRLY VALUED — near estimated fair value\n"
             "      UNDERPRICED   — trading below estimated fair value\n\n"
@@ -6761,7 +7273,7 @@ class StockPredictorApp(tk.Tk):
             "      5. Graham Number        (15% weight)\n")
 
     def _draw_valuation(self, result):
-        """Populate the Valuation tab with results."""
+        """Populate the detailed valuation section on Overview."""
         if result is None:
             self._val_verdict_label.config(
                 text="Valuation unavailable (insufficient fundamental data)",

@@ -10,3 +10,8 @@ __pycache__/
 venv/
 *.egg-info/
 .eggs/
+
+# Local / backup
+startup_error.log
+*.bak
+*.bak2
