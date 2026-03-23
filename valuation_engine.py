@@ -639,11 +639,11 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
             if raw_info:
                 break
             if attempt == 0:
-                _time.sleep(2.0)  # rate-limit backoff before retry
+                _time.sleep(0.65)  # short backoff before retry (faster UX)
         except Exception as e:
             logger.debug("Yahoo info failed for %s (attempt %s): %s", ticker, attempt + 1, e)
             if attempt == 0:
-                _time.sleep(2.0)
+                _time.sleep(0.65)
     fast_layer = _fast_info_layer(stock)
     # company_info first; fast_info fills gaps when full `info` is empty/rate-limited; raw_info wins when good
     info = _build_merged_info(company_info, raw_info, fast_layer)

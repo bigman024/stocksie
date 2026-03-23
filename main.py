@@ -143,12 +143,14 @@ SEC_HEADERS = {
 # ═══════════════════════════════════════════════════════════════════
 class DataFetcher:
     """Single entry point for stock data, company info (cached), insider data, and news. Reuse one instance for shared cache."""
-    def __init__(self, company_info_ttl: float = 300.0, data_cache_ttl: float = 120.0):
+    def __init__(self, company_info_ttl: float = 300.0, data_cache_ttl: float = 120.0, news_cache_ttl: float = 90.0):
         self._company_info_cache: Dict[str, Tuple[dict, float]] = {}
         self._company_info_ttl = company_info_ttl
         self._price_cache: Dict[Tuple[str, str], Tuple[pd.DataFrame, float]] = {}
         self._insider_cache: Dict[str, Tuple[pd.DataFrame, float]] = {}
         self._data_cache_ttl = data_cache_ttl
+        self._news_cache: Dict[Tuple[str, str], Tuple[List[dict], float]] = {}
+        self._news_cache_ttl = news_cache_ttl
 
     def fetch_stock_data(self, ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
         """Return OHLCV DataFrame for ticker from Yahoo Finance. Cached per (ticker, period) with short TTL."""
@@ -255,8 +257,17 @@ class DataFetcher:
         return out
 
     def fetch_news(self, ticker: str, company_name: str = "") -> List[dict]:
-        """Fetch news for ticker. Delegates to module-level fetch_news."""
-        return fetch_news_impl(ticker, company_name)
+        """Fetch news for ticker (cached briefly to speed repeat analyses)."""
+        now = time.time()
+        t = (ticker or "").strip().upper()
+        cn = (company_name or "").strip()[:48]
+        key = (t, cn)
+        entry = self._news_cache.get(key)
+        if entry is not None and (now - entry[1]) < self._news_cache_ttl:
+            return [dict(x) for x in entry[0]]
+        out = fetch_news_impl(ticker, company_name)
+        self._news_cache[key] = (out, now)
+        return out
 
     def fetch_analyst_signal(self, ticker: str) -> Tuple[Optional[str], str]:
         """
@@ -2612,7 +2623,7 @@ def fetch_news_impl(ticker: str, company_name: str = "") -> List[dict]:
     try:
         stock = yf.Ticker(ticker)
         yf_news = stock.news or []
-        for item in yf_news[:15]:
+        for item in yf_news[:8]:
             content = item.get("content", item) if isinstance(item, dict) else item
             if isinstance(content, dict):
                 title = content.get("title", "")
@@ -2651,14 +2662,16 @@ def fetch_news_impl(ticker: str, company_name: str = "") -> List[dict]:
         search_terms.append(f"{short_name} stock")
 
     for term in search_terms[:2]:
+        if len(news_items) >= 12:
+            break
         try:
             rss_url = (f"https://news.google.com/rss/search?"
                        f"q={term}+stock+market&hl=en-US&gl=US&ceid=US:en")
-            resp = requests.get(rss_url, timeout=12,
+            resp = requests.get(rss_url, timeout=7,
                                 headers={"User-Agent": "Mozilla/5.0"})
             if resp.status_code == 200:
                 root = ET.fromstring(resp.content)
-                for item in root.findall(".//item")[:10]:
+                for item in root.findall(".//item")[:6]:
                     title = item.findtext("title", "")
                     source = item.findtext("source", "Google News")
                     link = item.findtext("link", "")
@@ -2678,32 +2691,32 @@ def fetch_news_impl(ticker: str, company_name: str = "") -> List[dict]:
         except Exception as exc:
             logger.debug("Google News RSS failed for '%s': %s", term, exc)
 
-    # ── Source 3: Finviz news page (headline scraping) ───────────────
-    try:
-        finviz_url = f"https://finviz.com/quote.ashx?t={ticker}"
-        resp = requests.get(finviz_url, timeout=12,
-                            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0)"})
-        if resp.status_code == 200:
-            # Quick regex extraction of news table rows
-            rows = re.findall(
-                r'class="tab-link-news"[^>]*>([^<]+)</a>', resp.text)
-            dates = re.findall(
-                r'<td[^>]*width="130"[^>]*>([^<]+)</td>', resp.text)
-            for i, title in enumerate(rows[:10]):
-                pub = dates[i].strip() if i < len(dates) else ""
-                if title and not any(n["title"] == title for n in news_items):
-                    news_items.append({
-                        "title": html_mod.unescape(title.strip()),
-                        "source": "Finviz",
-                        "link": "",
-                        "published": pub,
-                        "summary": "",
-                    })
-    except Exception as exc:
-        logger.debug("Finviz news fetch failed for %s: %s", ticker, exc)
+    # ── Source 3: Finviz (only if still thin — saves latency when Yahoo+RSS already enough)
+    if len(news_items) < 10:
+        try:
+            finviz_url = f"https://finviz.com/quote.ashx?t={ticker}"
+            resp = requests.get(finviz_url, timeout=6,
+                                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0)"})
+            if resp.status_code == 200:
+                rows = re.findall(
+                    r'class="tab-link-news"[^>]*>([^<]+)</a>', resp.text)
+                dates = re.findall(
+                    r'<td[^>]*width="130"[^>]*>([^<]+)</td>', resp.text)
+                for i, title in enumerate(rows[:5]):
+                    pub = dates[i].strip() if i < len(dates) else ""
+                    if title and not any(n["title"] == title for n in news_items):
+                        news_items.append({
+                            "title": html_mod.unescape(title.strip()),
+                            "source": "Finviz",
+                            "link": "",
+                            "published": pub,
+                            "summary": "",
+                        })
+        except Exception as exc:
+            logger.debug("Finviz news fetch failed for %s: %s", ticker, exc)
 
     logger.info("Fetched %d news items for %s", len(news_items), ticker)
-    return news_items[:30]  # Cap at 30 most recent
+    return news_items[:20]  # Cap at 20 — enough for sentiment + overview
 
 
 def fetch_news(ticker: str, company_name: str = "") -> List[dict]:
@@ -4403,20 +4416,19 @@ def _format_extended_company_overview(
     )
     lines.append("")
     lines.append("━━ RECOMMENDED ACTION (ONE LINE — EDUCATIONAL ONLY) ━━")
-    lines.append(
-        _overview_one_line_action(
-            ticker,
-            valuation,
-            news_items,
-            ml_direction,
-            ml_confidence,
-            chart_return_pct=chart_ret_for_action if isinstance(chart_ret_for_action, float) else None,
-            reputation_hits=rep_total,
-            reputation_legal_hits=rep_legal,
-            insider_alerts=int(insider_alert_count or 0),
-        )
+    overview_action_line = _overview_one_line_action(
+        ticker,
+        valuation,
+        news_items,
+        ml_direction,
+        ml_confidence,
+        chart_return_pct=chart_ret_for_action if isinstance(chart_ret_for_action, float) else None,
+        reputation_hits=rep_total,
+        reputation_legal_hits=rep_legal,
+        insider_alerts=int(insider_alert_count or 0),
     )
-    return "\n".join(lines).strip()
+    lines.append(overview_action_line)
+    return ("\n".join(lines).strip(), overview_action_line)
 
 
 class StockPredictorApp(tk.Tk):
@@ -4465,6 +4477,8 @@ class StockPredictorApp(tk.Tk):
         self._ticker_tape_index = 0           # rotation index for ticker tape
         self._jump_after_analysis = False     # jump to dashboard after screener analyze
         self._analysis_in_progress = False    # block overlapping Search & Analyze / screener analyze
+        self._multi_horizon_pending = False     # True while 1W/2W/1M cards are computing off the ML critical path
+        self._analysis_seq = 0                  # incremented each analysis; stale multi-horizon threads ignore mismatch
         self._selected_screener_ticker = ""   # currently selected in screener
         self._analyzed_from_screener = ""     # last analyzed from screener
         self._screener_fair_value_cache = None  # (ticker, fair_value, last_price, verdict) when analyzing from screener
@@ -8026,6 +8040,8 @@ class StockPredictorApp(tk.Tk):
             ticker = self._ticker
             period = self._period_var.get()
             horizon = self._horizon_var.get()
+            self._analysis_seq = int(getattr(self, "_analysis_seq", 0)) + 1
+            analysis_seq = self._analysis_seq
 
             self._set_status(f"Fetching data for {ticker} (price, info, insider)...")
             fetcher = self._data_fetcher
@@ -8068,19 +8084,6 @@ class StockPredictorApp(tk.Tk):
             feature_df = self._ml_pipeline.build_features(price_df, insider_df, target_horizon=horizon)
             self._feature_df = feature_df
 
-            self._set_status("Training ML models + multi-horizon (parallel)...")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ml_ex:
-                fut_main = ml_ex.submit(self._ml_pipeline.train_and_predict, feature_df)
-                fut_multi = ml_ex.submit(
-                    self._ml_pipeline.multi_horizon_predict,
-                    price_df, insider_df,
-                    prebuilt_feature_df=feature_df, prebuilt_horizon=horizon)
-                results, best_name, direction, confidence = fut_main.result(timeout=120)
-                multi_horizon_preds = fut_multi.result(timeout=120)
-            self._model_results = results
-            confidence = float(confidence)
-
-            self._set_status(f"Fetching news & running valuation for {ticker}...")
             last_close = float(price_df["Close"].iloc[-1]) if price_df is not None and len(price_df) > 0 else None
 
             def _fetch_news_task():
@@ -8096,48 +8099,166 @@ class StockPredictorApp(tk.Tk):
                     logger.warning("Valuation analysis failed: %s", exc)
                     return None
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as nv_ex:
-                fut_news = nv_ex.submit(_fetch_news_task)
-                fut_val = nv_ex.submit(_run_valuation_task)
-                news_items = fut_news.result(timeout=30)
-                valuation = fut_val.result(timeout=60)
+            # ML + news + valuation (3 workers). Multi-horizon runs after main ML on a daemon thread (not on critical path).
+            self._set_status("Training ML + news + valuation (parallel)...")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                fut_main = pool.submit(self._ml_pipeline.train_and_predict, feature_df)
+                fut_news = pool.submit(_fetch_news_task)
+                fut_val = pool.submit(_run_valuation_task)
+                concurrent.futures.wait(
+                    [fut_news, fut_val], timeout=40,
+                    return_when=concurrent.futures.ALL_COMPLETED,
+                )
+                if fut_news.done():
+                    try:
+                        news_items = fut_news.result(timeout=0)
+                    except Exception:
+                        news_items = []
+                else:
+                    try:
+                        news_items = fut_news.result(timeout=18)
+                    except Exception:
+                        logger.debug("News fetch timed out or failed for %s", ticker)
+                        news_items = []
+                if fut_val.done():
+                    try:
+                        valuation = fut_val.result(timeout=0)
+                    except Exception:
+                        valuation = None
+                else:
+                    try:
+                        valuation = fut_val.result(timeout=35)
+                    except Exception:
+                        logger.debug("Valuation timed out or failed for %s", ticker)
+                        valuation = None
+
+            self.after(
+                0,
+                lambda ti=ticker, inf=info, pdf=price_df, idf=insider_df, fl=flags,
+                hz=horizon, ni=list(news_items or []), val=valuation: self._paint_fundamentals_early(
+                    ti, inf, pdf, idf, fl, hz, ni, val,
+                ),
+            )
+
+            results, best_name, direction, confidence = fut_main.result(timeout=120)
+            self._model_results = results
+            confidence = float(confidence)
             self._news_items = news_items
 
-            self.after(0, lambda: self._update_ui(
-                ticker, info, price_df, insider_df, feature_df,
-                results, flags, best_name, direction, confidence, horizon,
-                news_items, multi_horizon_preds, valuation))
+            self._multi_horizon_pending = True
+
+            def _multi_bg():
+                multi_local = None
+                try:
+                    multi_local = self._ml_pipeline.multi_horizon_predict(
+                        price_df,
+                        insider_df,
+                        prebuilt_feature_df=feature_df,
+                        prebuilt_horizon=horizon,
+                    )
+                except Exception as mh_exc:
+                    logger.warning("Multi-horizon predict failed: %s", mh_exc)
+
+                def _apply_mh():
+                    if int(getattr(self, "_analysis_seq", 0)) != int(analysis_seq):
+                        return  # user started a newer analysis; do not repaint stale horizons
+                    self._multi_horizon_pending = False
+                    self._apply_multi_horizon_cards(multi_local, price_df)
+
+                self.after(0, _apply_mh)
+
+            threading.Thread(target=_multi_bg, daemon=True, name="multi-horizon").start()
+
+            self.after(
+                0,
+                lambda: self._update_ui(
+                    ticker,
+                    info,
+                    price_df,
+                    insider_df,
+                    feature_df,
+                    results,
+                    flags,
+                    best_name,
+                    direction,
+                    confidence,
+                    horizon,
+                    news_items,
+                    None,
+                    valuation,
+                ),
+            )
 
         except Exception as exc:
             logger.exception("Analysis failed")
             err_msg = str(exc)
             self.after(0, lambda m=err_msg: self._on_error(m))
 
-    def _update_ui(self, ticker, info, price_df, insider_df, feature_df,
-                   results, flags, best_name, direction, confidence, horizon,
-                   news_items=None, multi_horizon_preds=None, valuation=None):
-        self._analysis_in_progress = False
-        self._progress.stop()
-        self._run_btn.config(state="normal", text="  Search & Analyze")
-
-        # Start live price tracking for this ticker
-        self._live_dash_ticker = ticker
-        self._last_dash_price = price_df["Close"].iloc[-1]
-        if ticker not in self._live_tracked_tickers:
-            self._live_tracked_tickers.append(ticker)
-
-        arrow = "BULLISH (UP)" if direction == 1 else "BEARISH (DOWN)"
-        color = GREEN_C if direction == 1 else RED_C
-        self._pred_label.config(
-            text=f"{ticker}  ->  {arrow}   ({confidence*100:.1f}% confidence)", fg=color)
+    def _apply_multi_horizon_cards(self, multi_horizon_preds, price_df):
+        """Fill the 1W / 2W / 1M return prediction row (main thread only)."""
+        for w in self._pred_row_frame.winfo_children():
+            w.destroy()
+        if not multi_horizon_preds:
+            tk.Label(
+                self._pred_row_frame,
+                text="Return predictions unavailable for this run",
+                font=FONT_SM,
+                bg=BG_CARD,
+                fg=DIM,
+            ).pack(pady=8)
+            return
         last_price = price_df["Close"].iloc[-1]
-        self._pred_detail.config(text=(
-            f"Company: {info.get('name', ticker)}  |  Sector: {info.get('sector','N/A')}  |  "
-            f"Industry: {info.get('industry','N/A')}\n"
-            f"Last Close: ${last_price:,.2f}  |  Horizon: {horizon} days  |  "
-            f"Best Model: {best_name} (F1={results[best_name].f1:.3f})\n"
-            f"Insider Alerts: {len(flags)}  |  Data: {len(price_df)} days  |  Features: {feature_df.shape[1]}"))
+        for h_label, h_name in [("1W", "1-Week"), ("2W", "2-Week"), ("1M", "1-Month")]:
+            pred = multi_horizon_preds.get(h_label)
+            h_border = tk.Frame(self._pred_row_frame, bg=BG_CARD_BORDER)
+            h_border.pack(side="left", fill="both", expand=True, padx=4, pady=2)
+            h_inner = tk.Frame(h_border, bg=BG_CARD_ALT, padx=14, pady=10)
+            h_inner.pack(fill="both", expand=True, padx=1, pady=1)
 
+            if pred is None:
+                tk.Label(h_inner, text=h_name, font=FONT_SM, bg=BG_CARD_ALT, fg=DIM).pack()
+                tk.Label(h_inner, text="Insufficient data", font=FONT_SM, bg=BG_CARD_ALT, fg=DIM).pack()
+                continue
+
+            h_dir = pred["direction"]
+            h_conf = pred["confidence"]
+            h_ret = pred["est_return"]
+            h_days = pred["days"]
+            h_color = GREEN_C if h_dir == 1 else RED_C
+            h_arrow = "▲" if h_dir == 1 else "▼"
+            h_word = "BULLISH" if h_dir == 1 else "BEARISH"
+            target_price = last_price * (1 + h_ret)
+
+            tk.Label(h_inner, text=h_name, font=("Segoe UI", 10, "bold"),
+                     bg=BG_CARD_ALT, fg=FG).pack(anchor="w")
+            dir_frame = tk.Frame(h_inner, bg=BG_CARD_ALT)
+            dir_frame.pack(anchor="w", pady=(4, 0))
+            tk.Label(dir_frame, text=f"{h_arrow} {h_word}",
+                     font=("Segoe UI", 14, "bold"), bg=BG_CARD_ALT, fg=h_color).pack(side="left")
+            tk.Label(dir_frame, text=f"  {h_conf*100:.0f}%",
+                     font=("Segoe UI", 11), bg=BG_CARD_ALT, fg=DIM).pack(side="left")
+            tk.Label(h_inner, text=f"Est. Return: {h_ret*100:+.1f}%",
+                     font=("Consolas", 12, "bold"), bg=BG_CARD_ALT, fg=h_color).pack(anchor="w", pady=(4, 0))
+            tk.Label(h_inner, text=f"Target: ${target_price:,.2f}  ({h_days}d)",
+                     font=("Consolas", 10), bg=BG_CARD_ALT, fg=DIM).pack(anchor="w", pady=(2, 0))
+
+    def _sync_dashboard_fundamentals(
+        self,
+        ticker: str,
+        info: Dict[str, Any],
+        price_df,
+        insider_df,
+        flags,
+        horizon: int,
+        news_items,
+        valuation,
+        ml_direction: int,
+        ml_confidence: float,
+    ):
+        """
+        Company overview, fair value, short-term/tactical, news stance, buy/sell targets.
+        Returns values needed for stats / summary / quant analyst blocks.
+        """
         # ── Company/Asset overview (extended dossier) ─────────────────
         qt_raw = (info.get("quote_type") or "").strip().upper()
         qt_disp = _COMPANY_OVERVIEW_QUOTE_TYPE_LABELS.get(
@@ -8161,15 +8282,14 @@ class StockPredictorApp(tk.Tk):
             price_df=price_df,
             valuation=valuation,
             news_items=news_list,
-            ml_direction=int(direction),
-            ml_confidence=float(confidence),
+            ml_direction=int(ml_direction),
+            ml_confidence=float(ml_confidence),
             insider_alert_count=len(flags or []),
         )
         if getattr(self, "_company_overview_text", None):
             _set_readonly_scrolledtext(self._company_overview_text, dossier)
         if getattr(self, "_company_overview_action_label", None):
             self._company_overview_action_label.config(text=overview_action, fg=ACCENT)
-        # Third-party diligence buttons (Glassdoor / Indeed / BBB / SEC / Google News)
         links_fr = getattr(self, "_company_overview_links", None)
         if links_fr:
             for w in links_fr.winfo_children():
@@ -8199,8 +8319,6 @@ class StockPredictorApp(tk.Tk):
                     command=lambda u=url: webbrowser.open(u, new=2),
                 ).pack(side="left", padx=3, pady=2)
 
-        # ── Fair Value Tracker (on Dashboard) ────────────────────────
-        # Use valuation result; if missing/invalid, use screener's fair value when user clicked from screener
         valuation_undervalued, valuation_overvalued = False, False
         screener_fv = None
         last_price = float(price_df["Close"].iloc[-1]) if price_df is not None and len(price_df) > 0 else 0.0
@@ -8266,7 +8384,6 @@ class StockPredictorApp(tk.Tk):
                           f"({v.composite_confidence} confidence, {v.methods_used}/5 methods)"),
                     fg=FG)
         elif screener_fv:
-            # Use fair value from screener (analysis ran from double-click; valuation step had no data)
             _, fv, last_p, verdict = screener_fv
             self._fair_value_verdict.config(
                 text=f"{ticker}  →  {verdict} (from screener)", fg=ACCENT)
@@ -8279,7 +8396,6 @@ class StockPredictorApp(tk.Tk):
                 fg=DIM)
             self._screener_fair_value_cache = None
         else:
-            # Show current price as reference when full valuation unavailable (DATA LIMITED / None / error)
             price_to_show = None
             if valuation and getattr(valuation, "current_price", None) and valuation.current_price > 0:
                 price_to_show = valuation.current_price
@@ -8306,10 +8422,9 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text="")
                 self._fair_value_detail.config(text="", fg=DIM)
 
-        # ── Short-term fair value (10-day average) ─────────────────────
         st = _short_term_fair_value(price_df, window=10)
         tac_d = None
-        vm = {}
+        vm: Dict[str, Any] = {}
         if price_df is not None and len(price_df) > 0:
             vm = _compute_trade_frequency(price_df)
             tac_d = compute_tactical_metrics(
@@ -8347,7 +8462,6 @@ class StockPredictorApp(tk.Tk):
                 self._short_term_fv_detail.config(text="", fg=DIM)
                 self._short_term_fv_frame.pack(anchor="w", pady=(10, 0))
 
-        # Tactical metrics (RVOL / ATR% / liquidity) — tradeability
         if getattr(self, "_tactical_dash_frame", None) and price_df is not None:
             self._tactical_dash_label.config(
                 text=f"Tactical: {tac_d['tactical_tier']}  ({tac_d['tactical_score']:.0f}/100)  —  "
@@ -8364,7 +8478,6 @@ class StockPredictorApp(tk.Tk):
             self._tactical_dash_label.config(text="", fg=DIM)
             self._tactical_dash_detail.config(text="", fg=DIM)
 
-        # ── News Sentiment (Bullish / Bearish / Neutral) ──────────────
         stance, stance_summary = _news_stance_and_summary(news_items or [])
         if stance == "BULLISH":
             stance_color = GREEN_C
@@ -8378,6 +8491,148 @@ class StockPredictorApp(tk.Tk):
         self._news_stance_label.config(text=stance_text, fg=stance_color)
         self._news_stance_summary.config(text=stance_summary, fg=FG)
 
+        fundamentals_bs = {}
+        if valuation and getattr(valuation, "composite_fair_value", None) and valuation.composite_fair_value > 0:
+            fundamentals_bs["composite_fair_value"] = valuation.composite_fair_value
+        if info.get("targetPrice") is not None:
+            fundamentals_bs["targetPrice"] = info.get("targetPrice")
+        if info.get("targetMeanPrice") is not None:
+            fundamentals_bs["targetMeanPrice"] = info.get("targetMeanPrice")
+        targets = buy_sell_targets.get_buy_sell_targets(ticker, last_price, price_df, fundamentals_bs)
+        self._paint_buy_sell_targets(targets)
+
+        return (
+            last_price,
+            vm,
+            st,
+            tac_d,
+            insider_dict,
+            valuation_undervalued,
+            valuation_overvalued,
+            news_list,
+        )
+
+    def _paint_fundamentals_early(
+        self,
+        ticker: str,
+        info: Dict[str, Any],
+        price_df,
+        insider_df,
+        flags,
+        horizon: int,
+        news_items,
+        valuation,
+    ):
+        """Stage A: show fundamentals while ML is still training (no progress bar / run button changes)."""
+        self._live_dash_ticker = ticker
+        self._last_dash_price = price_df["Close"].iloc[-1]
+        if ticker not in self._live_tracked_tickers:
+            self._live_tracked_tickers.append(ticker)
+
+        self._pred_label.config(
+            text=f"{ticker}  —  Training main ML model…",
+            fg=DIM,
+        )
+        lp = float(price_df["Close"].iloc[-1]) if price_df is not None and len(price_df) > 0 else 0.0
+        self._pred_detail.config(
+            text=(
+                f"Company: {info.get('name', ticker)}  |  Sector: {info.get('sector','N/A')}  |  "
+                f"Industry: {info.get('industry','N/A')}\n"
+                f"Last Close: ${lp:,.2f}  |  Horizon: {horizon} days  |  "
+                f"Fair value, news & targets below refresh now; ML headline updates when training finishes."
+            ),
+            fg=DIM,
+        )
+
+        self._sync_dashboard_fundamentals(
+            ticker,
+            info,
+            price_df,
+            insider_df,
+            flags,
+            horizon,
+            news_items,
+            valuation,
+            ml_direction=0,
+            ml_confidence=0.0,
+        )
+
+        for w in self._stats_frame.winfo_children():
+            w.destroy()
+        _make_stat_box(
+            self._stats_frame,
+            "…",
+            "ML metrics (loading)",
+            color=DIM,
+            bg=BG_CARD,
+            border_color=BG_CARD_BORDER,
+        )
+
+        for w in self._pred_row_frame.winfo_children():
+            w.destroy()
+        tk.Label(
+            self._pred_row_frame,
+            text="Computing 1W / 2W / 1M forecasts after the main model finishes…",
+            font=FONT_SM,
+            bg=BG_CARD,
+            fg=DIM,
+        ).pack(pady=8)
+
+        self._update_dashboard_google_finance_link(
+            ticker, info.get("name", ticker), info.get("exchange", "NASDAQ")
+        )
+        self._request_dashboard_market_intel(
+            ticker, info.get("sector", "N/A"), info.get("name", "") or ""
+        )
+
+    def _update_ui(self, ticker, info, price_df, insider_df, feature_df,
+                   results, flags, best_name, direction, confidence, horizon,
+                   news_items=None, multi_horizon_preds=None, valuation=None):
+        self._analysis_in_progress = False
+        self._progress.stop()
+        self._run_btn.config(state="normal", text="  Search & Analyze")
+
+        # Start live price tracking for this ticker
+        self._live_dash_ticker = ticker
+        self._last_dash_price = price_df["Close"].iloc[-1]
+        if ticker not in self._live_tracked_tickers:
+            self._live_tracked_tickers.append(ticker)
+
+        arrow = "BULLISH (UP)" if direction == 1 else "BEARISH (DOWN)"
+        color = GREEN_C if direction == 1 else RED_C
+        self._pred_label.config(
+            text=f"{ticker}  ->  {arrow}   ({confidence*100:.1f}% confidence)", fg=color)
+        last_price = price_df["Close"].iloc[-1]
+        self._pred_detail.config(text=(
+            f"Company: {info.get('name', ticker)}  |  Sector: {info.get('sector','N/A')}  |  "
+            f"Industry: {info.get('industry','N/A')}\n"
+            f"Last Close: ${last_price:,.2f}  |  Horizon: {horizon} days  |  "
+            f"Best Model: {best_name} (F1={results[best_name].f1:.3f})\n"
+            f"Insider Alerts: {len(flags)}  |  Data: {len(price_df)} days  |  Features: {feature_df.shape[1]}"))
+
+        (
+            last_price,
+            vm,
+            st,
+            tac_d,
+            insider_dict,
+            valuation_undervalued,
+            valuation_overvalued,
+            news_list,
+        ) = self._sync_dashboard_fundamentals(
+            ticker,
+            info,
+            price_df,
+            insider_df,
+            flags,
+            horizon,
+            news_items,
+            valuation,
+            int(direction),
+            float(confidence),
+        )
+        news_items = news_list
+
         # Stat cards with individual borders
         for w in self._stats_frame.winfo_children():
             w.destroy()
@@ -8388,17 +8643,6 @@ class StockPredictorApp(tk.Tk):
         trade_freq_val = f"{vol_metrics['level']} ({vol_metrics['adv_display']})"
         vol_trend_val = {"Up": "▲▲  UP", "Down": "▼▼  DOWN", "Flat": "──  FLAT"}.get(vol_metrics["trend"], "—")
         vol_trend_color = GREEN_C if vol_metrics["trend"] == "Up" else RED_C if vol_metrics["trend"] == "Down" else DIM
-
-        # Buy & Sell Targets (technical entry/exit levels)
-        fundamentals_bs = {}
-        if valuation and getattr(valuation, "composite_fair_value", None) and valuation.composite_fair_value > 0:
-            fundamentals_bs["composite_fair_value"] = valuation.composite_fair_value
-        if info.get("targetPrice") is not None:
-            fundamentals_bs["targetPrice"] = info.get("targetPrice")
-        if info.get("targetMeanPrice") is not None:
-            fundamentals_bs["targetMeanPrice"] = info.get("targetMeanPrice")
-        targets = buy_sell_targets.get_buy_sell_targets(ticker, last_price, price_df, fundamentals_bs)
-        self._paint_buy_sell_targets(targets)
 
         # News sentiment summary
         if news_items:
@@ -8442,54 +8686,29 @@ class StockPredictorApp(tk.Tk):
             _make_stat_box(self._stats_frame, val, label, color=clr,
                            bg=BG_CARD, border_color=BG_CARD_BORDER, value_font=value_font)
 
-        # ── Populate Return Predictions row ─────────────────────────
-        for w in self._pred_row_frame.winfo_children():
-            w.destroy()
-
+        # ── Populate Return Predictions row (multi-horizon may finish later on a background thread)
         if multi_horizon_preds:
-            last_price = price_df["Close"].iloc[-1]
-            for h_label, h_name in [("1W", "1-Week"), ("2W", "2-Week"), ("1M", "1-Month")]:
-                pred = multi_horizon_preds.get(h_label)
-                # Outer border
-                h_border = tk.Frame(self._pred_row_frame, bg=BG_CARD_BORDER)
-                h_border.pack(side="left", fill="both", expand=True, padx=4, pady=2)
-                h_inner = tk.Frame(h_border, bg=BG_CARD_ALT, padx=14, pady=10)
-                h_inner.pack(fill="both", expand=True, padx=1, pady=1)
-
-                if pred is None:
-                    tk.Label(h_inner, text=h_name, font=FONT_SM, bg=BG_CARD_ALT, fg=DIM).pack()
-                    tk.Label(h_inner, text="Insufficient data", font=FONT_SM, bg=BG_CARD_ALT, fg=DIM).pack()
-                    continue
-
-                h_dir = pred["direction"]
-                h_conf = pred["confidence"]
-                h_ret = pred["est_return"]
-                h_days = pred["days"]
-                h_color = GREEN_C if h_dir == 1 else RED_C
-                h_arrow = "▲" if h_dir == 1 else "▼"
-                h_word = "BULLISH" if h_dir == 1 else "BEARISH"
-                target_price = last_price * (1 + h_ret)
-
-                # Horizon label
-                tk.Label(h_inner, text=h_name, font=("Segoe UI", 10, "bold"),
-                         bg=BG_CARD_ALT, fg=FG).pack(anchor="w")
-                # Direction + arrow
-                dir_frame = tk.Frame(h_inner, bg=BG_CARD_ALT)
-                dir_frame.pack(anchor="w", pady=(4, 0))
-                tk.Label(dir_frame, text=f"{h_arrow} {h_word}",
-                         font=("Segoe UI", 14, "bold"), bg=BG_CARD_ALT, fg=h_color).pack(side="left")
-                tk.Label(dir_frame, text=f"  {h_conf*100:.0f}%",
-                         font=("Segoe UI", 11), bg=BG_CARD_ALT, fg=DIM).pack(side="left")
-                # Estimated return
-                tk.Label(h_inner, text=f"Est. Return: {h_ret*100:+.1f}%",
-                         font=("Consolas", 12, "bold"), bg=BG_CARD_ALT, fg=h_color).pack(anchor="w", pady=(4, 0))
-                # Target price
-                tk.Label(h_inner, text=f"Target: ${target_price:,.2f}  ({h_days}d)",
-                         font=("Consolas", 10), bg=BG_CARD_ALT, fg=DIM).pack(anchor="w", pady=(2, 0))
+            self._apply_multi_horizon_cards(multi_horizon_preds, price_df)
+        elif getattr(self, "_multi_horizon_pending", False):
+            for w in self._pred_row_frame.winfo_children():
+                w.destroy()
+            tk.Label(
+                self._pred_row_frame,
+                text="Computing 1W / 2W / 1M return forecasts…",
+                font=FONT_SM,
+                bg=BG_CARD,
+                fg=DIM,
+            ).pack(pady=8)
         else:
-            tk.Label(self._pred_row_frame,
-                     text="Run an analysis to see return predictions",
-                     font=FONT_SM, bg=BG_CARD, fg=DIM).pack(pady=8)
+            for w in self._pred_row_frame.winfo_children():
+                w.destroy()
+            tk.Label(
+                self._pred_row_frame,
+                text="Run an analysis to see return predictions",
+                font=FONT_SM,
+                bg=BG_CARD,
+                fg=DIM,
+            ).pack(pady=8)
 
         # Summary — show key reasoning directly on dashboard
         self._summary_text.delete("1.0", "end")
