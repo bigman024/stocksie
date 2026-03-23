@@ -6342,7 +6342,10 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Full fair value unavailable (Yahoo data limited). Current price shown; use Short-term (10d) below or scroll to Detailed Valuation.",
+                    text=(
+                        "Composite fair value unavailable (limited Yahoo data). "
+                        "Current price shown; check Short-term (10d) and Detailed Valuation below."
+                    ),
                     fg=DIM)
             elif curr > 0 and fv > 0:
                 valuation_undervalued = curr < fv * 0.90
@@ -6411,7 +6414,10 @@ class StockPredictorApp(tk.Tk):
                 self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
-                    text="Valuation data limited. Current price shown; use Short-term (10d) average below or Detailed Valuation on this page.",
+                    text=(
+                        "Composite unavailable (limited data). Current price shown; "
+                        "see Short-term (10d) or Detailed Valuation."
+                    ),
                     fg=DIM)
             else:
                 self._fair_value_verdict.config(
@@ -7439,8 +7445,10 @@ class StockPredictorApp(tk.Tk):
                 ), fg=FG)
         elif v.composite_fair_value and getattr(v, "composite_verdict", "") == "DATA LIMITED":
             self._val_price_label.config(
-                text=f"Current: ${v.current_price:,.2f}   "
-                     f"(Fair value not computed — insufficient data; price shown as reference)",
+                text=(
+                    f"Current: ${v.current_price:,.2f}   "
+                    "Composite not available (limited fundamentals). See method breakdown below."
+                ),
                 fg=FG)
         else:
             self._val_price_label.config(

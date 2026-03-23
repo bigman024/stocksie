@@ -69,6 +69,8 @@ SECTOR_PB_AVERAGES = {
 
 # Cap PEG growth so fair value = EPS × growth doesn't explode (e.g. 200% growth → $2000/share)
 PEG_MAX_GROWTH_PCT = 50.0
+# When Yahoo reports zero/negative growth, PEG would rarely run; floor keeps it in the composite.
+PEG_MIN_GROWTH_PCT = 3.0
 # Composite fair value sanity cap: never report above this multiple of current price
 COMPOSITE_FV_MAX_MULTIPLE = 3.0
 
@@ -595,6 +597,14 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                                 break
             except Exception:
                 pass
+        # Forward / analyst EPS when TTM still missing (common for IPOs or sparse Yahoo info)
+        if (not eps or eps == 0) and shares and shares > 0:
+            fe = info.get("forwardEps") or info.get("expectedEps")
+            try:
+                if fe is not None and float(fe) != 0:
+                    eps = float(fe)
+            except (TypeError, ValueError):
+                pass
         result.eps = eps
 
         # EPS growth: use 5-year expected or fall back to historical
@@ -649,6 +659,44 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                                 break
             except Exception:
                 pass
+        # FCF proxies when Yahoo line-item FCF is missing (still conservative)
+        if (not fcf or fcf <= 0) and shares > 0:
+            ocf_info = info.get("operatingCashflow") or info.get("totalCashFromOperatingActivities")
+            try:
+                if ocf_info is not None and float(ocf_info) > 0:
+                    fcf = float(ocf_info) * 0.75
+            except (TypeError, ValueError):
+                pass
+        if (not fcf or fcf <= 0) and shares > 0:
+            try:
+                cf = getattr(stock, "cashflow", None)
+                if cf is not None and not cf.empty:
+                    ocf_row = None
+                    capex_row = None
+                    for name in (
+                        "Operating Cash Flow",
+                        "Cash Flow From Continuing Operating Activities",
+                        "Total Cash From Operating Activities",
+                    ):
+                        if name in cf.index:
+                            ocf_row = cf.loc[name].dropna()
+                            break
+                    for name in ("Capital Expenditure", "Capital Expenditures"):
+                        if name in cf.index:
+                            capex_row = cf.loc[name].dropna()
+                            break
+                    if ocf_row is not None and len(ocf_row) > 0:
+                        ocf_val = float(ocf_row.iloc[0])
+                        capex_val = (
+                            float(capex_row.iloc[0])
+                            if capex_row is not None and len(capex_row) > 0
+                            else 0.0
+                        )
+                        cand = ocf_val + capex_val  # Capex usually negative
+                        if cand > 0:
+                            fcf = cand
+            except Exception:
+                pass
         result.free_cash_flow = fcf
 
         rev_growth = info.get("revenueGrowth", 0.0) or 0.0
@@ -665,9 +713,11 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         if eps != 0.0:
             result.pe_analysis = _pe_fair_value(current_price, eps, sector)
 
-        if eps > 0 and eps_growth_pct > 0:
+        if eps > 0:
+            peg_growth = max(float(eps_growth_pct or 0), PEG_MIN_GROWTH_PCT)
+            peg_growth = min(peg_growth, PEG_MAX_GROWTH_PCT)
             result.peg_analysis = _peg_fair_value(
-                current_price, eps, eps_growth_pct, sector)
+                current_price, eps, peg_growth, sector)
 
         if book_value > 0:
             result.pb_analysis = _pb_fair_value(current_price, book_value, sector)
