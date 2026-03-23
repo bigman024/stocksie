@@ -4801,7 +4801,7 @@ class StockPredictorApp(tk.Tk):
         self._screener_inner = tk.Frame(sc_canvas, bg=BG)
         self._screener_inner.bind(
             "<Configure>",
-            lambda e: sc_canvas.configure(scrollregion=sc_canvas.bbox("all")),
+            lambda e: self.after_idle(self._screener_refresh_scrollregion),
         )
         sc_canvas.create_window((0, 0), window=self._screener_inner, anchor="nw", tags="inner")
         sc_canvas.configure(yscrollcommand=sc_scroll.set)
@@ -4809,13 +4809,25 @@ class StockPredictorApp(tk.Tk):
         sc_scroll.pack(side="right", fill="y")
         sc_canvas.bind("<Configure>", lambda e: sc_canvas.itemconfig("inner", width=e.width))
         self._screener_canvas = sc_canvas
+        # Fullscreen reparent restore (pack kwargs for each section outer frame)
+        self._rec_picks_pack_kw = dict(side="top", fill="x", expand=False, padx=12, pady=(8, 4))
+        self._tree_screener_pack_kw = dict(side="top", fill="both", expand=True, padx=12, pady=(2, 2))
+        self._scan_detail_pack_kw = dict(side="top", fill="both", expand=True, padx=12, pady=(2, 8))
+        self._screener_fs_payload = None  # {outer, win, restore_kw} while section is fullscreen
 
         f = self._screener_inner
 
         # ── Auto recommendations (top 20; background refresh every 10 min) ──
-        _, rec_card = _make_card(
+        self._rec_picks_outer, rec_card = _make_card(
             f, title="Recommended picks (auto-refresh every 10 min)",
             border_color=GREEN_C, padx=12, pady=8, margin_x=12, margin_y=(8, 4))
+        rec_fs_row = tk.Frame(rec_card, bg=BG_CARD)
+        rec_fs_row.pack(fill="x", pady=(0, 4))
+        tk.Button(
+            rec_fs_row, text="Fullscreen", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._fullscreen_recommended_picks,
+        ).pack(side="right")
         self._launch_rec_status = tk.Label(
             rec_card,
             text="Loading recommendations… (scans a random subset of the index universe; first run may take a few minutes)",
@@ -5041,9 +5053,19 @@ class StockPredictorApp(tk.Tk):
         self._screen_progress_label.pack(anchor="w", pady=(2, 0))
 
         # ── Results treeview card ────────────────────────────────────
-        _, tree_card = _make_card(f, title=None, padx=4, pady=4,
+        self._tree_screener_outer, tree_card = _make_card(f, title=None, padx=4, pady=4,
                                    fill="both", expand=True,
                                    margin_x=12, margin_y=(2, 2))
+        tree_fs_row = tk.Frame(tree_card, bg=BG_CARD)
+        tree_fs_row.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            tree_fs_row, text="Insider scan results", font=FONT_SM, bg=BG_CARD, fg=DIM,
+        ).pack(side="left")
+        tk.Button(
+            tree_fs_row, text="Fullscreen", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._fullscreen_screener_table,
+        ).pack(side="right")
         # Signal filter: filter by screener signal (STRONG BUY/BUY, SELL/STRONG SELL, NEUTRAL)
         tab_bar = tk.Frame(tree_card, bg=BG_CARD)
         tab_bar.pack(fill="x", pady=(0, 4))
@@ -5196,15 +5218,23 @@ class StockPredictorApp(tk.Tk):
         self._tape_time_label.pack(side="right")
 
         # ── Bottom detail panel card ─────────────────────────────────
-        _, detail_card = _make_card(f, title="Scan Details",
-                                     padx=8, pady=8,
-                                     margin_x=12, margin_y=(2, 8))
+        self._scan_detail_outer, detail_card = _make_card(
+            f, title="Scan Details",
+            padx=8, pady=8, fill="both", expand=True,
+            margin_x=12, margin_y=(2, 8))
+        detail_fs_row = tk.Frame(detail_card, bg=BG_CARD)
+        detail_fs_row.pack(fill="x", pady=(0, 6))
+        tk.Button(
+            detail_fs_row, text="Fullscreen", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._fullscreen_scan_details,
+        ).pack(side="right")
         self._screen_detail = scrolledtext.ScrolledText(
             detail_card, font=FONT_MONO_SM, bg=BG_SECTION, fg=FG,
-            insertbackground=FG, relief="flat", wrap="word", height=8,
+            insertbackground=FG, relief="flat", wrap="word", height=22,
             highlightthickness=1, highlightbackground=BG_CARD_BORDER,
             highlightcolor=BG_CARD_BORDER)
-        self._screen_detail.pack(fill="x")
+        self._screen_detail.pack(fill="both", expand=True)
         self._screen_detail.insert("1.0",
             "Click 'Scan for Insider Signals' to begin analysis.\n\n"
             "The screener will:\n"
@@ -5214,6 +5244,88 @@ class StockPredictorApp(tk.Tk):
             "  4. RANK — Combine insider score (55%) + ML confidence (45%)\n"
             "  5. LIVE TRACK — Prices update every second after scan completes\n\n"
             "Double-click any row to analyze it — full dashboard, news, charts, and more.")
+
+    def _screener_refresh_scrollregion(self):
+        """Ensure the Screener tab canvas includes all content (incl. long Scan Details)."""
+        c = getattr(self, "_screener_canvas", None)
+        if not c:
+            return
+        try:
+            self.update_idletasks()
+            bbox = c.bbox("all")
+            if bbox:
+                c.configure(scrollregion=bbox)
+        except tk.TclError:
+            pass
+
+    def _close_screener_section_fullscreen(self):
+        """Restore a screener section from fullscreen Toplevel back into the tab."""
+        p = getattr(self, "_screener_fs_payload", None)
+        if not p:
+            return
+        outer, win, restore_kw = p["outer"], p["win"], p["restore_kw"]
+        self._screener_fs_payload = None
+        # Repack outer before destroying the Toplevel (outer stays child of screener_inner).
+        try:
+            if outer.winfo_exists():
+                outer.pack_forget()
+                outer.pack(**restore_kw)
+        except tk.TclError:
+            pass
+        try:
+            if win.winfo_exists():
+                win.destroy()
+        except tk.TclError:
+            pass
+        self.after_idle(self._screener_refresh_scrollregion)
+
+    def _open_screener_section_fullscreen(self, outer, title: str, restore_kw: dict):
+        """Reparent one screener card into a fullscreen (or maximized) window. Esc closes."""
+        self._close_screener_section_fullscreen()
+        win = tk.Toplevel(self)
+        win.title(title)
+        try:
+            win.attributes("-fullscreen", True)
+        except tk.TclError:
+            try:
+                win.state("zoomed")
+            except tk.TclError:
+                win.geometry("1100x800")
+        win.configure(bg=BG)
+
+        def close_fs(_=None):
+            self._close_screener_section_fullscreen()
+
+        win.protocol("WM_DELETE_WINDOW", close_fs)
+        win.bind("<Escape>", close_fs)
+        try:
+            outer.pack_forget()
+            outer.pack(in_=win, fill="both", expand=True)
+        except tk.TclError:
+            win.destroy()
+            return
+        self._screener_fs_payload = {"outer": outer, "win": win, "restore_kw": restore_kw}
+
+    def _fullscreen_recommended_picks(self):
+        self._open_screener_section_fullscreen(
+            self._rec_picks_outer,
+            "Recommended picks — fullscreen",
+            self._rec_picks_pack_kw,
+        )
+
+    def _fullscreen_screener_table(self):
+        self._open_screener_section_fullscreen(
+            self._tree_screener_outer,
+            "Insider screener — fullscreen",
+            self._tree_screener_pack_kw,
+        )
+
+    def _fullscreen_scan_details(self):
+        self._open_screener_section_fullscreen(
+            self._scan_detail_outer,
+            "Scan details — fullscreen",
+            self._scan_detail_pack_kw,
+        )
 
     def _build_market_sectors(self):
         """Market & Sectors tab removed; init vars for background sentiment (status bar)."""
@@ -6090,6 +6202,7 @@ class StockPredictorApp(tk.Tk):
             "=" * 75,
         ]
         self._screen_detail.insert("1.0", "\n".join(lines))
+        self.after_idle(self._screener_refresh_scrollregion)
 
     # ── Single-stock analysis pipeline ───────────────────────────────
     def _run_analysis(self):
