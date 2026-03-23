@@ -11,6 +11,9 @@ venv/
 *.egg-info/
 .eggs/
 
+# App disk cache (OHLCV / Yahoo info pickles)
+.stock_predictor_cache/
+
 # Local / backup
 startup_error.log
 stock_predictor.log

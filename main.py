@@ -22,6 +22,7 @@ import datetime as dt
 import json
 import logging
 import os
+import pickle
 import random
 import sys
 import webbrowser
@@ -141,9 +142,25 @@ SEC_HEADERS = {
 # ═══════════════════════════════════════════════════════════════════
 #  OOP: DataFetcher — centralizes all market/insider/news I/O + cache
 # ═══════════════════════════════════════════════════════════════════
+def _app_cache_dir() -> str:
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".stock_predictor_cache")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
 class DataFetcher:
     """Single entry point for stock data, company info (cached), insider data, and news. Reuse one instance for shared cache."""
-    def __init__(self, company_info_ttl: float = 300.0, data_cache_ttl: float = 120.0, news_cache_ttl: float = 90.0):
+    def __init__(
+        self,
+        company_info_ttl: float = 300.0,
+        data_cache_ttl: float = 120.0,
+        news_cache_ttl: float = 90.0,
+        disk_price_ttl: float = 900.0,
+        disk_info_ttl: float = 600.0,
+    ):
         self._company_info_cache: Dict[str, Tuple[dict, float]] = {}
         self._company_info_ttl = company_info_ttl
         self._price_cache: Dict[Tuple[str, str], Tuple[pd.DataFrame, float]] = {}
@@ -151,15 +168,89 @@ class DataFetcher:
         self._data_cache_ttl = data_cache_ttl
         self._news_cache: Dict[Tuple[str, str], Tuple[List[dict], float]] = {}
         self._news_cache_ttl = news_cache_ttl
+        self._disk_price_ttl = disk_price_ttl
+        self._disk_info_ttl = disk_info_ttl
+        self._disk_dir = _app_cache_dir()
+
+    def _price_disk_path(self, ticker_u: str, period: str) -> str:
+        safe = f"{ticker_u}_{period}".replace(os.sep, "_").replace("/", "_")
+        return os.path.join(self._disk_dir, f"price_{safe}.pkl")
+
+    def _try_load_price_disk(self, ticker_u: str, period: str) -> Optional[pd.DataFrame]:
+        path = self._price_disk_path(ticker_u, period)
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "rb") as f:
+                payload = pickle.load(f)
+            if not isinstance(payload, (list, tuple)) or len(payload) != 2:
+                return None
+            ts, df = payload[0], payload[1]
+            if time.time() - float(ts) > self._disk_price_ttl:
+                return None
+            if not isinstance(df, pd.DataFrame) or df.empty:
+                return None
+            return df.copy()
+        except Exception as exc:
+            logger.debug("Disk price cache read failed %s: %s", path, exc)
+            return None
+
+    def _save_price_disk(self, ticker_u: str, period: str, df: pd.DataFrame) -> None:
+        path = self._price_disk_path(ticker_u, period)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                pickle.dump((time.time(), df), f, protocol=4)
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.debug("Disk price cache write failed %s: %s", path, exc)
+
+    def _info_disk_path(self, ticker_u: str) -> str:
+        return os.path.join(self._disk_dir, f"info_{ticker_u}.pkl")
+
+    def _try_load_info_disk(self, ticker_u: str) -> Optional[dict]:
+        path = self._info_disk_path(ticker_u)
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "rb") as f:
+                payload = pickle.load(f)
+            if not isinstance(payload, (list, tuple)) or len(payload) != 2:
+                return None
+            ts, data = payload[0], payload[1]
+            if time.time() - float(ts) > self._disk_info_ttl:
+                return None
+            if not isinstance(data, dict):
+                return None
+            return dict(data)
+        except Exception as exc:
+            logger.debug("Disk info cache read failed %s: %s", path, exc)
+            return None
+
+    def _save_info_disk(self, ticker_u: str, data: dict) -> None:
+        path = self._info_disk_path(ticker_u)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                pickle.dump((time.time(), data), f, protocol=4)
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.debug("Disk info cache write failed %s: %s", path, exc)
 
     def fetch_stock_data(self, ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
-        """Return OHLCV DataFrame for ticker from Yahoo Finance. Cached per (ticker, period) with short TTL."""
+        """Return OHLCV DataFrame for ticker from Yahoo Finance. Memory + disk cache per (ticker, period)."""
         now = time.time()
-        cache_key = (ticker.strip().upper(), period)
+        ticker_u = ticker.strip().upper()
+        cache_key = (ticker_u, period)
         entry = self._price_cache.get(cache_key)
         if entry is not None and (now - entry[1]) < self._data_cache_ttl:
             logger.info("Price cache hit for %s period=%s", ticker, period)
             return entry[0].copy()
+        disk_df = self._try_load_price_disk(ticker_u, period)
+        if disk_df is not None:
+            logger.info("Price disk cache hit for %s period=%s", ticker, period)
+            self._price_cache[cache_key] = (disk_df.copy(), now)
+            return disk_df.copy()
         logger.info("Fetching stock data for %s  period=%s", ticker, period)
         stock = yf.Ticker(ticker)
         df = stock.history(period=period, interval=interval)
@@ -172,6 +263,7 @@ class DataFetcher:
         df.dropna(inplace=True)
         logger.info("Fetched %d rows for %s", len(df), ticker)
         self._price_cache[cache_key] = (df.copy(), now)
+        self._save_price_disk(ticker_u, period, df)
         return df
 
     def fetch_all_insider_data(self, ticker: str) -> pd.DataFrame:
@@ -187,13 +279,17 @@ class DataFetcher:
         return result
 
     def fetch_company_info(self, ticker: str) -> dict:
-        """Return company metadata from Yahoo. Cached per ticker (TTL 5 min)."""
+        """Return company metadata from Yahoo. Memory + disk cache per ticker."""
         now = time.time()
         key = (ticker or "").strip().upper()
         if key:
             entry = self._company_info_cache.get(key)
             if entry is not None and (now - entry[1]) < self._company_info_ttl:
                 return entry[0].copy()
+            disk_info = self._try_load_info_disk(key)
+            if disk_info is not None:
+                self._company_info_cache[key] = (disk_info, now)
+                return dict(disk_info)
         stock = yf.Ticker(ticker)
         info = stock.info or {}
         dy = info.get("dividendYield") or 0
@@ -254,6 +350,7 @@ class DataFetcher:
             out["esg_scores"] = esg
         if key:
             self._company_info_cache[key] = (out, now)
+            self._save_info_disk(key, out)
         return out
 
     def fetch_news(self, ticker: str, company_name: str = "") -> List[dict]:
@@ -957,38 +1054,43 @@ def prepare_data(df, test_ratio=0.2):
     return X_train, X_test, y_train, y_test, feature_cols
 
 
-def _build_random_forest():
+def _build_random_forest(*, fast: bool = False):
+    n_est = 120 if fast else 300
+    depth = 10 if fast else 12
     return Pipeline([
         ("scaler", StandardScaler()),
         ("clf", RandomForestClassifier(
-            n_estimators=300, max_depth=12, min_samples_leaf=10,
+            n_estimators=n_est, max_depth=depth, min_samples_leaf=10,
             class_weight="balanced", random_state=42, n_jobs=-1)),
     ])
 
 
-def _build_gradient_boosting():
+def _build_gradient_boosting(*, fast: bool = False):
+    n_est = 100 if fast else 250
+    depth = 4 if fast else 5
+    lr = 0.08 if fast else 0.05
     return Pipeline([
         ("scaler", StandardScaler()),
         ("clf", GradientBoostingClassifier(
-            n_estimators=250, max_depth=5, learning_rate=0.05,
+            n_estimators=n_est, max_depth=depth, learning_rate=lr,
             subsample=0.8, min_samples_leaf=15, random_state=42)),
     ])
 
 
-def _build_logistic():
+def _build_logistic(*, fast: bool = False):
     return Pipeline([
         ("scaler", StandardScaler()),
         ("clf", LogisticRegression(
-            C=0.1, max_iter=1000, class_weight="balanced", random_state=42)),
+            C=0.1, max_iter=600 if fast else 1000, class_weight="balanced", random_state=42)),
     ])
 
 
-def build_ensemble():
+def build_ensemble(*, fast: bool = False):
     return VotingClassifier(
         estimators=[
-            ("rf", _build_random_forest()),
-            ("gb", _build_gradient_boosting()),
-            ("lr", _build_logistic()),
+            ("rf", _build_random_forest(fast=fast)),
+            ("gb", _build_gradient_boosting(fast=fast)),
+            ("lr", _build_logistic(fast=fast)),
         ],
         voting="soft", n_jobs=-1,
     )
@@ -1018,16 +1120,19 @@ def _extract_importances(model, feature_names):
     return None
 
 
-def _train_single_model(name, model, X_train, X_test, y_train, y_test, feature_names):
+def _train_single_model(name, model, X_train, X_test, y_train, y_test, feature_names, *, fast: bool = False):
     """Train one model, evaluate it, and return (name, ModelResult)."""
     logger.info("Training %s ...", name)
     model.fit(X_train, y_train)
     preds = model.predict(X_test)
     probs = model.predict_proba(X_test)[:, 1]
     fi = _extract_importances(model, feature_names)
-    n_splits = min(5, max(2, len(X_train) // 20))
+    # Fewer splits + n_jobs=1 avoids 4 parallel models each spawning many CV workers (faster wall time).
+    chunk = 45 if fast else 20
+    max_sp = 3 if fast else 5
+    n_splits = min(max_sp, max(2, len(X_train) // chunk))
     tscv = TimeSeriesSplit(n_splits=n_splits)
-    cv = cross_val_score(model, X_train, y_train, cv=tscv, scoring="accuracy", n_jobs=-1)
+    cv = cross_val_score(model, X_train, y_train, cv=tscv, scoring="accuracy", n_jobs=1)
     result = ModelResult(
         name=name,
         accuracy=accuracy_score(y_test, preds),
@@ -1043,19 +1148,23 @@ def _train_single_model(name, model, X_train, X_test, y_train, y_test, feature_n
     return name, result
 
 
-def train_and_evaluate(X_train, X_test, y_train, y_test, feature_names):
+def train_and_evaluate(X_train, X_test, y_train, y_test, feature_names, *, fast: bool = False):
     """Train all models + ensemble in parallel, return results dict."""
     model_specs = [
-        ("Random Forest", _build_random_forest()),
-        ("Gradient Boosting", _build_gradient_boosting()),
-        ("Logistic Regression", _build_logistic()),
-        ("Ensemble (Voting)", build_ensemble()),
+        ("Random Forest", _build_random_forest(fast=fast)),
+        ("Gradient Boosting", _build_gradient_boosting(fast=fast)),
+        ("Logistic Regression", _build_logistic(fast=fast)),
+        ("Ensemble (Voting)", build_ensemble(fast=fast)),
     ]
     results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    # Fast mode: slightly fewer parallel trainers to pair with lighter models + serial CV folds.
+    workers = 3 if fast else 4
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(model_specs))) as ex:
         futures = [
-            ex.submit(_train_single_model, name, model,
-                       X_train, X_test, y_train, y_test, feature_names)
+            ex.submit(
+                _train_single_model, name, model,
+                X_train, X_test, y_train, y_test, feature_names, fast=fast,
+            )
             for name, model in model_specs
         ]
         for fut in futures:
@@ -1082,20 +1191,28 @@ class MLPipeline:
         """Build feature matrix for the given horizon."""
         return build_feature_matrix(price_df, insider_df, target_horizon=target_horizon)
 
-    def train_and_predict(self, feature_df: pd.DataFrame) -> Tuple[dict, str, int, float]:
+    def train_and_predict(
+        self, feature_df: pd.DataFrame, *, fast: bool = False,
+    ) -> Tuple[dict, str, int, float]:
         """Prepare data, train models, fit ensemble, predict. Returns (results, best_name, direction, confidence)."""
         X_train, X_test, y_train, y_test, feat_names = prepare_data(feature_df)
-        results = train_and_evaluate(X_train, X_test, y_train, y_test, feat_names)
+        results = train_and_evaluate(X_train, X_test, y_train, y_test, feat_names, fast=fast)
         best_name = max(results, key=lambda k: results[k].f1)
         feat_cols = [c for c in feature_df.columns if c not in self._META_COLS]
-        full_model = build_ensemble()
+        full_model = build_ensemble(fast=fast)
         full_model.fit(feature_df[feat_cols], feature_df["Target"])
         direction, confidence = predict_next(full_model, feature_df[feat_cols])
         return results, best_name, direction, float(confidence)
 
-    def multi_horizon_predict(self, price_df: pd.DataFrame, insider_df: pd.DataFrame,
-                               prebuilt_feature_df: Optional[pd.DataFrame] = None,
-                               prebuilt_horizon: Optional[int] = None) -> dict:
+    def multi_horizon_predict(
+        self,
+        price_df: pd.DataFrame,
+        insider_df: pd.DataFrame,
+        prebuilt_feature_df: Optional[pd.DataFrame] = None,
+        prebuilt_horizon: Optional[int] = None,
+        *,
+        fast: bool = False,
+    ) -> dict:
         """Return dict of 1W, 2W, 1M horizon predictions: {label: {direction, confidence, est_return, days}}."""
         multi = {}
         for h_label, h_days in [("1W", 5), ("2W", 10), ("1M", 21)]:
@@ -1105,7 +1222,7 @@ class MLPipeline:
                 else:
                     h_feat = self.build_features(price_df, insider_df, target_horizon=h_days)
                 h_cols = [c for c in h_feat.columns if c not in self._META_COLS]
-                h_model = build_ensemble()
+                h_model = build_ensemble(fast=fast)
                 h_model.fit(h_feat[h_cols], h_feat["Target"])
                 h_dir, h_conf = predict_next(h_model, h_feat[h_cols])
                 recent_rets = h_feat["Target_Return"].tail(60)
@@ -4018,6 +4135,46 @@ def _reputation_snippets_from_news(
     return out
 
 
+def _simple_trade_verdict(
+    ml_direction: int,
+    ml_confidence: float,
+    valuation: Any,
+) -> Tuple[str, str]:
+    """
+    Short directional tag for UI: BUY, SELL, SHORT, or HOLD + one-line reason.
+    Educational only — not investment advice.
+    """
+    conf = float(ml_confidence or 0)
+    prem: Optional[float] = None
+    verdict = ""
+    if valuation is not None:
+        verdict = str(getattr(valuation, "composite_verdict", "") or "")
+        try:
+            if getattr(valuation, "composite_premium_pct", None) is not None:
+                prem = float(valuation.composite_premium_pct)
+        except (TypeError, ValueError):
+            prem = None
+    if "DATA LIMITED" in verdict.upper() or "INSUFFICIENT" in verdict.upper():
+        return "HOLD", "Valuation data limited — use filings & news before sizing."
+
+    ml_bull = int(ml_direction) == 1
+    if conf < 0.5:
+        return "HOLD", f"ML conviction modest ({conf*100:.0f}%)."
+
+    if prem is not None and prem > 12 and (not ml_bull) and conf >= 0.52:
+        return "SELL", f"Bearish ML vs price ~+{prem:.0f}% vs composite fair value."
+    if prem is not None and prem < -10 and ml_bull and conf >= 0.52:
+        return "BUY", f"Bullish ML vs price ~{abs(prem):.0f}% below composite fair value."
+
+    if ml_bull:
+        if prem is not None and prem > 18:
+            return "HOLD", f"ML bullish but price rich (~+{prem:.0f}% vs model)."
+        return "BUY", f"ML bullish ({conf*100:.0f}% confidence)."
+    if prem is not None and prem < -15:
+        return "HOLD", f"ML bearish but price well below model (~{prem:.0f}% vs fair value)."
+    return "SHORT", f"ML bearish ({conf*100:.0f}% confidence)."
+
+
 def _overview_one_line_action(
     ticker: str,
     valuation: Any,
@@ -4030,88 +4187,22 @@ def _overview_one_line_action(
     reputation_legal_hits: int = 0,
     insider_alerts: int = 0,
 ) -> str:
-    """
-    One bottom-line, educational “what to do next” from valuation, news, ML, chart, reputation scan, insiders.
-    Not investment advice.
-    """
-    stance, _ = _news_stance_and_summary(news_items or [])
-    ud: Optional[float] = None
-    prem: Optional[float] = None
-    verdict = ""
-    if valuation is not None:
-        verdict = str(getattr(valuation, "composite_verdict", "") or "")
-        try:
-            prem = float(valuation.composite_premium_pct) if getattr(valuation, "composite_premium_pct", None) is not None else None
-        except (TypeError, ValueError):
-            prem = None
-        if getattr(valuation, "composite_fair_value", None) and valuation.composite_fair_value and valuation.composite_fair_value > 0:
-            try:
-                ud = valuation.upside_downside()
-            except Exception:
-                ud = None
-    data_lim = "DATA LIMITED" in verdict.upper() or verdict.upper() == "INSUFFICIENT DATA"
-    bull_v = ud is not None and ud > 5
-    bear_v = ud is not None and ud < -5
-    ml_bull = ml_direction == 1
-    conf_ok = (ml_confidence or 0) >= 0.52
+    """One line: BUY / SELL / SHORT / HOLD plus brief context. Not investment advice."""
+    na = "Not investment advice."
+    ml_bull = int(ml_direction) == 1
     chart_weak = chart_return_pct is not None and chart_return_pct < -15
-    chart_strong = chart_return_pct is not None and chart_return_pct > 15
     legal_noise = reputation_legal_hits >= 2 or reputation_hits >= 4
     insider_heavy = insider_alerts >= 3
 
-    na = "Not investment advice."
-
-    if data_lim:
-        return (
-            f"► Recommended action: Treat as research-only—valuation data is limited; pull SEC filings, full news, "
-            f"and Glassdoor/BBB links above before any size. {na}"
-        )
     if legal_noise:
-        return (
-            f"► Recommended action: Several legal/consumer/workplace-related headlines surfaced—prioritize reading those "
-            f"and SEC disclosures; size only if risk fits your plan. {na}"
-        )
+        return f"► HOLD — Legal/consumer headlines flagged; review risk first. {na}"
     if insider_heavy and not ml_bull:
-        return (
-            f"► Recommended action: Multiple insider flags plus a non-bullish model read—dig into Form 4s and news "
-            f"before leaning in. {na}"
-        )
-    if bear_v and prem is not None and prem > 15:
-        return (
-            f"► Recommended action: Price looks rich vs this app’s composite fair value (~+{prem:.0f}%); favor patience, "
-            f"trims, or hedges unless thesis overrides. {na}"
-        )
-    if bull_v and prem is not None and prem < -10 and stance != "BEARISH" and ml_bull and conf_ok:
-        return (
-            f"► Recommended action: Dossier skews favorable (discount vs model ~{prem:.0f}%, ML bullish, news not hostile); "
-            f"still verify filings and your risk budget. {na}"
-        )
-    if bull_v and stance != "BEARISH" and ml_bull and conf_ok and not chart_weak:
-        return (
-            f"► Recommended action: Lean constructive on the snapshot (value headroom + bullish ML)—confirm with "
-            f"earnings, insiders, and diligence links. {na}"
-        )
-    if bear_v and stance != "BULLISH" and (not ml_bull) and conf_ok and not chart_strong:
-        return (
-            f"► Recommended action: Lean cautious—model/news skew negative vs price; reduce impulse adds until the story clears. {na}"
-        )
-    if bull_v and stance == "BEARISH":
-        return (
-            f"► Recommended action: Conflict—model sees upside but news tone is weak; reconcile with primary sources "
-            f"before acting. {na}"
-        )
-    if bear_v and stance == "BULLISH":
-        return (
-            f"► Recommended action: Conflict—headlines ok but valuation stretched vs model; check size and catalysts. {na}"
-        )
-    if chart_weak:
-        return (
-            f"► Recommended action: Chart window is weak—pair any thesis with mean-reversion risk and fresh data. {na}"
-        )
-    return (
-        f"► Recommended action: Mixed or low-conviction snapshot—use the overview sections, external links, and "
-        f"“View all news” before committing capital. {na}"
-    )
+        return f"► HOLD — Multiple insider alerts; check Form 4s before acting. {na}"
+    if chart_weak and not ml_bull:
+        return f"► HOLD — Recent chart drawdown; confirm trend before downside bets. {na}"
+
+    verb, why = _simple_trade_verdict(ml_direction, ml_confidence, valuation)
+    return f"► {verb} — {why} {na}"
 
 
 def _format_extended_company_overview(
@@ -5936,22 +6027,33 @@ class StockPredictorApp(tk.Tk):
         row1.pack(fill="x")
         tk.Label(row1, text="● Strong Buy   ", font=FONT_SM, bg=BG_CARD, fg="#00a884").pack(side="left")
         tk.Label(row1, text=f"${targets.strong_buy_zone[0]:,.2f} – ${targets.strong_buy_zone[1]:,.2f}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left")
-        if strong_here:
-            tk.Label(row1, text="  ← You are here", font=FONT_SM, bg=BG_CARD, fg=ACCENT).pack(side="left")
         mod_here = targets.moderate_buy_zone and targets.moderate_buy_zone[0] <= current <= targets.moderate_buy_zone[1]
         row2 = tk.Frame(inner, bg=BG_CARD)
         row2.pack(fill="x")
         tk.Label(row2, text="● Moderate Buy ", font=FONT_SM, bg=BG_CARD, fg=GREEN_C).pack(side="left")
         tk.Label(row2, text=f"${targets.moderate_buy_zone[0]:,.2f} – ${targets.moderate_buy_zone[1]:,.2f}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left")
-        if mod_here:
-            tk.Label(row2, text="  ← You are here", font=FONT_SM, bg=BG_CARD, fg=ACCENT).pack(side="left")
         opp_here = targets.opportunistic_buy_zone and targets.opportunistic_buy_zone[0] <= current <= targets.opportunistic_buy_zone[1]
         row3 = tk.Frame(inner, bg=BG_CARD)
         row3.pack(fill="x")
         tk.Label(row3, text="● Opportunistic", font=FONT_SM, bg=BG_CARD, fg="#00d4aa").pack(side="left")
         tk.Label(row3, text=f"${targets.opportunistic_buy_zone[0]:,.2f} – ${targets.opportunistic_buy_zone[1]:,.2f}", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left")
-        if opp_here:
-            tk.Label(row3, text="  ← You are here", font=FONT_SM, bg=BG_CARD, fg=ACCENT).pack(side="left")
+        # One marker only (zones can overlap — show primary bucket, not multiple "you are here")
+        if strong_here:
+            _here_zone = "Strong Buy"
+        elif mod_here:
+            _here_zone = "Moderate Buy"
+        elif opp_here:
+            _here_zone = "Opportunistic Buy"
+        else:
+            _here_zone = ""
+        if _here_zone:
+            tk.Label(
+                inner,
+                text=f"  ← Price sits in: {_here_zone} zone",
+                font=FONT_SM,
+                bg=BG_CARD,
+                fg=ACCENT,
+            ).pack(anchor="w", pady=(4, 0))
         # Exit points (blue)
         tk.Label(inner, text="EXIT POINTS", font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=DIM).pack(anchor="w", pady=(10, 4))
         for i, (label, price) in enumerate([
@@ -8102,7 +8204,9 @@ class StockPredictorApp(tk.Tk):
             # ML + news + valuation (3 workers). Multi-horizon runs after main ML on a daemon thread (not on critical path).
             self._set_status("Training ML + news + valuation (parallel)...")
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                fut_main = pool.submit(self._ml_pipeline.train_and_predict, feature_df)
+                fut_main = pool.submit(
+                    lambda: self._ml_pipeline.train_and_predict(feature_df, fast=True),
+                )
                 fut_news = pool.submit(_fetch_news_task)
                 fut_val = pool.submit(_run_valuation_task)
                 concurrent.futures.wait(
@@ -8155,6 +8259,7 @@ class StockPredictorApp(tk.Tk):
                         insider_df,
                         prebuilt_feature_df=feature_df,
                         prebuilt_horizon=horizon,
+                        fast=True,
                     )
                 except Exception as mh_exc:
                     logger.warning("Multi-horizon predict failed: %s", mh_exc)
@@ -8510,6 +8615,7 @@ class StockPredictorApp(tk.Tk):
             valuation_undervalued,
             valuation_overvalued,
             news_list,
+            stance,
         )
 
     def _paint_fundamentals_early(
@@ -8619,6 +8725,7 @@ class StockPredictorApp(tk.Tk):
             valuation_undervalued,
             valuation_overvalued,
             news_list,
+            stance,
         ) = self._sync_dashboard_fundamentals(
             ticker,
             info,
@@ -8789,21 +8896,27 @@ class StockPredictorApp(tk.Tk):
         else:
             conviction = "LOW (mixed signals)"  # tie; verdict still follows ML direction
 
-        # ── Action = real analyst consensus only (Yahoo Finance); no app opinion ───
+        # ── Action headline = simple app tag (BUY / SELL / SHORT / HOLD); detail adds Yahoo context ───
         expert_signal, expert_detail = self._data_fetcher.fetch_analyst_signal(ticker)
         av_text = expert_signal if expert_signal else "No analyst rating"
         av_detail = expert_detail if expert_detail else "Analyst consensus not available (e.g. Yahoo Finance)."
-        if av_text in ("STRONG BUY", "BUY"):
+        app_verb, app_why = _simple_trade_verdict(int(direction), float(confidence), valuation)
+        if app_verb == "BUY":
             av_color = GREEN_C
-        elif av_text in ("SELL", "STRONG SELL"):
+        elif app_verb in ("SELL", "SHORT"):
             av_color = RED_C
         else:
             av_color = ORANGE_C
         cache = getattr(self, "_dashboard_verdict_cache", None)
         if cache is not None:
-            cache[ticker] = "BUY" if av_text in ("STRONG BUY", "BUY") else ("SHORT" if av_text in ("SELL", "STRONG SELL") else "IGNORE")
-        self._action_verdict_label.config(text=f"{ticker}  →  {av_text}", fg=av_color)
-        self._action_verdict_detail.config(text=av_detail, fg=FG)
+            cache[ticker] = (
+                "BUY" if app_verb == "BUY" else ("SHORT" if app_verb in ("SHORT", "SELL") else "IGNORE")
+            )
+        self._action_verdict_label.config(text=f"{ticker}  →  {app_verb}", fg=av_color)
+        self._action_verdict_detail.config(
+            text=f"{app_why}  ·  Analysts (Yahoo): {av_text} — {av_detail}",
+            fg=FG,
+        )
         hold_period_text = _suggested_hold_period_from_analyst(av_text)
         self._action_hold_period_label.config(text=hold_period_text, fg=ACCENT)
         self._action_hold_period_label.pack(anchor="w", pady=(6, 0))
@@ -8879,7 +8992,9 @@ class StockPredictorApp(tk.Tk):
             format_verdict_for_summary(qv),
             "",
             f"{'='*70}",
-            f"  ANALYST RECOMMENDATION:  {av_text}  —  {av_detail}",
+            f"  APP ACTION (educational):  {app_verb}  —  {app_why}",
+            f"{'='*70}",
+            f"  ANALYST CONSENSUS (Yahoo):  {av_text}  —  {av_detail}",
             f"{'='*70}",
         ]
         if holding_line:
