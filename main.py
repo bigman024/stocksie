@@ -29,6 +29,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
 
 # Headless (e.g. Render): no tkinter so API can import this module. Prefer try/except
 # so we work even when RENDER env is not set (e.g. Render may not set it at import time).
@@ -207,7 +208,7 @@ class DataFetcher:
         exchange = exchange_map.get(yahoo_ex, "NASDAQ")
         summary = (info.get("longBusinessSummary") or info.get("description") or "").strip()
         qt = (info.get("quoteType") or "").strip()
-        out = {
+        out: Dict[str, Any] = {
             "name": info.get("shortName", ticker),
             "long_name": (info.get("longName") or info.get("shortName") or ticker or "").strip(),
             "sector": info.get("sector", "N/A"),
@@ -220,6 +221,35 @@ class DataFetcher:
             "website": (info.get("website") or "").strip(),
             "category": (info.get("category") or "").strip(),
         }
+        # Rich profile fields for the extended Company/Asset overview panel
+        _profile_keys = (
+            "fullTimeEmployees", "city", "state", "country", "address1", "zip", "phone",
+            "beta", "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "fiftyDayAverage", "twoHundredDayAverage",
+            "52WeekChange", "SandP52WeekChange",
+            "targetMeanPrice", "targetHighPrice", "targetLowPrice", "targetMedianPrice",
+            "recommendationKey", "recommendationMean", "numberOfAnalystOpinions",
+            "trailingEps", "forwardEps", "trailingPE", "forwardPE", "pegRatio",
+            "priceToBook", "priceToSalesTrailing12Months",
+            "enterpriseValue", "enterpriseToRevenue", "enterpriseToEbitda",
+            "profitMargins", "operatingMargins", "ebitdaMargins", "grossProfits", "totalRevenue",
+            "revenueGrowth", "earningsGrowth", "earningsQuarterlyGrowth",
+            "returnOnEquity", "returnOnAssets", "debtToEquity", "totalDebt", "totalCash",
+            "operatingCashflow", "freeCashflow", "payoutRatio", "dividendRate",
+            "ebitda", "heldPercentInsiders", "heldPercentInstitutions",
+            "sharesOutstanding", "floatShares", "shortPercentOfFloat", "sharesShort",
+            "nextFiscalYearEnd", "mostRecentQuarter", "impliedSharesOutstanding",
+            "bookValue", "currency", "financialCurrency",
+        )
+        for pk in _profile_keys:
+            v = info.get(pk)
+            if v is not None and v != "":
+                out[pk] = v
+        co = info.get("companyOfficers")
+        if isinstance(co, list) and co:
+            out["company_officers"] = co[:8]
+        esg = info.get("esgScores")
+        if isinstance(esg, dict) and esg:
+            out["esg_scores"] = esg
         if key:
             self._company_info_cache[key] = (out, now)
         return out
@@ -3830,6 +3860,565 @@ _COMPANY_OVERVIEW_QUOTE_TYPE_LABELS = {
 }
 
 
+def _overview_coerce_float(x: Any) -> Optional[float]:
+    try:
+        if x is None or x == "":
+            return None
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _overview_fmt_compact_money(n: float) -> str:
+    ax = abs(n)
+    if ax >= 1e12:
+        return f"${n/1e12:.2f}T"
+    if ax >= 1e9:
+        return f"${n/1e9:.2f}B"
+    if ax >= 1e6:
+        return f"${n/1e6:.2f}M"
+    if ax >= 1e3:
+        return f"${n/1e3:.2f}K"
+    return f"${n:,.2f}"
+
+
+def _overview_fmt_pct_field(x: Any) -> str:
+    """Format a Yahoo ratio that may be decimal (0.08 = 8%) or already a percent."""
+    f = _overview_coerce_float(x)
+    if f is None:
+        return ""
+    if abs(f) < 2.0:
+        return f"{f * 100:.2f}%"
+    return f"{f:.2f}%"
+
+
+def _overview_fmt_ownership_pct(x: Any) -> Optional[str]:
+    f = _overview_coerce_float(x)
+    if f is None:
+        return None
+    if 0 <= f <= 1.0:
+        return f"{f * 100:.1f}%"
+    return f"{f:.1f}%"
+
+
+def _compute_asset_price_overview_stats(price_df: Optional[pd.DataFrame]) -> Dict[str, Any]:
+    """Returns display metrics; keys starting with _ are internal and stripped before listing."""
+    out: Dict[str, Any] = {}
+    if price_df is None or getattr(price_df, "empty", True) or "Close" not in price_df.columns:
+        return out
+    close = price_df["Close"].dropna()
+    if len(close) < 2:
+        return out
+    last = float(close.iloc[-1])
+
+    def _ret_over(d: int) -> Optional[float]:
+        if len(close) <= d:
+            return None
+        old = float(close.iloc[-1 - d])
+        if old <= 0:
+            return None
+        return (last / old - 1) * 100
+
+    for label, d in (
+        ("Return — last ~5 trading days", 5),
+        ("Return — ~1 month (21 trading days)", 21),
+        ("Return — ~3 months (63 trading days)", 63),
+        ("Return — ~6 months (126 trading days)", 126),
+        ("Return — ~1 year (252 trading days)", 252),
+    ):
+        r = _ret_over(d)
+        if r is not None:
+            out[label] = r
+    first = float(close.iloc[0])
+    if first > 0:
+        out["Total return over your selected chart period"] = (last / first - 1) * 100
+        out["_chart_days"] = len(close)
+    daily = close.pct_change().dropna()
+    if len(daily) > 10:
+        out["Annualized historical volatility (stdev of daily returns, rule-of-thumb)"] = float(
+            daily.std() * np.sqrt(252) * 100
+        )
+    out["_high_window"] = float(close.max())
+    out["_low_window"] = float(close.min())
+    return out
+
+
+def _external_diligence_urls(company_name: str, ticker: str) -> Dict[str, str]:
+    """Search URLs for Glassdoor, Indeed, BBB, SEC — user opens in browser (not Yahoo Finance)."""
+    t = (ticker or "").strip().upper()
+    co = (company_name or t or "").strip() or t
+    q_co = quote_plus(co)
+    q_t = quote_plus(t)
+    return {
+        "Glassdoor (workplace reviews)": f"https://www.glassdoor.com/Search.htm?keyword={q_co}",
+        "Indeed (company / employer)": f"https://www.indeed.com/cmp?q={q_co}",
+        "BBB (business / complaints)": f"https://www.bbb.org/search?find_text={q_co}",
+        "SEC EDGAR (filings & disclosures)": f"https://www.sec.gov/edgar/search/#/q={q_t}",
+        "Google News (ticker)": f"https://news.google.com/search?q={q_t}+stock&hl=en-US&gl=US&ceid=US:en",
+    }
+
+
+def _reputation_snippets_from_news(
+    news_items: Optional[List[dict]], max_per_category: int = 5
+) -> Dict[str, List[str]]:
+    """
+    Scan headlines from this app's news feed (Yahoo + Google RSS + Finviz), not Yahoo's company profile.
+    Heuristic keyword buckets for workplace / consumer / legal themes.
+    """
+    buckets: Dict[str, tuple] = {
+        "Workplace / labor": (
+            "layoff", "layoffs", "laid off", "strike", "union", "employee", "employees",
+            "workforce", "wage", "wages", "workers", "hiring freeze", "redundancy",
+            "severance", "workplace", "harassment", "discrimination", "overtime",
+            "gig worker", "walkout",
+        ),
+        "Consumers / brand": (
+            "recall", "lawsuit", "customer", "customers", "consumer", "consumers",
+            "complaint", "scandal", "boycott", "defective", "misleading", "refund",
+            "privacy", "data breach", "hack",
+        ),
+        "Legal / regulatory / courts": (
+            "securities and exchange", "sec filing", "sec probe", "sec investigation",
+            "doj", "department of justice", "indictment", "subpoena", "investigation",
+            "settlement", "violation", "court", "class action", "regulator", "charged",
+            "lawsuit", "antitrust", "patent", "ban", "probe", "whistleblower",
+        ),
+    }
+    out: Dict[str, List[str]] = {k: [] for k in buckets}
+    if not news_items:
+        return out
+    used_titles: set = set()
+    for n in news_items:
+        title = (n.get("title") or "").strip()
+        if not title or title in used_titles:
+            continue
+        blob = (title + " " + (n.get("summary") or "")).lower()
+        src = (n.get("source") or "News").strip()
+        line = f"  • {title[:100]}{'…' if len(title) > 100 else ''}  ({src})"
+        for cat, words in buckets.items():
+            if len(out[cat]) >= max_per_category:
+                continue
+            if any(w in blob for w in words):
+                out[cat].append(line)
+                used_titles.add(title)
+                break
+    return out
+
+
+def _overview_one_line_action(
+    ticker: str,
+    valuation: Any,
+    news_items: Optional[List[dict]],
+    ml_direction: int,
+    ml_confidence: float,
+    *,
+    chart_return_pct: Optional[float] = None,
+    reputation_hits: int = 0,
+    reputation_legal_hits: int = 0,
+    insider_alerts: int = 0,
+) -> str:
+    """
+    One bottom-line, educational “what to do next” from valuation, news, ML, chart, reputation scan, insiders.
+    Not investment advice.
+    """
+    stance, _ = _news_stance_and_summary(news_items or [])
+    ud: Optional[float] = None
+    prem: Optional[float] = None
+    verdict = ""
+    if valuation is not None:
+        verdict = str(getattr(valuation, "composite_verdict", "") or "")
+        try:
+            prem = float(valuation.composite_premium_pct) if getattr(valuation, "composite_premium_pct", None) is not None else None
+        except (TypeError, ValueError):
+            prem = None
+        if getattr(valuation, "composite_fair_value", None) and valuation.composite_fair_value and valuation.composite_fair_value > 0:
+            try:
+                ud = valuation.upside_downside()
+            except Exception:
+                ud = None
+    data_lim = "DATA LIMITED" in verdict.upper() or verdict.upper() == "INSUFFICIENT DATA"
+    bull_v = ud is not None and ud > 5
+    bear_v = ud is not None and ud < -5
+    ml_bull = ml_direction == 1
+    conf_ok = (ml_confidence or 0) >= 0.52
+    chart_weak = chart_return_pct is not None and chart_return_pct < -15
+    chart_strong = chart_return_pct is not None and chart_return_pct > 15
+    legal_noise = reputation_legal_hits >= 2 or reputation_hits >= 4
+    insider_heavy = insider_alerts >= 3
+
+    na = "Not investment advice."
+
+    if data_lim:
+        return (
+            f"► Recommended action: Treat as research-only—valuation data is limited; pull SEC filings, full news, "
+            f"and Glassdoor/BBB links above before any size. {na}"
+        )
+    if legal_noise:
+        return (
+            f"► Recommended action: Several legal/consumer/workplace-related headlines surfaced—prioritize reading those "
+            f"and SEC disclosures; size only if risk fits your plan. {na}"
+        )
+    if insider_heavy and not ml_bull:
+        return (
+            f"► Recommended action: Multiple insider flags plus a non-bullish model read—dig into Form 4s and news "
+            f"before leaning in. {na}"
+        )
+    if bear_v and prem is not None and prem > 15:
+        return (
+            f"► Recommended action: Price looks rich vs this app’s composite fair value (~+{prem:.0f}%); favor patience, "
+            f"trims, or hedges unless thesis overrides. {na}"
+        )
+    if bull_v and prem is not None and prem < -10 and stance != "BEARISH" and ml_bull and conf_ok:
+        return (
+            f"► Recommended action: Dossier skews favorable (discount vs model ~{prem:.0f}%, ML bullish, news not hostile); "
+            f"still verify filings and your risk budget. {na}"
+        )
+    if bull_v and stance != "BEARISH" and ml_bull and conf_ok and not chart_weak:
+        return (
+            f"► Recommended action: Lean constructive on the snapshot (value headroom + bullish ML)—confirm with "
+            f"earnings, insiders, and diligence links. {na}"
+        )
+    if bear_v and stance != "BULLISH" and (not ml_bull) and conf_ok and not chart_strong:
+        return (
+            f"► Recommended action: Lean cautious—model/news skew negative vs price; reduce impulse adds until the story clears. {na}"
+        )
+    if bull_v and stance == "BEARISH":
+        return (
+            f"► Recommended action: Conflict—model sees upside but news tone is weak; reconcile with primary sources "
+            f"before acting. {na}"
+        )
+    if bear_v and stance == "BULLISH":
+        return (
+            f"► Recommended action: Conflict—headlines ok but valuation stretched vs model; check size and catalysts. {na}"
+        )
+    if chart_weak:
+        return (
+            f"► Recommended action: Chart window is weak—pair any thesis with mean-reversion risk and fresh data. {na}"
+        )
+    return (
+        f"► Recommended action: Mixed or low-conviction snapshot—use the overview sections, external links, and "
+        f"“View all news” before committing capital. {na}"
+    )
+
+
+def _format_extended_company_overview(
+    info: Dict[str, Any],
+    ticker: str,
+    price_df: Optional[pd.DataFrame] = None,
+    valuation: Any = None,
+    news_items: Optional[List[dict]] = None,
+    ml_direction: int = 0,
+    ml_confidence: float = 0.0,
+    insider_alert_count: int = 0,
+) -> Tuple[str, str]:
+    """
+    Build a long-form dossier: business description, profile, reputation (news + external URLs),
+    financials, price history, app fair value, analyst fields.
+    Returns (full_scrollable_text, one_line_recommended_action).
+    """
+    lines: List[str] = []
+
+    def _hdr(title: str) -> None:
+        lines.append("")
+        lines.append(f"━━ {title} ━━")
+        lines.append("")
+
+    _hdr("WHAT THIS COMPANY OR ASSET DOES")
+    summary = (info.get("long_business_summary") or "").strip()
+    cat = (info.get("category") or "").strip()
+    if summary:
+        lines.append(summary)
+    elif cat:
+        lines.append(f"Fund / category: {cat}")
+        lines.append(
+            "(Yahoo did not return a long description — use the issuer factsheet for objectives, holdings, and risks.)"
+        )
+    else:
+        lines.append(
+            "No business summary from Yahoo for this symbol. Check investor relations, SEC filings, "
+            "or the fund issuer for what the asset is."
+        )
+
+    _hdr("PROFILE, LOCATION & SCALE")
+    loc_bits = []
+    for key in ("address1", "city", "state", "zip", "country"):
+        v = info.get(key)
+        if v is not None and str(v).strip():
+            loc_bits.append(str(v).strip())
+    if loc_bits:
+        lines.append("Address / region: " + ", ".join(loc_bits))
+    emp = info.get("fullTimeEmployees")
+    if emp is not None:
+        try:
+            lines.append(f"Full-time employees (as reported to Yahoo): {int(emp):,}")
+        except (TypeError, ValueError):
+            lines.append(f"Full-time employees (as reported to Yahoo): {emp}")
+    officers = info.get("company_officers")
+    if isinstance(officers, list) and officers:
+        lines.append("Leadership (sample from Yahoo):")
+        for o in officers[:6]:
+            if isinstance(o, dict):
+                nm, tl = o.get("name"), o.get("title")
+                if nm:
+                    lines.append(f"  • {nm}" + (f" — {tl}" if tl else ""))
+    web = (info.get("website") or "").strip()
+    if web:
+        lines.append(f"Website: {web}")
+    lines.append(f"Sector: {info.get('sector', 'N/A')}  |  Industry: {info.get('industry', 'N/A')}")
+    cur = info.get("financialCurrency") or info.get("currency")
+    if cur:
+        lines.append(f"Reporting currency (field): {cur}")
+
+    _hdr("WORKPLACE, CUSTOMERS & REPUTATION (NOT FROM YAHOO FINANCE PROFILE)")
+    lines.append(
+        "This block intentionally does not use Yahoo’s company-profile or ESG fields for “reputation.” "
+        "Below: (1) headlines from this app’s news feed (Yahoo articles + Google News RSS + Finviz) "
+        "flagged for workplace, consumer, or legal/regulatory keywords; "
+        "(2) direct links to Glassdoor, Indeed, BBB, SEC EDGAR, and Google News — open in your browser to read real reviews, complaints, and filings."
+    )
+    rep = _reputation_snippets_from_news(news_items)
+    rep_total = sum(len(rep[k]) for k in rep)
+    rep_legal = len(rep.get("Legal / regulatory / courts", []) or [])
+    any_rep = any(rep[k] for k in rep)
+    if any_rep:
+        for cat, items in rep.items():
+            if not items:
+                continue
+            lines.append(f"{cat}:")
+            lines.extend(items)
+    else:
+        lines.append(
+            "No headlines in the current news batch matched reputation keywords — "
+            "still check Glassdoor / Indeed / BBB / SEC and use “View all news” on the dashboard."
+        )
+    cname = (info.get("long_name") or info.get("name") or ticker).strip()
+    lines.append("")
+    lines.append("External diligence (copy URL or use buttons under this panel):")
+    for label, url in _external_diligence_urls(cname, ticker).items():
+        lines.append(f"  • {label}: {url}")
+    ins_s = _overview_fmt_ownership_pct(info.get("heldPercentInsiders"))
+    inst_s = _overview_fmt_ownership_pct(info.get("heldPercentInstitutions"))
+    if ins_s or inst_s:
+        lines.append("")
+        lines.append("Ownership (data vendor / Yahoo quote fields — not reputation):")
+        if ins_s:
+            lines.append(f"  • Insiders: {ins_s}")
+        if inst_s:
+            lines.append(f"  • Institutions: {inst_s}")
+
+    _hdr("FINANCIALS & VALUATION RATIOS (AS REPORTED / TRAILING)")
+    mc = _overview_coerce_float(info.get("market_cap") or info.get("marketCap"))
+    if mc:
+        lines.append(f"Market cap: {_overview_fmt_compact_money(mc)}")
+    ev = _overview_coerce_float(info.get("enterpriseValue"))
+    if ev:
+        lines.append(f"Enterprise value: {_overview_fmt_compact_money(ev)}")
+    etr = _overview_coerce_float(info.get("enterpriseToRevenue"))
+    ete = _overview_coerce_float(info.get("enterpriseToEbitda"))
+    if etr is not None:
+        lines.append(f"EV / revenue: {etr:.2f}")
+    if ete is not None:
+        lines.append(f"EV / EBITDA: {ete:.2f}")
+    for label, key in (
+        ("Revenue (total)", "totalRevenue"),
+        ("Gross profit", "grossProfits"),
+        ("EBITDA", "ebitda"),
+        ("Operating cash flow", "operatingCashflow"),
+        ("Free cash flow", "freeCashflow"),
+        ("Total cash", "totalCash"),
+        ("Total debt", "totalDebt"),
+    ):
+        v = _overview_coerce_float(info.get(key))
+        if v:
+            lines.append(f"{label}: {_overview_fmt_compact_money(v)}")
+    for label, key in (
+        ("Profit margin", "profitMargins"),
+        ("Operating margin", "operatingMargins"),
+        ("EBITDA margin", "ebitdaMargins"),
+    ):
+        s = _overview_fmt_pct_field(info.get(key))
+        if s:
+            lines.append(f"{label}: {s}")
+    roe = _overview_fmt_pct_field(info.get("returnOnEquity"))
+    roa = _overview_fmt_pct_field(info.get("returnOnAssets"))
+    if roe:
+        lines.append(f"Return on equity (ROE): {roe}")
+    if roa:
+        lines.append(f"Return on assets (ROA): {roa}")
+    de = _overview_coerce_float(info.get("debtToEquity"))
+    if de is not None:
+        lines.append(f"Debt / equity: {de:.2f}")
+    for label, key in (
+        ("Revenue growth (Yahoo field)", "revenueGrowth"),
+        ("Earnings growth", "earningsGrowth"),
+        ("Quarterly earnings growth", "earningsQuarterlyGrowth"),
+    ):
+        s = _overview_fmt_pct_field(info.get(key))
+        if s:
+            lines.append(f"{label}: {s}")
+    eps_t = _overview_coerce_float(info.get("trailingEps"))
+    eps_f = _overview_coerce_float(info.get("forwardEps"))
+    if eps_t is not None:
+        lines.append(f"Trailing EPS: {eps_t:.2f}")
+    if eps_f is not None:
+        lines.append(f"Forward EPS (consensus-style field): {eps_f:.2f}")
+    for label, key in (
+        ("Trailing P/E", "trailingPE"),
+        ("Forward P/E", "forwardPE"),
+        ("P/B", "priceToBook"),
+        ("P/S (TTM)", "priceToSalesTrailing12Months"),
+        ("PEG", "pegRatio"),
+    ):
+        v = _overview_coerce_float(info.get(key))
+        if v is not None:
+            lines.append(f"{label}: {v:.2f}")
+    bv = _overview_coerce_float(info.get("bookValue"))
+    if bv is not None:
+        lines.append(f"Book value per share (field): ${bv:.2f}")
+    esg = info.get("esg_scores")
+    if isinstance(esg, dict) and esg:
+        lines.append("")
+        lines.append("Vendor ESG scores (Yahoo/Refinitiv-style fields — separate from reputation section above):")
+        for label, k in (
+            ("Total ESG", "totalEsg"),
+            ("Environment", "environmentScore"),
+            ("Social", "socialScore"),
+            ("Governance", "governanceScore"),
+        ):
+            v = esg.get(k)
+            if v is not None:
+                lines.append(f"  • {label}: {v}")
+
+    _hdr("PRICE & PAST MARKET PERFORMANCE")
+    ph = _compute_asset_price_overview_stats(price_df)
+    chart_ret_for_action = ph.get("Total return over your selected chart period")
+    chart_days = ph.pop("_chart_days", None)
+    hw = ph.pop("_high_window", None)
+    lw = ph.pop("_low_window", None)
+    if chart_days:
+        lines.append(f"Your analysis chart: {chart_days} trading days of daily closes.")
+    for k, v in ph.items():
+        if isinstance(v, float):
+            if "volatility" in k.lower():
+                lines.append(f"{k}: {v:.1f}%")
+            else:
+                sign = "+" if v >= 0 else ""
+                lines.append(f"{k}: {sign}{v:.2f}%")
+    yh = _overview_coerce_float(info.get("fiftyTwoWeekHigh"))
+    yl = _overview_coerce_float(info.get("fiftyTwoWeekLow"))
+    if yh is not None and yl is not None:
+        lines.append(f"52-week range (Yahoo): ${yl:,.2f} – ${yh:,.2f}")
+    if hw is not None and lw is not None:
+        lines.append(f"High / low over chart window: ${lw:,.2f} – ${hw:,.2f}")
+    ma50 = _overview_coerce_float(info.get("fiftyDayAverage"))
+    ma200 = _overview_coerce_float(info.get("twoHundredDayAverage"))
+    if ma50 is not None:
+        lines.append(f"50-day average price (Yahoo): ${ma50:,.2f}")
+    if ma200 is not None:
+        lines.append(f"200-day average price (Yahoo): ${ma200:,.2f}")
+    b = _overview_coerce_float(info.get("beta"))
+    if b is not None:
+        lines.append(f"Beta (Yahoo): {b:.2f}")
+    ch52 = _overview_fmt_pct_field(info.get("52WeekChange"))
+    if ch52:
+        lines.append(f"52-week price change (Yahoo field): {ch52}")
+    sp52 = _overview_fmt_pct_field(info.get("SandP52WeekChange"))
+    if sp52:
+        lines.append(f"S&P 500 52-week change (comparison field): {sp52}")
+    lines.append(
+        "Past price performance does not predict future results; use alongside fundamentals and your own risk limits."
+    )
+
+    _hdr("THIS APP’S FAIR-VALUE VIEW (EDUCATIONAL MODEL)")
+    if valuation is not None and getattr(valuation, "composite_fair_value", None):
+        cfv = valuation.composite_fair_value
+        cp = getattr(valuation, "current_price", None) or 0
+        verdict = getattr(valuation, "composite_verdict", "")
+        mu = getattr(valuation, "methods_used", 0)
+        if cfv and cfv > 0:
+            lines.append(f"Composite fair value (5-method blend): ${cfv:,.2f}")
+            if cp:
+                lines.append(f"Price used in model: ${float(cp):,.2f}")
+            try:
+                ud = valuation.upside_downside()
+            except Exception:
+                ud = None
+            if ud is not None:
+                sign = "+" if ud >= 0 else ""
+                lines.append(f"Implied move vs composite fair value: {sign}{ud:.1f}%")
+            lines.append(f"Verdict: {verdict}  |  Methods contributing: {int(mu)}/5")
+        lines.append(
+            "Composite uses P/E, PEG, P/B, simplified DCF, and Graham-style inputs — not a forecast of future returns."
+        )
+    else:
+        lines.append("Fair-value composite unavailable this run — see Fair Value Tracker and Detailed Valuation below.")
+
+    _hdr("ANALYST CONSENSUS & FORWARD-LOOKING FIELDS (YAHOO)")
+    lines.append(
+        "Targets and growth fields are third-party data; they can be stale, wrong for your horizon, or missing for ETFs."
+    )
+    tk_mean = _overview_coerce_float(info.get("targetMeanPrice"))
+    tk_hi = _overview_coerce_float(info.get("targetHighPrice"))
+    tk_lo = _overview_coerce_float(info.get("targetLowPrice"))
+    tk_med = _overview_coerce_float(info.get("targetMedianPrice"))
+    parts = []
+    if tk_lo is not None and tk_hi is not None:
+        parts.append(f"target range ~ ${tk_lo:,.2f} – ${tk_hi:,.2f}")
+    if tk_mean is not None:
+        parts.append(f"mean target ~ ${tk_mean:,.2f}")
+    if tk_med is not None:
+        parts.append(f"median target ~ ${tk_med:,.2f}")
+    if parts:
+        lines.append("Street price targets: " + " · ".join(parts))
+    nao = info.get("numberOfAnalystOpinions")
+    if nao is not None:
+        lines.append(f"Analyst opinion count (field): {nao}")
+    rk = info.get("recommendationKey")
+    rm = info.get("recommendationMean")
+    if rk:
+        lines.append(f"Recommendation key: {rk}")
+    if rm is not None:
+        lines.append(f"Recommendation mean (field): {rm}")
+    nfy = info.get("nextFiscalYearEnd")
+    mrq = info.get("mostRecentQuarter")
+    if nfy:
+        lines.append(f"Next fiscal year end (field): {nfy}")
+    if mrq:
+        lines.append(f"Most recent quarter (field): {mrq}")
+
+    sh = info.get("sharesShort")
+    spof = _overview_fmt_pct_field(info.get("shortPercentOfFloat"))
+    if sh is not None or spof:
+        _hdr("SHORT INTEREST & FLOAT (YAHOO)")
+        if sh is not None:
+            lines.append(f"Shares sold short (field): {sh}")
+        if spof:
+            lines.append(f"Short % of float: {spof}")
+
+    lines.append("")
+    lines.append("━━ DISCLAIMER ━━")
+    lines.append(
+        "Figures combine Yahoo Finance quote/fundamentals, this app’s models, and third-party news headlines. "
+        "Fields may be missing or restated. Educational context only — not investment, tax, or legal advice."
+    )
+    lines.append("")
+    lines.append("━━ RECOMMENDED ACTION (ONE LINE — EDUCATIONAL ONLY) ━━")
+    lines.append(
+        _overview_one_line_action(
+            ticker,
+            valuation,
+            news_items,
+            ml_direction,
+            ml_confidence,
+            chart_return_pct=chart_ret_for_action if isinstance(chart_ret_for_action, float) else None,
+            reputation_hits=rep_total,
+            reputation_legal_hits=rep_legal,
+            insider_alerts=int(insider_alert_count or 0),
+        )
+    )
+    return "\n".join(lines).strip()
+
+
 class StockPredictorApp(tk.Tk):
 
     def __init__(self):
@@ -4630,27 +5219,44 @@ class StockPredictorApp(tk.Tk):
                                       wraplength=900, justify="left")
         self._pred_detail.pack(anchor="w")
 
-        # ── Company / asset overview (Yahoo business summary) ─────────
+        # ── Company/Asset overview (extended dossier) ─────────────────
         _, overview_card = _make_card(
-            f, title="Company & asset overview",
+            f, title="Company/Asset overview",
             border_color="#2563eb", padx=16, pady=12,
             margin_x=16, margin_y=(2, 4))
         self._company_overview_sub = tk.Label(
             overview_card,
-            text="Run Search & Analyze to load a short profile of what this company or fund does.",
+            text="Run Search & Analyze for a full dossier: business, financials, reputation scan from news, external diligence links, and a one-line synthesis.",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=920, justify="left")
         self._company_overview_sub.pack(anchor="w", pady=(0, 6))
         self._company_overview_text = scrolledtext.ScrolledText(
-            overview_card, font=FONT_SM, bg=BG_SECTION, fg=FG, height=9,
+            overview_card, font=FONT_SM, bg=BG_SECTION, fg=FG, height=22,
             relief="flat", wrap="word", highlightthickness=1,
             highlightbackground=BG_CARD_BORDER, insertbackground=FG)
         self._company_overview_text.pack(fill="both", expand=True)
         self._company_overview_text.configure(state="disabled")
         tk.Label(
             overview_card,
-            text="Source: Yahoo Finance profile data. Not investment advice.",
+            text="Open third-party diligence (not Yahoo Finance profile data):",
+            font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=FG,
+        ).pack(anchor="w", pady=(8, 2))
+        self._company_overview_links = tk.Frame(overview_card, bg=BG_CARD)
+        self._company_overview_links.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            overview_card,
+            text="Sources: Yahoo quote/fundamentals, your chart window, app fair-value model, news feed (Yahoo+Google RSS+Finviz), plus links above. Not investment advice.",
             font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=900, justify="left",
-        ).pack(anchor="w", pady=(8, 0))
+        ).pack(anchor="w", pady=(6, 0))
+        self._company_overview_action_label = tk.Label(
+            overview_card,
+            text="Recommended action (one line): run Search & Analyze — synthesizes valuation, news, chart, reputation scan, and insiders (educational only).",
+            font=("Segoe UI", 10, "bold"),
+            bg=BG_CARD,
+            fg=ACCENT,
+            wraplength=920,
+            justify="left",
+        )
+        self._company_overview_action_label.pack(anchor="w", pady=(12, 0))
 
         # ── FAIR VALUE TRACKER ─────────────────────────────────────────
         _, fv_card = _make_card(f, title="Fair Value Tracker",
@@ -4839,6 +5445,24 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
         ).pack(anchor="w")
 
+        mi_footer = tk.Frame(mi_card, bg=BG_CARD)
+        mi_footer.pack(fill="x", pady=(10, 0))
+        self._dash_view_all_news_btn = tk.Button(
+            mi_footer,
+            text="View all news about this asset…",
+            font=("Segoe UI", 10, "bold"),
+            bg=ORANGE_C, fg="#1a1a1a", activebackground="#e65100", activeforeground="#fff",
+            relief="flat", padx=14, pady=6, cursor="hand2",
+            state="disabled",
+            command=self._show_all_asset_news_window,
+        )
+        self._dash_view_all_news_btn.pack(anchor="w")
+        tk.Label(
+            mi_footer,
+            text="Opens a window with every headline the app collected (Yahoo Finance news, Google News RSS, Finviz) for this ticker.",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=850, justify="left",
+        ).pack(anchor="w", pady=(4, 0))
+
         # ── QUICK STATS ROW ──────────────────────────────────────────
         _, stats_card = _make_card(f, title="Quick Stats", padx=12, pady=10,
                                     margin_x=16, margin_y=(2, 4))
@@ -5020,7 +5644,6 @@ class StockPredictorApp(tk.Tk):
             self._clock_var.set(f"LIVE  {now}   ET  {et.strftime('%H:%M:%S')}")
         except Exception:
             self._clock_var.set(f"LIVE  {now}")
-        # Update dashboard live price display
         # Update dashboard live price display
         self._update_dash_live_price()
         # Update screener live prices (rotates through tickers)
@@ -5451,6 +6074,63 @@ class StockPredictorApp(tk.Tk):
                     command=(lambda u=art.url: webbrowser.open(u, new=2)))
                 link_btn.pack(anchor="e", pady=(2, 0))
 
+    def _show_all_asset_news_window(self):
+        """Toplevel listing all headlines collected for the current ticker (Yahoo + Google RSS + Finviz)."""
+        items = list(getattr(self, "_asset_news_items", None) or [])
+        ticker = (getattr(self, "_asset_news_ticker", None) or getattr(self, "_ticker", "") or "—").strip().upper()
+        win = tk.Toplevel(self)
+        win.title(f"All news — {ticker}")
+        win.configure(bg=BG)
+        win.geometry("860x580")
+        tk.Label(
+            win,
+            text=f"{ticker} — full news batch used in this app",
+            font=FONT_H2, bg=BG, fg=FG,
+        ).pack(anchor="w", padx=12, pady=(10, 4))
+        tk.Label(
+            win,
+            text="Sources mixed: Yahoo Finance article feed, Google News RSS, Finviz headlines. Links open in your browser when available.",
+            font=FONT_SM, bg=BG, fg=DIM, wraplength=820, justify="left",
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+        body = scrolledtext.ScrolledText(
+            win, font=FONT_SM, bg=BG_SECTION, fg=FG, wrap="word", height=26,
+            relief="flat", highlightthickness=1, highlightbackground=BG_CARD_BORDER,
+            insertbackground=FG, padx=8, pady=8,
+        )
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        if not items:
+            body.insert("1.0", "No news items in memory. Run Search & Analyze on this ticker first.")
+        else:
+            chunks: List[str] = []
+            for i, n in enumerate(items, 1):
+                title = (n.get("title") or "").strip()
+                src = (n.get("source") or "?").strip()
+                pub = (n.get("published") or "").strip()
+                summ = (n.get("summary") or "").strip()
+                link = (n.get("link") or "").strip()
+                chunks.append(f"{i}. [{src}]  {pub}\n    {title}\n")
+                if summ:
+                    chunks.append(f"    {summ[:450]}{'…' if len(summ) > 450 else ''}\n")
+                if link:
+                    chunks.append(f"    {link}\n")
+                chunks.append("\n")
+            body.insert("1.0", "".join(chunks))
+        body.configure(state="disabled")
+        row = tk.Frame(win, bg=BG)
+        row.pack(fill="x", padx=12, pady=(0, 10))
+        tk.Button(
+            row, text="Close", font=FONT_SM, bg=BG_CARD, fg=FG, relief="flat", padx=16, pady=4,
+            cursor="hand2", command=win.destroy,
+        ).pack(side="left")
+        gq = quote_plus(f"{ticker} stock")
+        tk.Button(
+            row, text="Open Google News search →", font=FONT_SM, bg=ACCENT, fg="#000",
+            relief="flat", padx=12, pady=4, cursor="hand2",
+            command=lambda: webbrowser.open(
+                f"https://news.google.com/search?q={gq}&hl=en-US&gl=US&ceid=US:en", new=2
+            ),
+        ).pack(side="left", padx=(12, 0))
+
     # ── Master auto-refresh (every 60 seconds) ──────────────────────
     def _auto_refresh_tick(self):
         """Master 60-second auto-refresh for all live data."""
@@ -5737,7 +6417,7 @@ class StockPredictorApp(tk.Tk):
         self._screener_sort_desc = False
         self._screen_tree = ttk.Treeview(
             tree_frame, columns=scr_cols,
-            show="headings", height=20,
+                                          show="headings", height=20,
             style="Screener.Treeview",
             selectmode="extended",
         )
@@ -5853,7 +6533,7 @@ class StockPredictorApp(tk.Tk):
         self._scan_detail_outer, detail_card = _make_card(
             f, title="Scan Details",
             padx=8, pady=8, fill="both", expand=True,
-            margin_x=12, margin_y=(2, 8))
+                                     margin_x=12, margin_y=(2, 8))
         detail_fs_row = tk.Frame(detail_card, bg=BG_CARD)
         detail_fs_row.pack(fill="x", pady=(0, 6))
         tk.Button(
@@ -7369,6 +8049,9 @@ class StockPredictorApp(tk.Tk):
                         "quote_type": "",
                         "website": "",
                         "category": "",
+                        "market_cap": 0,
+                        "dividend_yield": 0,
+                        "exchange": "NASDAQ",
                     }
                 try:
                     insider_df = fut_insider.result(timeout=45)
@@ -7455,7 +8138,7 @@ class StockPredictorApp(tk.Tk):
             f"Best Model: {best_name} (F1={results[best_name].f1:.3f})\n"
             f"Insider Alerts: {len(flags)}  |  Data: {len(price_df)} days  |  Features: {feature_df.shape[1]}"))
 
-        # ── Company & asset overview (Yahoo longBusinessSummary, etc.) ─
+        # ── Company/Asset overview (extended dossier) ─────────────────
         qt_raw = (info.get("quote_type") or "").strip().upper()
         qt_disp = _COMPANY_OVERVIEW_QUOTE_TYPE_LABELS.get(
             qt_raw, (info.get("quote_type") or "").strip() or "Security"
@@ -7467,24 +8150,54 @@ class StockPredictorApp(tk.Tk):
             sub_line += f"  ·  Website: {web}"
         if getattr(self, "_company_overview_sub", None):
             self._company_overview_sub.config(text=sub_line, fg=FG)
-        summary = (info.get("long_business_summary") or "").strip()
-        category = (info.get("category") or "").strip()
-        if not summary:
-            if category:
-                summary = (
-                    f"Fund / category: {category}\n\n"
-                    "Yahoo Finance did not return a full written description for this symbol. "
-                    "Use the fund factsheet or issuer site for objectives and holdings."
-                )
-            else:
-                summary = (
-                    "No business summary is available from Yahoo Finance for this symbol right now "
-                    "(rate limits, thin coverage, or non-standard listings). For stocks, check the "
-                    "company’s investor relations or SEC filings; for ETFs/funds, see the prospectus "
-                    "or fund overview on the issuer’s website."
-                )
+        news_list = list(news_items or [])
+        self._asset_news_items = news_list
+        self._asset_news_ticker = ticker
+        if getattr(self, "_dash_view_all_news_btn", None):
+            self._dash_view_all_news_btn.config(state="normal")
+        dossier, overview_action = _format_extended_company_overview(
+            info,
+            ticker,
+            price_df=price_df,
+            valuation=valuation,
+            news_items=news_list,
+            ml_direction=int(direction),
+            ml_confidence=float(confidence),
+            insider_alert_count=len(flags or []),
+        )
         if getattr(self, "_company_overview_text", None):
-            _set_readonly_scrolledtext(self._company_overview_text, summary)
+            _set_readonly_scrolledtext(self._company_overview_text, dossier)
+        if getattr(self, "_company_overview_action_label", None):
+            self._company_overview_action_label.config(text=overview_action, fg=ACCENT)
+        # Third-party diligence buttons (Glassdoor / Indeed / BBB / SEC / Google News)
+        links_fr = getattr(self, "_company_overview_links", None)
+        if links_fr:
+            for w in links_fr.winfo_children():
+                w.destroy()
+            ext = _external_diligence_urls(display_name, ticker)
+            btn_labels = [
+                ("Glassdoor", "Glassdoor (workplace reviews)"),
+                ("Indeed", "Indeed (company / employer)"),
+                ("BBB", "BBB (business / complaints)"),
+                ("SEC EDGAR", "SEC EDGAR (filings & disclosures)"),
+                ("Google News", "Google News (ticker)"),
+            ]
+            for short, key in btn_labels:
+                url = ext.get(key)
+                if not url:
+                    continue
+                tk.Button(
+                    links_fr,
+                    text=short,
+                    font=FONT_XS,
+                    bg=BG_SECTION,
+                    fg=ACCENT,
+                    relief="flat",
+                    padx=8,
+                    pady=4,
+                    cursor="hand2",
+                    command=lambda u=url: webbrowser.open(u, new=2),
+                ).pack(side="left", padx=3, pady=2)
 
         # ── Fair Value Tracker (on Dashboard) ────────────────────────
         # Use valuation result; if missing/invalid, use screener's fair value when user clicked from screener
@@ -8586,12 +9299,12 @@ class StockPredictorApp(tk.Tk):
                 verdict_color = ACCENT
         else:
             display_verdict = v.composite_verdict
-            if prem is None:        verdict_color = "#888"
-            elif prem > 15:         verdict_color = RED_C
-            elif prem > 5:          verdict_color = ORANGE_C
-            elif prem >= -5:        verdict_color = ACCENT
-            elif prem >= -15:       verdict_color = "#7bed9f"
-            else:                   verdict_color = GREEN_C
+        if prem is None:        verdict_color = "#888"
+        elif prem > 15:         verdict_color = RED_C
+        elif prem > 5:          verdict_color = ORANGE_C
+        elif prem >= -5:        verdict_color = ACCENT
+        elif prem >= -15:       verdict_color = "#7bed9f"
+        else:                   verdict_color = GREEN_C
 
         self._val_verdict_label.config(
             text=f"{v.ticker}  ->  {display_verdict}",
