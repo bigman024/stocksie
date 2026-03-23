@@ -13,5 +13,7 @@ venv/
 
 # Local / backup
 startup_error.log
+stock_predictor.log
+watchlist.json
 *.bak
 *.bak2

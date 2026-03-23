@@ -147,6 +147,33 @@ def _sanitize_eps_for_price(eps: float, current_price: float) -> float:
         return 0.0
     return e
 
+
+def _statement_line_series(df: Any, candidate_names: tuple) -> Optional[Any]:
+    """
+    Return the first non-empty pandas Series for a financial statement line item.
+    yfinance layouts vary: line items may be column labels (wide) or row index (tall).
+    """
+    if df is None or getattr(df, "empty", True):
+        return None
+    for name in candidate_names:
+        try:
+            if name in df.columns:
+                s = df[name]
+            elif name in df.index:
+                s = df.loc[name]
+            else:
+                continue
+            if s is None:
+                continue
+            if hasattr(s, "dropna"):
+                s = s.dropna()
+            if hasattr(s, "__len__") and len(s) > 0:
+                return s
+        except Exception:
+            continue
+    return None
+
+
 # ── Sector average P/E benchmarks (approximate market norms) ─────────
 SECTOR_PE_AVERAGES = {
     "Technology":               28.0,
@@ -686,10 +713,19 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         # ── Extract fundamentals (with fallbacks when Yahoo blocks detailed info) ─
         eps = info.get("trailingEps") or info.get("epsTrailingTwelveMonths", 0.0) or 0.0
         # Try income statement DataFrames with multiple possible column names (yfinance version variance)
-        ni_cols = ("Net Income", "Net Income Common Stockholders", "NetIncome")
+        ni_cols = (
+            "Net Income",
+            "Net Income Common Stockholders",
+            "Net Income From Continuing Operation Net Minority Interest",
+            "NetIncome",
+            "Normalized Income",
+        )
         _income_attrs = (
             "income_stmt", "financials", "quarterly_income_stmt",
             "quarterly_financials", "ttm_income_stmt",
+        )
+        _quarterly_income_attrs = frozenset(
+            ("quarterly_income_stmt", "quarterly_financials")
         )
         for attr in _income_attrs:
             if eps and eps != 0:
@@ -698,13 +734,18 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                 fin = getattr(stock, attr, None)
                 if fin is None or fin.empty:
                     continue
-                for col in ni_cols:
-                    if col not in fin.columns:
-                        continue
-                    ni = fin[col].dropna()
-                    if len(ni) > 0 and shares and shares > 0:
+                ni = _statement_line_series(fin, ni_cols)
+                if ni is not None and shares and shares > 0:
+                    if attr in _quarterly_income_attrs:
+                        ttm_ni = (
+                            float(ni.iloc[:4].sum())
+                            if len(ni) >= 4
+                            else float(ni.iloc[0])
+                        )
+                        eps = ttm_ni / float(shares)
+                    else:
+                        # Annual / TTM statement: most recent column (yfinance: newest first)
                         eps = float(ni.iloc[0]) / float(shares)
-                        break
                 if eps and eps != 0:
                     break
             except Exception:
@@ -713,15 +754,11 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
             try:
                 q = getattr(stock, "quarterly_income_stmt", None)
                 if q is not None and not q.empty:
-                    for col in ni_cols:
-                        if col not in q.columns:
-                            continue
-                        ni = q[col].dropna()
-                        if len(ni) > 0:
-                            ttm_ni = float(ni.iloc[:4].sum()) if len(ni) >= 4 else float(ni.iloc[0])
-                            if ttm_ni and shares > 0:
-                                eps = ttm_ni / float(shares)
-                                break
+                    ni = _statement_line_series(q, ni_cols)
+                    if ni is not None and len(ni) > 0:
+                        ttm_ni = float(ni.iloc[:4].sum()) if len(ni) >= 4 else float(ni.iloc[0])
+                        if ttm_ni and shares > 0:
+                            eps = ttm_ni / float(shares)
             except Exception:
                 pass
         # Forward / analyst EPS when TTM still missing (common for IPOs or sparse Yahoo info)
@@ -760,13 +797,9 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                     bal = getattr(stock, attr, None)
                     if bal is None or bal.empty:
                         continue
-                    for col in eq_cols:
-                        if col not in bal.columns:
-                            continue
-                        eq = bal[col].dropna()
-                        if len(eq) > 0 and shares > 0:
-                            book_value = float(eq.iloc[0]) / float(shares)
-                            break
+                    eq_s = _statement_line_series(bal, eq_cols)
+                    if eq_s is not None and len(eq_s) > 0 and shares > 0:
+                        book_value = float(eq_s.iloc[0]) / float(shares)
                     if book_value and book_value > 0:
                         break
                 except Exception:
@@ -781,12 +814,9 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                     cf = getattr(stock, cf_attr, None)
                     if cf is None or cf.empty:
                         continue
-                    for col in fcf_cols:
-                        if col in cf.columns:
-                            fcf_series = cf[col].dropna()
-                            if len(fcf_series) > 0:
-                                fcf = float(fcf_series.iloc[0])
-                                break
+                    fcf_series = _statement_line_series(cf, fcf_cols)
+                    if fcf_series is not None and len(fcf_series) > 0:
+                        fcf = float(fcf_series.iloc[0])
                     if fcf and fcf > 0:
                         break
                 except Exception:

@@ -103,12 +103,24 @@ import market_news
 import buy_sell_targets
 
 # ── Logging ──────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  %(name)-28s  %(levelname)-7s  %(message)s",
+# INFO+ → stock_predictor.log (next to this file); console shows WARNING+ only (less spam).
+_LOG_FMT = logging.Formatter(
+    "%(asctime)s  %(name)-28s  %(levelname)-7s  %(message)s",
     datefmt="%H:%M:%S",
-    stream=sys.stdout,
 )
+_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_predictor.log")
+_root_log = logging.getLogger()
+_root_log.setLevel(logging.INFO)
+for _h in list(_root_log.handlers):
+    _root_log.removeHandler(_h)
+_log_file_handler = logging.FileHandler(_LOG_PATH, encoding="utf-8")
+_log_file_handler.setLevel(logging.INFO)
+_log_file_handler.setFormatter(_LOG_FMT)
+_log_console_handler = logging.StreamHandler(sys.stdout)
+_log_console_handler.setLevel(logging.WARNING)
+_log_console_handler.setFormatter(_LOG_FMT)
+_root_log.addHandler(_log_file_handler)
+_root_log.addHandler(_log_console_handler)
 logger = logging.getLogger("stock_predictor")
 
 
@@ -3831,6 +3843,7 @@ class StockPredictorApp(tk.Tk):
         self._screener_base_prices = {}       # {ticker: price_at_scan} for Since Buy recalc
         self._ticker_tape_index = 0           # rotation index for ticker tape
         self._jump_after_analysis = False     # jump to dashboard after screener analyze
+        self._analysis_in_progress = False    # block overlapping Search & Analyze / screener analyze
         self._selected_screener_ticker = ""   # currently selected in screener
         self._analyzed_from_screener = ""     # last analyzed from screener
         self._screener_fair_value_cache = None  # (ticker, fair_value, last_price, verdict) when analyzing from screener
@@ -5390,7 +5403,8 @@ class StockPredictorApp(tk.Tk):
         now = time.time()
         dash_running = self._run_btn.cget("state") == "disabled"
 
-        if getattr(self, "_ticker", None) and not dash_running and not self._screener_running:
+        if (getattr(self, "_ticker", None) and not dash_running and not self._screener_running
+                and not getattr(self, "_analysis_in_progress", False)):
             self._run_analysis()
         elif (self._live_results
               and not self._screener_running
@@ -5423,21 +5437,31 @@ class StockPredictorApp(tk.Tk):
         self._rec_picks_pack_kw = dict(side="top", fill="x", expand=False, padx=12, pady=(8, 4))
         self._tree_screener_pack_kw = dict(side="top", fill="both", expand=True, padx=12, pady=(2, 2))
         self._scan_detail_pack_kw = dict(side="top", fill="both", expand=True, padx=12, pady=(2, 8))
-        self._screener_fs_payload = None  # {outer, win, restore_kw} while section is fullscreen
+        self._screener_fs_payload = None  # {outer, host, restore_kw} while section is fullscreen
 
         f = self._screener_inner
 
         # ── Auto recommendations (top 20; background refresh every 10 min) ──
         self._rec_picks_outer, rec_card = _make_card(
-            f, title="Recommended picks (auto-refresh every 10 min)",
+            f, title="Recommended picks (auto-refresh every 10 min · Refresh now anytime)",
             border_color=GREEN_C, padx=12, pady=8, margin_x=12, margin_y=(8, 4))
         rec_fs_row = tk.Frame(rec_card, bg=BG_CARD)
         rec_fs_row.pack(fill="x", pady=(0, 4))
+        tk.Button(
+            rec_fs_row, text="Refresh now", font=FONT_SM, bg=BG_SECTION, fg=GREEN_C,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._manual_refresh_launch_recommendations,
+        ).pack(side="right", padx=(0, 6))
         tk.Button(
             rec_fs_row, text="Fullscreen", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
             relief="flat", padx=10, pady=2, cursor="hand2",
             command=self._fullscreen_recommended_picks,
         ).pack(side="right")
+        tk.Button(
+            rec_fs_row, text="Add to watchlist", font=FONT_SM, bg=BG_SECTION, fg=BLUE_C,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._watchlist_add_selected_launch_rec,
+        ).pack(side="right", padx=(0, 10))
         self._launch_rec_status = tk.Label(
             rec_card,
             text="Loading recommendations… (scans a random subset of the index universe; first run may take a few minutes)",
@@ -5445,7 +5469,9 @@ class StockPredictorApp(tk.Tk):
         self._launch_rec_status.pack(anchor="w")
         _lcols = ("rank", "ticker", "combined", "signal", "w12", "action", "tac", "live", "day")
         self._launch_rec_tree = ttk.Treeview(
-            rec_card, columns=_lcols, show="headings", height=10)
+            rec_card, columns=_lcols, show="headings", height=10,
+            selectmode="extended",
+        )
         _lhead = {
             "rank": "#", "ticker": "Ticker", "combined": "Combined",
             "signal": "Signal", "w12": "~1–2w batch", "action": "Suggested action", "tac": "Tac",
@@ -5485,6 +5511,13 @@ class StockPredictorApp(tk.Tk):
         self._screen_stop_btn.pack(side="right", padx=(0, 8))
         self._screen_stop_btn.pack_forget()  # hidden initially
 
+        self._screen_refresh_btn = tk.Button(
+            ctrl_top, text="Refresh scan", font=FONT_SM, bg=BG_SECTION, fg=GREEN_C,
+            relief="flat", padx=12, pady=3, cursor="hand2",
+            command=self._manual_refresh_screener,
+        )
+        self._screen_refresh_btn.pack(side="right", padx=(0, 8))
+
         # Auto-refresh controls (row 1). If adding more filters and space is tight, put them on ctrl_opts2 below.
         ctrl_opts = tk.Frame(ctrl, bg=BG_CARD)
         ctrl_opts.pack(fill="x", pady=(8, 0))
@@ -5515,158 +5548,77 @@ class StockPredictorApp(tk.Tk):
         self._screen_show_entry.bind("<FocusOut>", lambda e: self._apply_screener_show_limit())
         tk.Label(ctrl_opts, text="assets", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 12))
 
-        # Filter: None | Long/Short term safe/risky | Fast | Slow | Dividend focused
-        tk.Label(ctrl_opts, text="Filter:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._screener_filter_var = tk.StringVar(value="None")
-        filter_opts = [
-            "None", "Long term safe", "Short term safe", "Long term risky", "Short term risky",
-            "Fast", "Slow", "Dividend focused", "Short-term momentum", "Tactical movers",
-            "Momentum penny (Sykes-style)",
-        ]
-        self._screener_filter_combo = ttk.Combobox(
-            ctrl_opts, textvariable=self._screener_filter_var,
-            values=filter_opts, width=18, state="readonly")
-        self._screener_filter_combo.pack(side="left", padx=2)
-        self._screener_filter_var.trace_add("write", lambda *a: self._apply_screener_show_limit())
+        tk.Label(
+            ctrl_opts,
+            text="Tip: column headers = sort menu. Filters below apply before column sort.",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=480, justify="left",
+        ).pack(side="left", padx=(8, 0))
 
-        # Volume sort: No filter | Highest to lowest | Lowest to highest (by volume number)
-        tk.Label(ctrl_opts, text="Volume:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        # Screener filter state + controls (strategy preset filter removed — use column sort + other filters)
         self._screener_volume_sort_var = tk.StringVar(value="No filter")
-        self._screener_volume_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_volume_sort_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_volume_menu = tk.Menu(self._screener_volume_btn, tearoff=0)
-        for opt in ("No filter", "Highest to lowest", "Lowest to highest", "Tactical score (high first)"):
-            self._screener_volume_menu.add_radiobutton(
-                label=opt, variable=self._screener_volume_sort_var, value=opt,
-                command=self._on_volume_sort_change)
-        self._screener_volume_btn["menu"] = self._screener_volume_menu
-        self._screener_volume_btn.pack(side="left", padx=2)
-
-        # Price sort: No filter | Lowest to highest | Highest to lowest
-        tk.Label(ctrl_opts, text="Price:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_price_sort_var = tk.StringVar(value="No filter")
-        self._screener_price_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_price_sort_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_price_menu = tk.Menu(self._screener_price_btn, tearoff=0)
-        for opt in ("No filter", "Lowest to highest", "Highest to lowest"):
-            self._screener_price_menu.add_radiobutton(
-                label=opt, variable=self._screener_price_sort_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_price_btn["menu"] = self._screener_price_menu
-        self._screener_price_btn.pack(side="left", padx=2)
-
-        # Fair value filter: No filter | Undervalued only | Overvalued only | Fair value only
-        tk.Label(ctrl_opts, text="Fair value:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_fair_value_filter_var = tk.StringVar(value="No filter")
-        self._screener_fv_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_fair_value_filter_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_fv_menu = tk.Menu(self._screener_fv_btn, tearoff=0)
-        for opt in ("No filter", "Undervalued only", "Overvalued only", "Fair value only"):
-            self._screener_fv_menu.add_radiobutton(
-                label=opt, variable=self._screener_fair_value_filter_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_fv_btn["menu"] = self._screener_fv_menu
-        self._screener_fv_btn.pack(side="left", padx=2)
-
-        # Short-term fair value (10d avg) filter: No filter | Below 10d avg only | Near 10d avg only | Above 10d avg only
-        tk.Label(ctrl_opts, text="Short-term FV:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_short_term_fv_filter_var = tk.StringVar(value="No filter")
-        self._screener_st_fv_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_short_term_fv_filter_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_st_fv_menu = tk.Menu(self._screener_st_fv_btn, tearoff=0)
-        for opt in ("No filter", "Below 10d avg only", "Near 10d avg only", "Above 10d avg only"):
-            self._screener_st_fv_menu.add_radiobutton(
-                label=opt, variable=self._screener_short_term_fv_filter_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_st_fv_btn["menu"] = self._screener_st_fv_menu
-        self._screener_st_fv_btn.pack(side="left", padx=2)
-
-        # Tactical tier (RVOL/ATR/liquidity score): filter table by A/B/movers
-        tk.Label(ctrl_opts, text="Tactical:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_tactical_filter_var = tk.StringVar(value="No filter")
-        self._screener_tac_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_tactical_filter_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_tac_menu = tk.Menu(self._screener_tac_btn, tearoff=0)
-        for opt in ("No filter", "A-tier only", "B+ only", "Movers (score ≥60)"):
-            self._screener_tac_menu.add_radiobutton(
-                label=opt, variable=self._screener_tactical_filter_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_tac_btn["menu"] = self._screener_tac_menu
-        self._screener_tac_btn.pack(side="left", padx=2)
-
-        # TAC score sort: optional ordering by tactical score
-        tk.Label(ctrl_opts, text="TAC sort:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_tac_sort_var = tk.StringVar(value="No filter")
-        self._screener_tac_sort_btn = tk.Menubutton(
-            ctrl_opts, textvariable=self._screener_tac_sort_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_tac_sort_menu = tk.Menu(self._screener_tac_sort_btn, tearoff=0)
-        for opt in ("No filter", "Highest to lowest", "Lowest to highest"):
-            self._screener_tac_sort_menu.add_radiobutton(
-                label=opt, variable=self._screener_tac_sort_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_tac_sort_btn["menu"] = self._screener_tac_sort_menu
-        self._screener_tac_sort_btn.pack(side="left", padx=2)
-
-        # Second row of filters (below Fair value): overflow filters go here so they wrap below instead of off-screen
-        ctrl_opts2 = tk.Frame(ctrl, bg=BG_CARD)
-        ctrl_opts2.pack(fill="x", pady=(4, 0))
-
-        # Trade frequency trend filter: directly below Fair value row
-        tk.Label(ctrl_opts2, text="Trade freq trend:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
         self._screener_volume_trend_var = tk.StringVar(value="No filter")
-        self._screener_vol_trend_btn = tk.Menubutton(
-            ctrl_opts2, textvariable=self._screener_volume_trend_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_vol_trend_menu = tk.Menu(self._screener_vol_trend_btn, tearoff=0)
-        for opt in ("No filter", "Rising", "Falling", "No change"):
-            self._screener_vol_trend_menu.add_radiobutton(
-                label=opt, variable=self._screener_volume_trend_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_vol_trend_btn["menu"] = self._screener_vol_trend_menu
-        self._screener_vol_trend_btn.pack(side="left", padx=2)
-
-        # Performance filter: No filter | Up | Down | Neutral (over selected timeframe)
-        tk.Label(ctrl_opts2, text="Performance:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
         self._screener_performance_var = tk.StringVar(value="No filter")
-        self._screener_perf_btn = tk.Menubutton(
-            ctrl_opts2, textvariable=self._screener_performance_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_perf_menu = tk.Menu(self._screener_perf_btn, tearoff=0)
-        for opt in ("No filter", "Up", "Down", "Neutral"):
-            self._screener_perf_menu.add_radiobutton(
-                label=opt, variable=self._screener_performance_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_perf_btn["menu"] = self._screener_perf_menu
-        self._screener_perf_btn.pack(side="left", padx=2)
+        self._screener_timeframe_var = tk.StringVar(value="Today")
+        self._screener_signal_tab_var = tk.StringVar(value="All")
+        self._screener_asset_tab_var = tk.StringVar(value="All")
 
-        # Timeframe for performance: No filter | Today | Week | Month | Year
-        tk.Label(ctrl_opts2, text="Over:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
-        self._screener_timeframe_var = tk.StringVar(value="No filter")
-        self._screener_tf_btn = tk.Menubutton(
-            ctrl_opts2, textvariable=self._screener_timeframe_var,
-            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
-            padx=8, pady=2, cursor="hand2")
-        self._screener_tf_menu = tk.Menu(self._screener_tf_btn, tearoff=0)
-        for opt in ("No filter", "Today", "Week", "Month", "Year"):
-            self._screener_tf_menu.add_radiobutton(
-                label=opt, variable=self._screener_timeframe_var, value=opt,
-                command=self._on_screener_sort_or_filter_change)
-        self._screener_tf_btn["menu"] = self._screener_tf_menu
-        self._screener_tf_btn.pack(side="left", padx=2)
+        _vol_sort_vals = ["No filter", "Lowest to highest", "Highest to lowest", "Tactical score (high first)"]
+        _price_sort_vals = ["No filter", "Lowest to highest", "Highest to lowest"]
+        _fv_vals = ["No filter", "Undervalued only", "Overvalued only", "Fair value only"]
+        _st_fv_vals = ["No filter", "Below 10d avg only", "Near 10d avg only", "Above 10d avg only"]
+        _tac_f_vals = ["No filter", "A-tier only", "B+ only", "Movers (score ≥60)"]
+        _tac_sort_vals = ["No filter", "Highest to lowest", "Lowest to highest"]
+        _vtrend_vals = ["No filter", "Rising", "Falling", "No change"]
+        _perf_vals = ["No filter", "Up", "Down", "Neutral"]
+        _tf_vals = ["Today", "Week", "Month", "Year"]
+        _sig_vals = ["All", "Buy", "Short", "Mixed/Unknown"]
+        _asset_vals = ["All", "Stocks", "Crypto", "Forex", "Commodities", "ETFs", "Bonds", "CDs"]
+
+        def _screener_filter_trace(*_a):
+            self.after_idle(self._apply_screener_show_limit)
+
+        fr1 = tk.Frame(ctrl, bg=BG_CARD)
+        fr1.pack(fill="x", pady=(6, 2))
+        for lbl, var, vals, w in (
+            ("Volume:", self._screener_volume_sort_var, _vol_sort_vals, 18),
+            ("Price:", self._screener_price_sort_var, _price_sort_vals, 14),
+            ("Fair value:", self._screener_fair_value_filter_var, _fv_vals, 16),
+        ):
+            tk.Label(fr1, text=lbl, font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
+            cb = ttk.Combobox(fr1, textvariable=var, values=vals, state="readonly", width=w, font=FONT_XS)
+            cb.pack(side="left", padx=(0, 10))
+            var.trace_add("write", _screener_filter_trace)
+
+        fr2 = tk.Frame(ctrl, bg=BG_CARD)
+        fr2.pack(fill="x", pady=(0, 2))
+        for lbl, var, vals, w in (
+            ("10d FV:", self._screener_short_term_fv_filter_var, _st_fv_vals, 18),
+            ("Tactical:", self._screener_tactical_filter_var, _tac_f_vals, 18),
+            ("TAC sort:", self._screener_tac_sort_var, _tac_sort_vals, 16),
+            ("Freq Δ:", self._screener_volume_trend_var, _vtrend_vals, 12),
+        ):
+            tk.Label(fr2, text=lbl, font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
+            cb = ttk.Combobox(fr2, textvariable=var, values=vals, state="readonly", width=w, font=FONT_XS)
+            cb.pack(side="left", padx=(0, 10))
+            var.trace_add("write", _screener_filter_trace)
+
+        fr3 = tk.Frame(ctrl, bg=BG_CARD)
+        fr3.pack(fill="x", pady=(0, 4))
+        for lbl, var, vals, w in (
+            ("Perf:", self._screener_performance_var, _perf_vals, 10),
+            ("TF:", self._screener_timeframe_var, _tf_vals, 8),
+            ("Signal:", self._screener_signal_tab_var, _sig_vals, 14),
+            ("Asset:", self._screener_asset_tab_var, _asset_vals, 12),
+        ):
+            tk.Label(fr3, text=lbl, font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
+            cb = ttk.Combobox(fr3, textvariable=var, values=vals, state="readonly", width=w, font=FONT_XS)
+            cb.pack(side="left", padx=(0, 10))
+            var.trace_add("write", _screener_filter_trace)
 
         # ── Progress / info card ─────────────────────────────────────
         _, info_card = _make_card(f, title=None, padx=12, pady=6,
@@ -5688,41 +5640,20 @@ class StockPredictorApp(tk.Tk):
         tree_fs_row = tk.Frame(tree_card, bg=BG_CARD)
         tree_fs_row.pack(fill="x", pady=(0, 4))
         tk.Label(
-            tree_fs_row, text="Insider scan results", font=FONT_SM, bg=BG_CARD, fg=DIM,
+            tree_fs_row,
+            text="Insider scan results — sort: column headers · analyze: double-click · watchlist: button below or right-click row",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=720, justify="left",
         ).pack(side="left")
+        tk.Button(
+            tree_fs_row, text="Add to watchlist", font=FONT_SM, bg=BG_SECTION, fg=BLUE_C,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._watchlist_add_selected_screener,
+        ).pack(side="right", padx=(0, 8))
         tk.Button(
             tree_fs_row, text="Fullscreen", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
             relief="flat", padx=10, pady=2, cursor="hand2",
             command=self._fullscreen_screener_table,
         ).pack(side="right")
-        # Signal filter: filter by screener signal (STRONG BUY/BUY, SELL/STRONG SELL, NEUTRAL)
-        tab_bar = tk.Frame(tree_card, bg=BG_CARD)
-        tab_bar.pack(fill="x", pady=(0, 4))
-        tk.Label(tab_bar, text="Signal:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 6))
-        self._screener_signal_tab_var = tk.StringVar(value="All")
-        for label, value in [("All", "All"), ("Buy", "Buy"), ("Short", "Short"), ("Mixed/Unknown", "Mixed/Unknown")]:
-            tk.Radiobutton(
-                tab_bar, text=label, variable=self._screener_signal_tab_var, value=value,
-                font=FONT_SM, bg=BG_CARD, fg=DIM, selectcolor=BG_SECTION,
-                activebackground=BG_CARD, activeforeground=ACCENT,
-            ).pack(side="left", padx=(0, 8))
-        self._screener_signal_tab_var.trace_add("write", lambda *a: self._apply_screener_show_limit())
-
-        # Asset type tabs: All | Stocks | Crypto | Forex | Commodities | ETFs | Bonds | CDs
-        type_bar = tk.Frame(tree_card, bg=BG_CARD)
-        type_bar.pack(fill="x", pady=(0, 4))
-        tk.Label(type_bar, text="Asset:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 6))
-        self._screener_asset_tab_var = tk.StringVar(value="All")
-        for label, value in [
-            ("All", "All"), ("Stocks", "Stocks"), ("Crypto", "Crypto"), ("Forex", "Forex"),
-            ("Commodities", "Commodities"), ("ETFs", "ETFs"), ("Bonds", "Bonds"), ("CDs", "CDs"),
-        ]:
-            tk.Radiobutton(
-                type_bar, text=label, variable=self._screener_asset_tab_var, value=value,
-                font=("Segoe UI", 8), bg=BG_CARD, fg=DIM, selectcolor=BG_SECTION,
-                activebackground=BG_CARD, activeforeground=ACCENT,
-            ).pack(side="left", padx=(0, 4))
-        self._screener_asset_tab_var.trace_add("write", lambda *a: self._apply_screener_show_limit())
 
         tree_frame = tk.Frame(tree_card, bg=BG_CARD)
         tree_frame.pack(fill="both", expand=True)
@@ -5747,9 +5678,15 @@ class StockPredictorApp(tk.Tk):
                     "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Freq Δ",
                     "Valuation", "Fair $", "10d", "ST Fair $", "Tac", "Tr", "ATR%", "RVOL", "$ADV",
                     "Alerts", "Type")
-        self._screen_tree = ttk.Treeview(tree_frame, columns=scr_cols,
-                                          show="headings", height=20,
-                                          style="Screener.Treeview")
+        self._screener_scr_cols = scr_cols
+        self._screener_sort_column = None
+        self._screener_sort_desc = False
+        self._screen_tree = ttk.Treeview(
+            tree_frame, columns=scr_cols,
+            show="headings", height=20,
+            style="Screener.Treeview",
+            selectmode="extended",
+        )
 
         # Column widths
         col_widths = {
@@ -5761,7 +5698,10 @@ class StockPredictorApp(tk.Tk):
             "Type": 72,
         }
         for c in scr_cols:
-            self._screen_tree.heading(c, text=c)
+            self._screen_tree.heading(
+                c, text=c,
+                command=lambda col=c: self._screener_open_column_sort_menu(col),
+            )
             w = col_widths.get(c, 70)
             anchor = "w" if c in ("Company", "Key Insiders", "Sector", "Signal", "1-2w") else "center"
             self._screen_tree.column(c, width=w, anchor=anchor, minwidth=35)
@@ -5789,17 +5729,21 @@ class StockPredictorApp(tk.Tk):
         self._screen_tree.tag_configure("score_down", background="#3d1515")
         self._screen_tree.tag_configure("new_entry", background="#1a1a3d")
 
-        # ── Row interaction: click to select, double-click to analyze ─
+        # ── Row interaction: click to select, double-click to analyze, right-click menu ─
         self._screen_tree.bind("<<TreeviewSelect>>", self._on_screener_select)
         self._screen_tree.bind("<Double-1>", self._on_screener_double_click)
         self._screen_tree.bind("<Return>", self._on_screener_double_click)
+        self._screen_tree.bind("<Button-3>", self._screener_tree_context_menu)
+        if sys.platform == "darwin":
+            self._screen_tree.bind("<Control-Button-1>", self._screener_tree_context_menu)
 
         # Selection bar card
         _, sel_card = _make_card(f, title=None, bg="#111520",
                                   border_color="#1a2535", padx=12, pady=6,
                                   margin_x=12, margin_y=(2, 2))
         self._screen_sel_label = tk.Label(
-            sel_card, text="Click a stock to select · Double-click to analyze",
+            sel_card,
+            text="Select row(s) — Add to watchlist or Analyze · Shift/Ctrl+click for multiple · Right-click row for menu",
             font=FONT_SM, bg="#111520", fg=DIM, anchor="w")
         self._screen_sel_label.pack(side="left")
 
@@ -5813,6 +5757,10 @@ class StockPredictorApp(tk.Tk):
             self._sel_btn_frame, text="Analyze", bg=ACCENT, fg="#000",
             activebackground="#00b894", command=self._analyze_selected_stock,
             **btn_style)
+        self._sel_watchlist_btn = tk.Button(
+            self._sel_btn_frame, text="Add to watchlist", bg=BG_SECTION, fg=BLUE_C,
+            activebackground="#2d3436", command=self._watchlist_add_selected_screener,
+            **btn_style)
         self._sel_dash_btn = tk.Button(
             self._sel_btn_frame, text="Overview", bg="#3d5afe", fg="#fff",
             activebackground="#304ffe",
@@ -5824,6 +5772,7 @@ class StockPredictorApp(tk.Tk):
 
         # Pack all buttons but hide jump buttons until analysis runs
         self._sel_analyze_btn.pack(side="left", padx=2)
+        self._sel_watchlist_btn.pack(side="left", padx=2)
         for b in (self._sel_dash_btn, self._sel_details_btn):
             b.pack(side="left", padx=2)
             b.pack_forget()
@@ -5887,53 +5836,133 @@ class StockPredictorApp(tk.Tk):
         except tk.TclError:
             pass
 
+    def _screener_pack_restore_kw(self, outer: tk.Widget, base_kw: dict) -> dict:
+        """
+        Copy pack kwargs and add ``before=`` the next sibling so that after pack_forget,
+        repacking restores the original vertical order (otherwise Tk appends to the end).
+        """
+        kw = dict(base_kw)
+        try:
+            master = outer.master
+            slaves = list(master.pack_slaves())
+            idx = slaves.index(outer)
+            if idx + 1 < len(slaves):
+                nxt = slaves[idx + 1]
+                if nxt.winfo_exists():
+                    kw["before"] = nxt
+        except (ValueError, tk.TclError):
+            pass
+        return kw
+
     def _close_screener_section_fullscreen(self):
-        """Restore a screener section from fullscreen Toplevel back into the tab."""
+        """Restore a screener section from fullscreen overlay back into the tab layout."""
         p = getattr(self, "_screener_fs_payload", None)
         if not p:
             return
-        outer, win, restore_kw = p["outer"], p["win"], p["restore_kw"]
+        outer = p["outer"]
+        host = p["host"]
+        restore_kw = p["restore_kw"]
         self._screener_fs_payload = None
-        # Repack outer before destroying the Toplevel (outer stays child of screener_inner).
         try:
             if outer.winfo_exists():
                 outer.pack_forget()
-                outer.pack(**restore_kw)
+                rw = dict(restore_kw)
+                before = rw.pop("before", None)
+                if before is not None:
+                    try:
+                        if before.winfo_exists():
+                            rw["before"] = before
+                    except tk.TclError:
+                        pass
+                outer.pack(**rw)
         except tk.TclError:
             pass
         try:
-            if win.winfo_exists():
-                win.destroy()
+            if host.winfo_exists():
+                host.place_forget()
+                host.destroy()
         except tk.TclError:
             pass
         self.after_idle(self._screener_refresh_scrollregion)
 
     def _open_screener_section_fullscreen(self, outer, title: str, restore_kw: dict):
-        """Reparent one screener card into a fullscreen (or maximized) window. Esc closes."""
+        """
+        Expand one screener card over the whole Screener tab scroll area.
+
+        Tk's pack(slave, in_=toplevel) is invalid when the slave lives under an inner
+        frame (toplevel is not a descendant of that frame), so the old Toplevel
+        approach raised TclError after pack_forget() — leaving the section gone.
+        Using a host Frame on _screener_inner satisfies pack rules and reliably lifts
+        above sibling cards via place + tkraise.
+        """
         self._close_screener_section_fullscreen()
-        win = tk.Toplevel(self)
-        win.title(title)
-        try:
-            win.attributes("-fullscreen", True)
-        except tk.TclError:
-            try:
-                win.state("zoomed")
-            except tk.TclError:
-                win.geometry("1100x800")
-        win.configure(bg=BG)
 
         def close_fs(_=None):
             self._close_screener_section_fullscreen()
 
-        win.protocol("WM_DELETE_WINDOW", close_fs)
-        win.bind("<Escape>", close_fs)
+        restore_effective = self._screener_pack_restore_kw(outer, restore_kw)
+
+        host = tk.Frame(self._screener_inner, bg=BG, highlightthickness=0)
+        topbar = tk.Frame(host, bg=BG_CARD_ALT, highlightthickness=1,
+                          highlightbackground=BG_CARD_BORDER)
+        topbar.pack(side="top", fill="x")
+        tk.Label(
+            topbar, text=title, font=FONT_SM, bg=BG_CARD_ALT, fg=ACCENT,
+        ).pack(side="left", padx=10, pady=6)
+        tk.Button(
+            topbar, text="Exit fullscreen (Esc)", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=12, pady=4, cursor="hand2", command=close_fs,
+        ).pack(side="right", padx=8, pady=4)
+        body = tk.Frame(host, bg=BG)
+        body.pack(side="top", fill="both", expand=True)
+
+        failed = True
         try:
             outer.pack_forget()
-            outer.pack(in_=win, fill="both", expand=True)
-        except tk.TclError:
-            win.destroy()
+            host.place(relx=0, rely=0, relwidth=1, relheight=1)
+            host.lift()
+            outer.pack(in_=body, fill="both", expand=True)
+            failed = False
+        except tk.TclError as exc:
+            logger.warning("Screener fullscreen failed: %s", exc)
+        if failed:
+            try:
+                if outer.winfo_exists():
+                    rw = dict(restore_effective)
+                    b = rw.pop("before", None)
+                    if b is not None and b.winfo_exists():
+                        rw["before"] = b
+                    outer.pack(**rw)
+            except tk.TclError:
+                pass
+            try:
+                host.destroy()
+            except tk.TclError:
+                pass
             return
-        self._screener_fs_payload = {"outer": outer, "win": win, "restore_kw": restore_kw}
+
+        host.bind("<Escape>", close_fs)
+        self._screener_fs_payload = {
+            "outer": outer, "host": host, "restore_kw": restore_effective,
+        }
+        try:
+            self._nb.select(self._tab_screener)
+        except tk.TclError:
+            pass
+        try:
+            self._screener_canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
+        def _focus_host():
+            try:
+                if host.winfo_exists():
+                    host.tkraise()
+                    host.focus_set()
+            except tk.TclError:
+                pass
+
+        self.after_idle(_focus_host)
 
     def _fullscreen_recommended_picks(self):
         self._open_screener_section_fullscreen(
@@ -6222,30 +6251,87 @@ class StockPredictorApp(tk.Tk):
                 self.after(0, lambda: self._news_refresh_btn.config(state="normal", text="Refresh"))
 
     # ── Screener row interaction ─────────────────────────────────────
+    @staticmethod
+    def _screener_ticker_from_row_values(vals) -> str:
+        """Parse plain ticker from screener tree row values (Ticker column may be '▲ AAPL')."""
+        if not vals or len(vals) < 4:
+            return ""
+        ticker_cell = str(vals[3])
+        if not ticker_cell.strip():
+            return ""
+        return ticker_cell.split(None, 1)[-1].strip().upper()
+
+    def _screener_tree_context_menu(self, event):
+        """Right-click (or Ctrl+click on macOS): select row under cursor and open watchlist/analyze menu."""
+        tv = getattr(self, "_screen_tree", None)
+        if not tv:
+            return
+        rid = tv.identify_row(event.y)
+        if not rid:
+            return
+        if rid not in tv.selection():
+            tv.selection_set(rid)
+        try:
+            tv.focus(rid)
+        except tk.TclError:
+            pass
+        self._on_screener_select()
+        menu = tk.Menu(self, tearoff=0, bg=BG_SECTION, fg=FG,
+                       activebackground=ACCENT, activeforeground="#000")
+        menu.add_command(
+            label="Add selected row(s) to watchlist",
+            command=self._watchlist_add_selected_screener,
+        )
+        menu.add_command(
+            label="Analyze on Overview (first selected row)",
+            command=self._analyze_selected_stock,
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
     def _on_screener_select(self, event=None):
-        """Single-click: highlight row and show selection info."""
+        """Click / selection change: show selection info (supports multi-select for batch watchlist add)."""
         sel = self._screen_tree.selection()
         if not sel:
             return
+        tickers: List[str] = []
+        for iid in sel:
+            t = self._screener_ticker_from_row_values(self._screen_tree.item(iid, "values"))
+            if t:
+                tickers.append(t)
+        if not tickers:
+            return
+        ticker = tickers[0]
+        self._selected_screener_ticker = ticker
+
         vals = self._screen_tree.item(sel[0], "values")
         if len(vals) < 7:
             return
-        ticker_cell = str(vals[3])   # Ticker column (Rank=0, Signal=1, 1-2w=2, Ticker=3)
-        ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
         signal = str(vals[1])
         price = str(vals[6])
-        score = str(vals[12]) if len(vals) > 12 else ""  # Score column
+        score = str(vals[12]) if len(vals) > 12 else ""
         company = str(vals[4]) if len(vals) > 4 else ""
 
-        self._selected_screener_ticker = ticker
+        if len(sel) == 1:
+            self._screen_sel_label.config(
+                text=f"Selected:  {ticker}  {company}  {price}  Signal: {signal}  Score: {score}",
+                fg=ACCENT,
+            )
+        else:
+            preview = ", ".join(tickers[:5]) + ("…" if len(tickers) > 5 else "")
+            self._screen_sel_label.config(
+                text=f"{len(tickers)} selected: {preview}  — Add to watchlist adds all · Analyze uses {ticker}",
+                fg=ACCENT,
+            )
 
-        # Show selection info and Analyze button
-        self._screen_sel_label.config(
-            text=f"Selected:  {ticker}  {company}  {price}  Signal: {signal}  Score: {score}",
-            fg=ACCENT)
-
-        # Show Analyze button; show jump buttons only if already analyzed
+        # Show Analyze + Add to watchlist; show jump buttons only if already analyzed (first row ticker)
         self._sel_analyze_btn.pack(side="left", padx=2)
+        self._sel_watchlist_btn.pack(side="left", padx=2)
         if self._analyzed_from_screener == ticker:
             for b in (self._sel_dash_btn, self._sel_details_btn):
                 b.pack(side="left", padx=2)
@@ -6255,11 +6341,9 @@ class StockPredictorApp(tk.Tk):
         sel = self._screen_tree.selection()
         if not sel:
             return
-        vals = self._screen_tree.item(sel[0], "values")
-        if len(vals) < 4:
+        ticker = self._screener_ticker_from_row_values(self._screen_tree.item(sel[0], "values"))
+        if not ticker:
             return
-        ticker_cell = str(vals[3])   # Ticker column
-        ticker = ticker_cell.split(None, 1)[-1] if ticker_cell.strip() else ticker_cell
         self._selected_screener_ticker = ticker
         self._analyze_selected_stock()
 
@@ -6267,6 +6351,17 @@ class StockPredictorApp(tk.Tk):
         """Run full analysis on the screener-selected stock and switch to Overview."""
         ticker = self._selected_screener_ticker
         if not ticker:
+            return
+        if getattr(self, "_analysis_in_progress", False):
+            self._set_status(
+                "Analysis already in progress — wait for it to finish before analyzing another symbol.")
+            try:
+                self._screen_sel_label.config(
+                    text=f"Selected: {ticker}  |  Wait for current analysis to finish",
+                    fg=ORANGE_C,
+                )
+            except tk.TclError:
+                pass
             return
 
         # Store screener's fair value for this ticker so dashboard can show it if run_valuation fails
@@ -6287,10 +6382,18 @@ class StockPredictorApp(tk.Tk):
             text=f"Analyzing {ticker}... (will switch to Overview when ready)",
             fg=ORANGE_C)
 
-        # Run the full analysis (same as clicking "Analyze & Predict")
-        self._run_analysis()
+        # Run the full analysis (same as clicking "Search & Analyze")
+        if not self._run_analysis():
+            try:
+                self._screen_sel_label.config(
+                    text=f"Selected: {ticker}  |  Analysis busy — try again when current run finishes",
+                    fg=ORANGE_C,
+                )
+            except tk.TclError:
+                pass
+            return
 
-        # Mark that we want to jump to dashboard when analysis completes
+        # Mark that we want to jump to Overview when analysis completes
         self._jump_after_analysis = True
         self._analyzed_from_screener = ticker
 
@@ -6316,6 +6419,24 @@ class StockPredictorApp(tk.Tk):
     def _schedule_launch_recommendations(self):
         if getattr(self, "_launch_rec_running", False):
             return
+        threading.Thread(target=self._launch_recommendations_worker, daemon=True).start()
+
+    def _manual_refresh_launch_recommendations(self):
+        """Run a new recommendation scan immediately (cancels the next scheduled auto-refresh timer)."""
+        if getattr(self, "_launch_rec_running", False):
+            st = getattr(self, "_launch_rec_status", None)
+            if st:
+                st.config(
+                    text="A recommendation scan is already running — wait for it to finish, then try Refresh again.",
+                    fg=ORANGE_C,
+                )
+            return
+        if self._launch_rec_after_id:
+            try:
+                self.after_cancel(self._launch_rec_after_id)
+            except Exception:
+                pass
+            self._launch_rec_after_id = None
         threading.Thread(target=self._launch_recommendations_worker, daemon=True).start()
 
     def _launch_recommendations_worker(self):
@@ -6407,6 +6528,95 @@ class StockPredictorApp(tk.Tk):
                 pass
         self._launch_rec_after_id = self.after(LAUNCH_REC_REFRESH_MS, self._schedule_launch_recommendations)
 
+    def _watchlist_add_selected_launch_rec(self):
+        """Add selected Recommended picks row(s) to the watchlist (no Overview jump)."""
+        tree = getattr(self, "_launch_rec_tree", None)
+        if not tree:
+            return
+        sel = tree.selection()
+        if not sel:
+            self._set_status("Select one or more rows in Recommended picks, then click Add to watchlist.")
+            return
+        existing = {((r.get("ticker") or "").strip().upper()) for r in self._watchlist}
+        added: List[str] = []
+        dup: List[str] = []
+        bad: List[str] = []
+        for iid in sel:
+            vals = tree.item(iid, "values")
+            if len(vals) < 2:
+                bad.append(str(iid))
+                continue
+            t = str(vals[1]).strip().upper()
+            if not t:
+                bad.append("?")
+                continue
+            if t in existing:
+                dup.append(t)
+                continue
+            self._watchlist.append({"ticker": t, "note": ""})
+            existing.add(t)
+            added.append(t)
+        if added:
+            self._save_watchlist()
+            self._refresh_watchlist_ui(select_ticker=added[-1])
+        if bad and not added and not dup:
+            self._set_status("Could not read ticker from the selected row(s).")
+            return
+        if added and dup:
+            self._set_status(
+                f"Added {', '.join(added)} to watchlist. "
+                f"Skipped (already listed): {', '.join(sorted(set(dup)))}.")
+        elif added:
+            self._set_status(f"Added {', '.join(added)} to watchlist.")
+        elif dup:
+            self._set_status(
+                f"No new tickers — already on watchlist: {', '.join(sorted(set(dup)))}.")
+        else:
+            self._set_status("Nothing to add.")
+
+    def _watchlist_add_selected_screener(self):
+        """Add selected insider screener row(s) to the watchlist (no Overview jump)."""
+        tree = getattr(self, "_screen_tree", None)
+        if not tree:
+            return
+        sel = tree.selection()
+        if not sel:
+            self._set_status("Select one or more rows in the screener, then click Add to watchlist.")
+            return
+        existing = {((r.get("ticker") or "").strip().upper()) for r in self._watchlist}
+        added: List[str] = []
+        dup: List[str] = []
+        bad: List[str] = []
+        for iid in sel:
+            vals = tree.item(iid, "values")
+            t = self._screener_ticker_from_row_values(vals)
+            if not t:
+                bad.append(str(iid))
+                continue
+            if t in existing:
+                dup.append(t)
+                continue
+            self._watchlist.append({"ticker": t, "note": ""})
+            existing.add(t)
+            added.append(t)
+        if added:
+            self._save_watchlist()
+            self._refresh_watchlist_ui(select_ticker=added[-1])
+        if bad and not added and not dup:
+            self._set_status("Could not read ticker from the selected row(s).")
+            return
+        if added and dup:
+            self._set_status(
+                f"Added {', '.join(added)} to watchlist. "
+                f"Skipped (already listed): {', '.join(sorted(set(dup)))}.")
+        elif added:
+            self._set_status(f"Added {', '.join(added)} to watchlist.")
+        elif dup:
+            self._set_status(
+                f"No new tickers — already on watchlist: {', '.join(sorted(set(dup)))}.")
+        else:
+            self._set_status("Nothing to add.")
+
     def _on_launch_rec_double_click(self, event):
         tree = getattr(self, "_launch_rec_tree", None)
         if not tree:
@@ -6421,10 +6631,26 @@ class StockPredictorApp(tk.Tk):
         if not tick:
             return
         self._ticker_var.set(tick)
+        if not self._run_analysis():
+            return
         self._jump_after_analysis = True
-        self._run_analysis()
 
     # ── Screener execution (live tracking) ─────────────────────────────
+    def _manual_refresh_screener(self):
+        """Re-run the insider screener with current settings (same as Scan when idle)."""
+        if getattr(self, "_screener_running", False):
+            try:
+                self._screen_progress_label.config(
+                    text="A scan is already running — use Stop to interrupt, then tap Refresh scan.",
+                    fg=ORANGE_C,
+                )
+            except tk.TclError:
+                pass
+            self._set_status("Insider screener is already running.")
+            return
+        self._set_status("Starting insider screener refresh…")
+        self._run_screener()
+
     def _run_screener(self):
         """Start the screener scan in a background thread.
         First discovers ALL stocks with insider activity, then analyzes them all.
@@ -6538,11 +6764,19 @@ class StockPredictorApp(tk.Tk):
                                text=f"Loading {c}/{tot}  |  "
                                     f"{tf} insider trading signals found"))
 
-        # Sort: primary = signal group (Buy → Mixed → Sell), secondary = volume or score
+        # Sort in memory: primary = signal group, secondary = volume option or score
         _SIGNAL_GROUP_ORDER = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
         volume_sort = (self._screener_volume_sort_var.get() or "No filter").strip()
         if volume_sort == "No filter":
             results.sort(key=lambda r: (_SIGNAL_GROUP_ORDER.get(r.signal, 2), -r.combined_score))
+        elif volume_sort == "Tactical score (high first)":
+            results.sort(
+                key=lambda r: (
+                    _SIGNAL_GROUP_ORDER.get(r.signal, 2),
+                    -(getattr(r, "tactical_score", 0) or 0),
+                    -r.combined_score,
+                ),
+            )
         elif volume_sort == "Lowest to highest":
             results.sort(key=lambda r: (_SIGNAL_GROUP_ORDER.get(r.signal, 2), r.trade_frequency_adv, -r.combined_score))
         else:
@@ -6551,6 +6785,182 @@ class StockPredictorApp(tk.Tk):
 
         elapsed_total = time.time() - start_time
         self.after(0, lambda: self._finalize_screener(results, failed, total, elapsed_total))
+
+    def _default_screener_sort(self, results: list):
+        """Buy → Mixed → Sell groups, then highest combined score first."""
+        _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
+        return sorted(results, key=lambda r: (_SG.get(r.signal, 2), -r.combined_score))
+
+    def _screener_sort_key_tuple(self, col: str, r: "ScreenerResult") -> tuple:
+        """Sort key for one row; tuple compares consistently with reverse=."""
+        _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
+        _VAL_ORD = {"undervalued": 0, "fair": 1, "overvalued": 2}
+        _FREQ_ORD = {"up": 2, "flat": 1, "down": 0}
+        _TIER_ORD = {"a": 0, "b": 1, "c": 2, "d": 3}
+        z = (r.ticker or "").lower()
+
+        def _nf(v):
+            """Missing floats sort after present values (asc and desc)."""
+            if v is None:
+                return (1, 0.0)
+            try:
+                return (0, float(v))
+            except (TypeError, ValueError):
+                return (1, 0.0)
+
+        def _div_y():
+            try:
+                y = getattr(r, "dividend_yield", 0) or 0
+                fv = float(y)
+                if 0 < fv < 1:
+                    fv *= 100
+                return (0, fv)
+            except (TypeError, ValueError):
+                return (1, 0.0)
+
+        if col in ("Rank", "Score"):
+            return (float(r.combined_score), z)
+        if col == "Signal":
+            return (_SG.get(r.signal, 2), (r.signal or "").lower(), z)
+        if col == "1-2w":
+            return (batch_strategy_for_screener_row(r).lower(), z)
+        if col == "Ticker":
+            return (z,)
+        if col == "Company":
+            return ((r.company_name or "").lower(), z)
+        if col == "Sector":
+            return ((r.sector or "").lower(), z)
+        if col == "Price":
+            return (float(r.last_price or 0), z)
+        if col == "Div Yield":
+            return _div_y() + (z,)
+        if col == "Day %":
+            return _nf(getattr(r, "return_1d_pct", None)) + (z,)
+        if col == "1w %":
+            return _nf(getattr(r, "return_1w_pct", None)) + (z,)
+        if col == "1m %":
+            return _nf(getattr(r, "return_1m_pct", None)) + (z,)
+        if col == "1y %":
+            return _nf(getattr(r, "return_1y_pct", None)) + (z,)
+        if col == "Insider":
+            return (float(r.insider_score or 0), z)
+        if col == "ML %":
+            return (float(r.ml_bullish_pct or 0), z)
+        if col == "Buys":
+            return (int(r.total_buys or 0), z)
+        if col == "Sells":
+            return (int(r.total_sells or 0), z)
+        if col == "Net":
+            return (int(r.net_insider or 0), z)
+        if col == "Key Insiders":
+            return ((r.notable_insiders or "").lower(), z)
+        if col == "Last Trade":
+            s = (r.most_recent_trade or "").strip()
+            if not s or s.upper() == "N/A":
+                return (1, "", z)
+            try:
+                ts = pd.to_datetime(s).timestamp()
+                return (0, ts, z)
+            except Exception:
+                return (0, s.lower(), z)
+        if col == "Since Buy %":
+            return (float(r.price_change_since or 0), z)
+        if col == "Vol":
+            return (float(r.trade_frequency_adv or 0), z)
+        if col == "Freq Δ":
+            ft = (r.volume_trend or "—").strip().lower()
+            return (_FREQ_ORD.get(ft, -1), ft, z)
+        if col == "Valuation":
+            vv = (r.valuation_verdict or "N/A").strip().lower()
+            return (_VAL_ORD.get(vv, 9), vv, z)
+        if col == "Fair $":
+            return _nf(getattr(r, "fair_value", None)) + (z,)
+        if col == "10d":
+            st = (getattr(r, "short_term_verdict", "") or "N/A").strip().lower()
+            return (st, z)
+        if col == "ST Fair $":
+            return _nf(getattr(r, "short_term_fv", None)) + (z,)
+        if col == "Tac":
+            return (float(getattr(r, "tactical_score", 0) or 0), z)
+        if col == "Tr":
+            tr = (getattr(r, "tactical_tier", "—") or "—").strip().lower()
+            return (_TIER_ORD.get(tr, 9), tr, z)
+        if col == "ATR%":
+            return (float(getattr(r, "atr_pct", 0) or 0), z)
+        if col == "RVOL":
+            return (float(getattr(r, "rvol", 0) or 0), z)
+        if col == "$ADV":
+            return (float(getattr(r, "dollar_adv_millions", 0) or 0), z)
+        if col == "Alerts":
+            return (int(r.flags or 0), z)
+        if col == "Type":
+            return ((getattr(r, "asset_type", "stock") or "stock").lower(), z)
+        return (float(r.combined_score), z)
+
+    def _apply_screener_column_sort(self, results: list, col: str, desc: bool) -> list:
+        return sorted(results, key=lambda r: self._screener_sort_key_tuple(col, r), reverse=desc)
+
+    def _ordered_screener_results_for_display(self, results: list) -> list:
+        """Apply optional column sort; preserve filter-pipeline order when no column is active."""
+        col = getattr(self, "_screener_sort_column", None)
+        desc = getattr(self, "_screener_sort_desc", False)
+        if not col:
+            return list(results)
+        return self._apply_screener_column_sort(list(results), col, desc)
+
+    def _update_screener_heading_sort_indicators(self):
+        tree = getattr(self, "_screen_tree", None)
+        cols = getattr(self, "_screener_scr_cols", None)
+        if not tree or not cols:
+            return
+        active = getattr(self, "_screener_sort_column", None)
+        desc = getattr(self, "_screener_sort_desc", False)
+        arrow = " ▼" if desc else " ▲"
+        for c in cols:
+            label = c + (arrow if c == active else "")
+            try:
+                tree.heading(
+                    c, text=label,
+                    command=lambda col=c: self._screener_open_column_sort_menu(col),
+                )
+            except tk.TclError:
+                pass
+
+    def _screener_open_column_sort_menu(self, col: str):
+        menu = tk.Menu(self, tearoff=0, bg=BG_SECTION, fg=FG,
+                       activebackground=ACCENT, activeforeground="#000")
+        menu.add_command(
+            label="Smallest → largest (ascending)",
+            command=lambda: self._set_screener_column_sort(col, False),
+        )
+        menu.add_command(
+            label="Largest → smallest (descending)",
+            command=lambda: self._set_screener_column_sort(col, True),
+        )
+        menu.add_separator()
+        menu.add_command(
+            label="Clear sort (default scan order)",
+            command=self._clear_screener_column_sort,
+        )
+        try:
+            menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _set_screener_column_sort(self, col: str, desc: bool):
+        self._screener_sort_column = col
+        self._screener_sort_desc = desc
+        self._update_screener_heading_sort_indicators()
+        self._apply_screener_show_limit()
+
+    def _clear_screener_column_sort(self):
+        self._screener_sort_column = None
+        self._screener_sort_desc = False
+        self._update_screener_heading_sort_indicators()
+        self._apply_screener_show_limit()
 
     def _populate_screener_table(self, results_to_show: list):
         """Fill the screener tree with the given list of results (already limited by show count)."""
@@ -6638,8 +7048,7 @@ class StockPredictorApp(tk.Tk):
     def _sort_screener_by_volume(self, results: list) -> list:
         """Sort results: primary = signal group (Buy → Mixed → Sell), secondary = volume or score."""
         _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
-        mode = (getattr(self, "_screener_volume_sort_var", None) or tk.StringVar(value="No filter")).get()
-        mode = (mode or "No filter").strip()
+        mode = (self._screener_volume_sort_var.get() or "No filter").strip()
         if mode == "Tactical score (high first)":
             return sorted(
                 results,
@@ -6653,8 +7062,7 @@ class StockPredictorApp(tk.Tk):
 
     def _sort_screener_by_tac_rating(self, results: list) -> list:
         """Sort by TAC score when user selects TAC sort mode."""
-        mode = (getattr(self, "_screener_tac_sort_var", None) or tk.StringVar(value="No filter")).get()
-        mode = (mode or "No filter").strip()
+        mode = (self._screener_tac_sort_var.get() or "No filter").strip()
         if mode == "Highest to lowest":
             return sorted(results, key=lambda r: (-(getattr(r, "tactical_score", 0) or 0), -r.combined_score))
         if mode == "Lowest to highest":
@@ -6670,7 +7078,7 @@ class StockPredictorApp(tk.Tk):
         self._apply_screener_show_limit()
 
     def _apply_screener_show_limit(self):
-        """When user changes 'Show N', filter, or volume sort, redraw the table from filtered results."""
+        """When user changes Show N, filters, volume/TAC sort, or column sort — redraw table."""
         if not getattr(self, "_live_results", None):
             return
         try:
@@ -6680,35 +7088,30 @@ class StockPredictorApp(tk.Tk):
         show_limit = max(1, show_limit)
         sorted_results = self._sort_screener_by_volume(list(self._live_results))
         _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
-        price_sort = (getattr(self, "_screener_price_sort_var", None) or tk.StringVar(value="No filter")).get()
-        price_sort = (price_sort or "No filter").strip()
+        price_sort = (self._screener_price_sort_var.get() or "No filter").strip()
         if price_sort == "Lowest to highest":
             sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), r.last_price))
         elif price_sort == "Highest to lowest":
             sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), -r.last_price))
-        filter_name = (self._screener_filter_var.get() or "None").strip()
-        filtered = _filter_screener_results(sorted_results, filter_name)
-        if filter_name == "Short-term momentum":
-            filtered = _sort_short_term_momentum(filtered)
-        elif filter_name == "Momentum penny (Sykes-style)":
-            filtered = _sort_sykes_style(filtered)
-        signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
-        filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
+        filtered = list(sorted_results)
+        signal_tab = (self._screener_signal_tab_var.get() or "All").strip()
+        filtered = _filter_screener_results_by_action(filtered, signal_tab)
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
-        fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
-        st_fv_filter = (getattr(self, "_screener_short_term_fv_filter_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter or "No filter")
-        tac_filter = (getattr(self, "_screener_tactical_filter_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter or "No filter")
-        perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
-        tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
-        filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
-        vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
+        fv_filter = (self._screener_fair_value_filter_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter)
+        st_fv_filter = (self._screener_short_term_fv_filter_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter)
+        tac_filter = (self._screener_tactical_filter_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter)
+        perf = (self._screener_performance_var.get() or "No filter").strip()
+        tf = (self._screener_timeframe_var.get() or "Today").strip()
+        filtered = _filter_screener_results_by_performance(filtered, perf, tf)
+        vol_trend = (self._screener_volume_trend_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend)
         filtered = self._sort_screener_by_tac_rating(filtered)
-        self._populate_screener_table(filtered[:show_limit])
+        ordered = self._ordered_screener_results_for_display(filtered)
+        self._populate_screener_table(ordered[:show_limit])
 
     def _finalize_screener(self, results: list, failed: list, total: int, elapsed: float):
         """
@@ -6727,44 +7130,40 @@ class StockPredictorApp(tk.Tk):
                  f"{total_flags} insider trading signals found  |  "
                  f"{int(elapsed)}s  |  {timestamp}")
 
-        # Re-build table: sort by volume option, apply filter, then show first N stocks
+        # Re-build table: volume/price sort, filters, TAC sort, optional column sort, show N
         try:
             show_limit = int(self._screen_show_count_var.get() or 100)
         except (ValueError, TypeError):
             show_limit = 100
         show_limit = max(1, show_limit)
-        sorted_results = self._sort_screener_by_volume(results)
+        sorted_results = self._sort_screener_by_volume(list(results))
         _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
-        price_sort = (getattr(self, "_screener_price_sort_var", None) or tk.StringVar(value="No filter")).get()
-        price_sort = (price_sort or "No filter").strip()
+        price_sort = (self._screener_price_sort_var.get() or "No filter").strip()
         if price_sort == "Lowest to highest":
             sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), r.last_price))
         elif price_sort == "Highest to lowest":
             sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), -r.last_price))
-        filter_name = (self._screener_filter_var.get() or "None").strip()
-        filtered = _filter_screener_results(sorted_results, filter_name)
-        if filter_name == "Short-term momentum":
-            filtered = _sort_short_term_momentum(filtered)
-        elif filter_name == "Momentum penny (Sykes-style)":
-            filtered = _sort_sykes_style(filtered)
-        signal_tab = (getattr(self, "_screener_signal_tab_var", None) or tk.StringVar(value="All")).get()
-        filtered = _filter_screener_results_by_action(filtered, (signal_tab or "All").strip())
+        filtered = list(sorted_results)
+        signal_tab = (self._screener_signal_tab_var.get() or "All").strip()
+        filtered = _filter_screener_results_by_action(filtered, signal_tab)
         asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
         filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
-        fv_filter = (getattr(self, "_screener_fair_value_filter_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter or "No filter")
-        st_fv_filter = (getattr(self, "_screener_short_term_fv_filter_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter or "No filter")
-        tac_filter = (getattr(self, "_screener_tactical_filter_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter or "No filter")
-        perf = (getattr(self, "_screener_performance_var", None) or tk.StringVar(value="No filter")).get()
-        tf = (getattr(self, "_screener_timeframe_var", None) or tk.StringVar(value="Today")).get()
-        filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
-        vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
-        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
+        fv_filter = (self._screener_fair_value_filter_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter)
+        st_fv_filter = (self._screener_short_term_fv_filter_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter)
+        tac_filter = (self._screener_tactical_filter_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter)
+        perf = (self._screener_performance_var.get() or "No filter").strip()
+        tf = (self._screener_timeframe_var.get() or "Today").strip()
+        filtered = _filter_screener_results_by_performance(filtered, perf, tf)
+        vol_trend = (self._screener_volume_trend_var.get() or "No filter").strip()
+        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend)
         filtered = self._sort_screener_by_tac_rating(filtered)
-        results_to_show = filtered[:show_limit]
+        ordered_for_table = self._ordered_screener_results_for_display(filtered)
+        results_to_show = ordered_for_table[:show_limit]
         self._populate_screener_table(results_to_show)
+        self._update_screener_heading_sort_indicators()
 
         # Save current results as "previous" for next scan's change tracking
         self._prev_screener = {r.ticker: r for r in results}
@@ -6775,17 +7174,24 @@ class StockPredictorApp(tk.Tk):
         # Build detail summary
         self._screen_detail.delete("1.0", "end")
         vol_mode = (self._screener_volume_sort_var.get() or "No filter").strip()
-        rank_desc = {"No filter": "RANKED BY COMBINED SCORE ONLY",
-                     "Lowest to highest": "RANKED BY VOLUME (lowest first), THEN COMBINED SCORE",
-                     "Highest to lowest": "RANKED BY VOLUME (highest first), THEN COMBINED SCORE",
-                     "Tactical score (high first)": "RANKED BY TACTICAL SCORE (RVOL/ATR/liquidity), THEN COMBINED SCORE"}.get(
-                         vol_mode, "RANKED BY COMBINED SCORE ONLY")
-        tac_sort_mode = (getattr(self, "_screener_tac_sort_var", None) or tk.StringVar(value="No filter")).get().strip()
+        rank_desc = {
+            "No filter": "RANKED BY COMBINED SCORE ONLY",
+            "Lowest to highest": "RANKED BY VOLUME (lowest first), THEN COMBINED SCORE",
+            "Highest to lowest": "RANKED BY VOLUME (highest first), THEN COMBINED SCORE",
+            "Tactical score (high first)": "RANKED BY TACTICAL SCORE (RVOL/ATR/liquidity), THEN COMBINED SCORE",
+        }.get(vol_mode, "RANKED BY COMBINED SCORE ONLY")
+        tac_sort_mode = (self._screener_tac_sort_var.get() or "No filter").strip()
         if tac_sort_mode == "Highest to lowest":
             rank_desc += " + FINAL SORT: TAC RATING (highest first)"
         elif tac_sort_mode == "Lowest to highest":
             rank_desc += " + FINAL SORT: TAC RATING (lowest first)"
-        filter_name = (self._screener_filter_var.get() or "None").strip()
+        sc_col = getattr(self, "_screener_sort_column", None)
+        sc_desc = getattr(self, "_screener_sort_desc", False)
+        if sc_col:
+            rank_desc += (
+                f"  |  TABLE: {sc_col} "
+                f"({'largest→smallest' if sc_desc else 'smallest→largest'})"
+            )
         lines = [
             "=" * 75,
             f"  INSIDER SCREENER — SCAN #{self._screener_scan_count} at {timestamp}",
@@ -6797,12 +7203,6 @@ class StockPredictorApp(tk.Tk):
             f"  Lookback: {SCREENER_LOOKBACK_DAYS} days  |  "
             f"Scoring: 55% insider + 45% ML",
         ]
-        if filter_name == "Short-term momentum":
-            lines.append("  Filter: Short-term momentum — Requires tactical score ≥52, RVOL≥1.1, ATR%≥0.6, $ADV≥$0.5M + undervalued + volume + analyst buy. Mean-reversion setups with real participation.")
-        if filter_name == "Tactical movers":
-            lines.append("  Filter: Tactical movers — score ≥58, RVOL≥1.15, ATR%≥0.8, $ADV≥$1M. High activity + volatility; better odds of meaningful % moves than price vs 10d alone.")
-        if filter_name == "Momentum penny (Sykes-style)":
-            lines.append("  Filter: Momentum penny — $0.25–$12, day/week % move, RVOL≥1.12, tactical≥50, ATR%≥0.35, $ADV≥$0.25M. Heuristic only; not affiliated with any trader/course.")
         lines += [
             "",
             "  -- TOP PICKS (highest probability of upward movement) --",
@@ -6871,6 +7271,11 @@ class StockPredictorApp(tk.Tk):
 
     # ── Single-stock analysis pipeline ───────────────────────────────
     def _run_analysis(self):
+        """Start full single-ticker analysis in a background thread. Returns True if started, False if busy."""
+        if getattr(self, "_analysis_in_progress", False):
+            self._set_status("Analysis already in progress — wait for it to finish.")
+            return False
+        self._analysis_in_progress = True
         ticker = self._ticker_var.get().strip().upper()
         if not ticker:
             ticker = "SPY"
@@ -6880,6 +7285,7 @@ class StockPredictorApp(tk.Tk):
         self._progress.start(12)
         self._status_var.set(f"Fetching data for {ticker}...")
         threading.Thread(target=self._worker, daemon=True).start()
+        return True
 
     def _worker(self):
         try:
@@ -6964,6 +7370,7 @@ class StockPredictorApp(tk.Tk):
     def _update_ui(self, ticker, info, price_df, insider_df, feature_df,
                    results, flags, best_name, direction, confidence, horizon,
                    news_items=None, multi_horizon_preds=None, valuation=None):
+        self._analysis_in_progress = False
         self._progress.stop()
         self._run_btn.config(state="normal", text="  Search & Analyze")
 
@@ -7556,6 +7963,7 @@ class StockPredictorApp(tk.Tk):
                 b.pack(side="left", padx=2)
 
     def _on_error(self, msg):
+        self._analysis_in_progress = False
         self._progress.stop()
         self._run_btn.config(state="normal", text="  Search & Analyze")
         if self._jump_after_analysis:
