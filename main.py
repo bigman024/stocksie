@@ -19,6 +19,7 @@ Everything is in this single file — no package imports needed.
 # =====================================================================
 import concurrent.futures
 import datetime as dt
+import json
 import logging
 import os
 import random
@@ -3816,10 +3817,16 @@ class StockPredictorApp(tk.Tk):
         self._analyzed_from_screener = ""     # last analyzed from screener
         self._screener_fair_value_cache = None  # (ticker, fair_value, last_price, verdict) when analyzing from screener
         self._dashboard_verdict_cache = {}    # ticker -> "BUY" | "SHORT" | "IGNORE" (from dashboard analysis)
+        self._watchlist_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "watchlist.json")
+        self._watchlist = []  # list[dict]: {"ticker": str, "note": str}
+        self._watchlist_drag_from = None  # drag-reorder start index
+        self._watchlist_note_loading = False  # avoid note editor side effects while loading
         # Screener tab: auto top-20 recommendations (background scan)
         self._launch_rec_gen = 0
         self._launch_rec_after_id = None
         self._launch_rec_running = False
+        self._launch_rec_tickers: List[str] = []  # tickers in Recommended picks (for live price poll)
+        self._load_watchlist()
 
         self._build_ui()
         self._start_clock()                   # start the live clock
@@ -3839,6 +3846,210 @@ class StockPredictorApp(tk.Tk):
                 pass
         self._shutdown_cef()
         self.destroy()
+
+    # ── Watchlist persistence / actions ───────────────────────────────
+    def _load_watchlist(self):
+        """Load watchlist from local JSON (items with notes, or legacy tickers-only)."""
+        try:
+            if not os.path.exists(self._watchlist_path):
+                self._watchlist = []
+                return
+            with open(self._watchlist_path, "r", encoding="utf-8") as f:
+                payload = json.load(f) or {}
+            if "items" in payload:
+                items = payload.get("items")
+                if not isinstance(items, list):
+                    items = []
+                out = []
+                seen = set()
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    tt = (str(it.get("ticker", "")) or "").strip().upper()
+                    if not tt or tt in seen:
+                        continue
+                    seen.add(tt)
+                    note = str(it.get("note", "") or "")
+                    out.append({"ticker": tt, "note": note})
+                self._watchlist = out
+                return
+            # Legacy: {"tickers": ["AAPL", ...]}
+            tickers = payload.get("tickers", [])
+            if not isinstance(tickers, list):
+                tickers = []
+            seen = set()
+            out = []
+            for t in tickers:
+                tt = (str(t) if t is not None else "").strip().upper()
+                if tt and tt not in seen:
+                    seen.add(tt)
+                    out.append({"ticker": tt, "note": ""})
+            self._watchlist = out
+        except Exception:
+            self._watchlist = []
+
+    def _save_watchlist(self):
+        """Persist watchlist to local JSON file."""
+        try:
+            with open(self._watchlist_path, "w", encoding="utf-8") as f:
+                json.dump({"items": self._watchlist}, f, indent=2)
+        except Exception as exc:
+            logger.warning("Watchlist save failed: %s", exc)
+
+    @staticmethod
+    def _watchlist_line_for_listbox(entry: dict) -> str:
+        t = (entry or {}).get("ticker", "") or ""
+        n = ((entry or {}).get("note") or "").strip().replace("\n", " ")
+        if not n:
+            return t
+        if len(n) > 56:
+            n = n[:53] + "..."
+        return f"{t}  —  {n}"
+
+    def _refresh_watchlist_ui(self, select_index: int = None):
+        lb = getattr(self, "_watchlist_listbox", None)
+        if not lb:
+            return
+        try:
+            if select_index is None and lb.curselection():
+                select_index = int(lb.curselection()[0])
+            lb.delete(0, "end")
+            for row in self._watchlist:
+                lb.insert("end", self._watchlist_line_for_listbox(row))
+            n = len(self._watchlist)
+            if n == 0:
+                self._watchlist_load_note_into_editor(clear_only=True)
+                return
+            idx = select_index if select_index is not None else 0
+            idx = max(0, min(idx, n - 1))
+            lb.selection_clear(0, "end")
+            lb.selection_set(idx)
+            lb.activate(idx)
+            self._watchlist_load_note_into_editor(idx)
+        except Exception:
+            pass
+
+    def _watchlist_add_from_entry(self):
+        ticker = (self._ticker_var.get() if getattr(self, "_ticker_var", None) else "").strip().upper()
+        if not ticker:
+            return
+        existing = {r["ticker"] for r in self._watchlist}
+        if ticker not in existing:
+            self._watchlist.append({"ticker": ticker, "note": ""})
+            self._save_watchlist()
+            self._refresh_watchlist_ui(select_index=len(self._watchlist) - 1)
+            self._set_status(f"Added {ticker} to watchlist.")
+        else:
+            self._set_status(f"{ticker} is already in your watchlist.")
+
+    def _watchlist_remove_selected(self):
+        lb = getattr(self, "_watchlist_listbox", None)
+        if not lb:
+            return
+        sel = lb.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self._watchlist):
+            return
+        t = self._watchlist[idx]["ticker"]
+        del self._watchlist[idx]
+        self._save_watchlist()
+        new_sel = min(idx, max(0, len(self._watchlist) - 1))
+        self._refresh_watchlist_ui(select_index=new_sel if self._watchlist else None)
+        self._set_status(f"Removed {t} from watchlist.")
+
+    def _watchlist_open_selected(self, event=None):
+        lb = getattr(self, "_watchlist_listbox", None)
+        if not lb:
+            return
+        sel = lb.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self._watchlist):
+            return
+        t = self._watchlist[idx]["ticker"]
+        self._ticker_var.set(t)
+        self._ticker = t
+        self._run_analysis()
+
+    def _watchlist_drag_start(self, event):
+        lb = event.widget
+        try:
+            self._watchlist_drag_from = lb.nearest(event.y)
+        except Exception:
+            self._watchlist_drag_from = None
+
+    def _watchlist_drag_end(self, event):
+        lb = event.widget
+        from_idx = self._watchlist_drag_from
+        self._watchlist_drag_from = None
+        if from_idx is None:
+            return
+        n = len(self._watchlist)
+        if n < 2:
+            return
+        try:
+            to_idx = lb.nearest(event.y)
+        except Exception:
+            return
+        if not (0 <= from_idx < n and 0 <= to_idx < n) or from_idx == to_idx:
+            return
+        row = self._watchlist.pop(from_idx)
+        if to_idx > from_idx:
+            to_idx -= 1
+        self._watchlist.insert(to_idx, row)
+        self._save_watchlist()
+        self._refresh_watchlist_ui(select_index=to_idx)
+
+    def _watchlist_load_note_into_editor(self, idx=None, clear_only=False):
+        tx = getattr(self, "_watchlist_note_text", None)
+        if not tx:
+            return
+        self._watchlist_note_loading = True
+        try:
+            if clear_only or not self._watchlist:
+                tx.delete("1.0", "end")
+                return
+            if idx is None:
+                lb = getattr(self, "_watchlist_listbox", None)
+                if lb and lb.curselection():
+                    idx = int(lb.curselection()[0])
+                else:
+                    tx.delete("1.0", "end")
+                    return
+            if idx < 0 or idx >= len(self._watchlist):
+                tx.delete("1.0", "end")
+                return
+            note = self._watchlist[idx].get("note", "") or ""
+            tx.delete("1.0", "end")
+            tx.insert("1.0", note)
+        finally:
+            self._watchlist_note_loading = False
+
+    def _watchlist_save_note(self):
+        lb = getattr(self, "_watchlist_listbox", None)
+        tx = getattr(self, "_watchlist_note_text", None)
+        if not lb or not tx:
+            return
+        sel = lb.curselection()
+        if not sel:
+            self._set_status("Select a watchlist row to save a note.")
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self._watchlist):
+            return
+        self._watchlist[idx]["note"] = tx.get("1.0", "end-1c").strip()
+        self._save_watchlist()
+        t = self._watchlist[idx]["ticker"]
+        self._refresh_watchlist_ui(select_index=idx)
+        self._set_status(f"Saved note for {t}.")
+
+    def _watchlist_on_select(self, _event=None):
+        if getattr(self, "_watchlist_note_loading", False):
+            return
+        self._watchlist_load_note_into_editor()
 
     def _bring_to_front(self):
         self.lift()
@@ -3903,6 +4114,12 @@ class StockPredictorApp(tk.Tk):
             relief="flat", padx=16, pady=4, cursor="hand2",
             command=self._run_analysis)
         self._run_btn.pack(side="left", padx=(8, 0))
+        tk.Button(
+            entry_frame, text="+ Watchlist", font=FONT_SM,
+            bg=BG_SECTION, fg=GREEN_C, activebackground=BG_CARD,
+            relief="flat", padx=8, pady=4, cursor="hand2",
+            command=self._watchlist_add_from_entry,
+        ).pack(side="left", padx=(8, 0))
 
         tk.Button(
             entry_frame, text="Market news", font=FONT_SM,
@@ -3997,6 +4214,55 @@ class StockPredictorApp(tk.Tk):
                  "Market-wide headlines = Market news button · Accuracy tables = ML models.",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=920, justify="left",
         ).pack(anchor="w")
+
+        # ── Watchlist ─────────────────────────────────────────────────
+        _, wl_card = _make_card(
+            f, title="Watchlist",
+            border_color=BLUE_C, padx=12, pady=10, margin_x=16, margin_y=(2, 4))
+        wl_row = tk.Frame(wl_card, bg=BG_CARD)
+        wl_row.pack(fill="x")
+        self._watchlist_listbox = tk.Listbox(
+            wl_row, height=6, bg=BG_SECTION, fg=FG, selectbackground="#2a3050",
+            selectforeground=FG, relief="flat", highlightthickness=1,
+            highlightbackground=BG_CARD_BORDER, exportselection=False,
+            font=FONT_MONO_SM)
+        self._watchlist_listbox.pack(side="left", fill="x", expand=True)
+        self._watchlist_listbox.bind("<Double-1>", self._watchlist_open_selected)
+        self._watchlist_listbox.bind("<Button-1>", self._watchlist_drag_start, add=True)
+        self._watchlist_listbox.bind("<ButtonRelease-1>", self._watchlist_drag_end, add=True)
+        self._watchlist_listbox.bind("<<ListboxSelect>>", self._watchlist_on_select)
+        wl_btns = tk.Frame(wl_row, bg=BG_CARD)
+        wl_btns.pack(side="left", padx=(8, 0))
+        tk.Button(
+            wl_btns, text="Add current", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=8, pady=2, cursor="hand2",
+            command=self._watchlist_add_from_entry).pack(fill="x", pady=(0, 4))
+        tk.Button(
+            wl_btns, text="Analyze selected", font=FONT_SM, bg=BG_SECTION, fg=GREEN_C,
+            relief="flat", padx=8, pady=2, cursor="hand2",
+            command=self._watchlist_open_selected).pack(fill="x", pady=(0, 4))
+        tk.Button(
+            wl_btns, text="Remove selected", font=FONT_SM, bg=BG_SECTION, fg=RED_C,
+            relief="flat", padx=8, pady=2, cursor="hand2",
+            command=self._watchlist_remove_selected).pack(fill="x")
+        wl_note_hdr = tk.Frame(wl_card, bg=BG_CARD)
+        wl_note_hdr.pack(fill="x", pady=(8, 0))
+        tk.Label(wl_note_hdr, text="Note (for selected ticker):", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left")
+        tk.Button(
+            wl_note_hdr, text="Save note", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._watchlist_save_note,
+        ).pack(side="right")
+        self._watchlist_note_text = tk.Text(
+            wl_card, height=3, font=FONT_SM, bg=BG_SECTION, fg=FG, insertbackground=FG,
+            relief="flat", wrap="word", highlightthickness=1,
+            highlightcolor=ACCENT, highlightbackground=BG_CARD_BORDER)
+        self._watchlist_note_text.pack(fill="x", pady=(4, 0))
+        tk.Label(
+            wl_card,
+            text="Tips: double-click = full analysis · drag a row up/down to reorder · notes save to watchlist.json",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=900, justify="left").pack(anchor="w", pady=(6, 0))
+        self._refresh_watchlist_ui()
 
         # ── PREDICTION RESULT BOX ────────────────────────────────────
         _, pred_card = _make_card(f, title=None, border_color=ACCENT,
@@ -4388,6 +4654,7 @@ class StockPredictorApp(tk.Tk):
         self._update_dash_live_price()
         # Update screener live prices (rotates through tickers)
         self._update_screener_live_prices()
+        self._update_launch_rec_live_prices()
         self.after(1000, self._start_clock)
 
     def _start_live_prices(self):
@@ -4409,6 +4676,9 @@ class StockPredictorApp(tk.Tk):
                 dash_t = self._live_dash_ticker
                 if dash_t and dash_t not in tickers_to_poll:
                     tickers_to_poll.insert(0, dash_t)
+                for lt in getattr(self, "_launch_rec_tickers", []) or []:
+                    if lt and lt not in tickers_to_poll:
+                        tickers_to_poll.append(lt)
 
                 if not tickers_to_poll:
                     time.sleep(1)
@@ -4576,6 +4846,34 @@ class StockPredictorApp(tk.Tk):
         self._tape_time_label.config(
             text=f"{live_count}/{n} live  {dt.datetime.now().strftime('%H:%M:%S')}",
             fg=ACCENT if live_count == n else DIM)
+
+    def _update_launch_rec_live_prices(self):
+        """Update Recommended picks table Live $ / Day % from _live_prices (1 Hz)."""
+        tree = getattr(self, "_launch_rec_tree", None)
+        if not tree:
+            return
+        children = tree.get_children()
+        if not children:
+            return
+        # columns: rank, ticker, combined, signal, w12, action, tac, live, day
+        for iid in children:
+            vals = list(tree.item(iid, "values"))
+            if len(vals) < 9:
+                continue
+            ticker = str(vals[1]).strip().upper()
+            if not ticker:
+                continue
+            data = self._live_prices.get(ticker)
+            if data is None:
+                continue
+            new_price, day_pct, _ts = data
+            new_live = f"${new_price:,.2f}"
+            day_sign = "+" if day_pct >= 0 else ""
+            new_day = f"{day_sign}{day_pct:.2f}%"
+            if str(vals[7]) != new_live or str(vals[8]) != new_day:
+                vals[7] = new_live
+                vals[8] = new_day
+                tree.item(iid, values=vals)
 
     # ── Buy & Sell Targets paint ────────────────────────────────────────
     def _paint_buy_sell_targets(self, targets: buy_sell_targets.BuySellTargets):
@@ -4833,14 +5131,18 @@ class StockPredictorApp(tk.Tk):
             text="Loading recommendations… (scans a random subset of the index universe; first run may take a few minutes)",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=1100, justify="left")
         self._launch_rec_status.pack(anchor="w")
-        _lcols = ("rank", "ticker", "combined", "signal", "w12", "action", "tac")
+        _lcols = ("rank", "ticker", "combined", "signal", "w12", "action", "tac", "live", "day")
         self._launch_rec_tree = ttk.Treeview(
             rec_card, columns=_lcols, show="headings", height=10)
         _lhead = {
             "rank": "#", "ticker": "Ticker", "combined": "Combined",
             "signal": "Signal", "w12": "~1–2w batch", "action": "Suggested action", "tac": "Tac",
+            "live": "Live $", "day": "Day %",
         }
-        _lw = {"rank": 36, "ticker": 72, "combined": 78, "signal": 100, "w12": 200, "action": 220, "tac": 48}
+        _lw = {
+            "rank": 36, "ticker": 68, "combined": 72, "signal": 96, "w12": 180,
+            "action": 200, "tac": 44, "live": 78, "day": 62,
+        }
         for c in _lcols:
             self._launch_rec_tree.heading(c, text=_lhead[c])
             self._launch_rec_tree.column(c, width=_lw[c], anchor="w")
@@ -4989,6 +5291,21 @@ class StockPredictorApp(tk.Tk):
                 command=self._on_screener_sort_or_filter_change)
         self._screener_tac_btn["menu"] = self._screener_tac_menu
         self._screener_tac_btn.pack(side="left", padx=2)
+
+        # TAC score sort: optional ordering by tactical score
+        tk.Label(ctrl_opts, text="TAC sort:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 4))
+        self._screener_tac_sort_var = tk.StringVar(value="No filter")
+        self._screener_tac_sort_btn = tk.Menubutton(
+            ctrl_opts, textvariable=self._screener_tac_sort_var,
+            font=FONT_SM, bg=BG_SECTION, fg=FG, relief="flat",
+            padx=8, pady=2, cursor="hand2")
+        self._screener_tac_sort_menu = tk.Menu(self._screener_tac_sort_btn, tearoff=0)
+        for opt in ("No filter", "Highest to lowest", "Lowest to highest"):
+            self._screener_tac_sort_menu.add_radiobutton(
+                label=opt, variable=self._screener_tac_sort_var, value=opt,
+                command=self._on_screener_sort_or_filter_change)
+        self._screener_tac_sort_btn["menu"] = self._screener_tac_sort_menu
+        self._screener_tac_sort_btn.pack(side="left", padx=2)
 
         # Second row of filters (below Fair value): overflow filters go here so they wrap below instead of off-screen
         ctrl_opts2 = tk.Frame(ctrl, bg=BG_CARD)
@@ -5718,7 +6035,7 @@ class StockPredictorApp(tk.Tk):
                             pass
                 except (concurrent.futures.TimeoutError, TimeoutError):
                     logger.warning("Launch recommendations: batch timeout, using partial results")
-            results.sort(key=lambda x: -_launch_pick_score(x))
+            results.sort(key=lambda x: (-(getattr(x, "tactical_score", 0) or 0), -_launch_pick_score(x)))
             top = results[:LAUNCH_REC_TOP_N]
             self.after(0, lambda: self._paint_launch_recommendations(top, gen))
         except Exception as exc:
@@ -5740,9 +6057,26 @@ class StockPredictorApp(tk.Tk):
         st = getattr(self, "_launch_rec_status", None)
         if st:
             st.config(
-                text=f"Top {len(rows)} from {LAUNCH_REC_POOL_SIZE}-ticker sample  |  Updated {ts}  |  Not financial advice.",
+                text=(
+                    f"Top {len(rows)} from {LAUNCH_REC_POOL_SIZE}-ticker sample  |  Updated {ts}  |  "
+                    f"Live $ / Day % refresh with the app’s live feed (~2s). * = scan price until first live tick.  "
+                    f"Not financial advice."
+                ),
                 fg=DIM)
+        self._launch_rec_tickers = [getattr(x, "ticker", "") for x in rows if getattr(x, "ticker", "")]
         for i, r in enumerate(rows, 1):
+            t = getattr(r, "ticker", "") or ""
+            live_str = "—"
+            day_str = "—"
+            lp = self._live_prices.get(t)
+            if lp:
+                price, pct, _ts = lp
+                live_str = f"${price:,.2f}"
+                ds = "+" if pct >= 0 else ""
+                day_str = f"{ds}{pct:.2f}%"
+            elif getattr(r, "last_price", None) is not None and float(r.last_price) > 0:
+                live_str = f"${float(r.last_price):,.2f}*"
+                day_str = "—"
             tree.insert("", "end", values=(
                 i,
                 r.ticker,
@@ -5751,6 +6085,8 @@ class StockPredictorApp(tk.Tk):
                 batch_strategy_for_screener_row(r),
                 _recommended_action_for_pick(r),
                 f"{getattr(r, 'tactical_score', 0):.0f}",
+                live_str,
+                day_str,
             ))
         if self._launch_rec_after_id:
             try:
@@ -6003,6 +6339,16 @@ class StockPredictorApp(tk.Tk):
             return sorted(results, key=lambda r: (_SG.get(r.signal, 2), r.trade_frequency_adv, -r.combined_score))
         return sorted(results, key=lambda r: (_SG.get(r.signal, 2), -r.trade_frequency_adv, -r.combined_score))
 
+    def _sort_screener_by_tac_rating(self, results: list) -> list:
+        """Sort by TAC score when user selects TAC sort mode."""
+        mode = (getattr(self, "_screener_tac_sort_var", None) or tk.StringVar(value="No filter")).get()
+        mode = (mode or "No filter").strip()
+        if mode == "Highest to lowest":
+            return sorted(results, key=lambda r: (-(getattr(r, "tactical_score", 0) or 0), -r.combined_score))
+        if mode == "Lowest to highest":
+            return sorted(results, key=lambda r: ((getattr(r, "tactical_score", 0) or 0), -r.combined_score))
+        return list(results)
+
     def _on_volume_sort_change(self):
         """User changed volume sort dropdown; re-sort and redraw table."""
         self._apply_screener_show_limit()
@@ -6049,6 +6395,7 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
         vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
+        filtered = self._sort_screener_by_tac_rating(filtered)
         self._populate_screener_table(filtered[:show_limit])
 
     def _finalize_screener(self, results: list, failed: list, total: int, elapsed: float):
@@ -6103,6 +6450,7 @@ class StockPredictorApp(tk.Tk):
         filtered = _filter_screener_results_by_performance(filtered, perf or "No filter", tf or "Today")
         vol_trend = (getattr(self, "_screener_volume_trend_var", None) or tk.StringVar(value="No filter")).get()
         filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend or "No filter")
+        filtered = self._sort_screener_by_tac_rating(filtered)
         results_to_show = filtered[:show_limit]
         self._populate_screener_table(results_to_show)
 
@@ -6120,6 +6468,11 @@ class StockPredictorApp(tk.Tk):
                      "Highest to lowest": "RANKED BY VOLUME (highest first), THEN COMBINED SCORE",
                      "Tactical score (high first)": "RANKED BY TACTICAL SCORE (RVOL/ATR/liquidity), THEN COMBINED SCORE"}.get(
                          vol_mode, "RANKED BY COMBINED SCORE ONLY")
+        tac_sort_mode = (getattr(self, "_screener_tac_sort_var", None) or tk.StringVar(value="No filter")).get().strip()
+        if tac_sort_mode == "Highest to lowest":
+            rank_desc += " + FINAL SORT: TAC RATING (highest first)"
+        elif tac_sort_mode == "Lowest to highest":
+            rank_desc += " + FINAL SORT: TAC RATING (lowest first)"
         filter_name = (self._screener_filter_var.get() or "None").strip()
         lines = [
             "=" * 75,
