@@ -1936,6 +1936,8 @@ def _composite_signal(
 
 _valuation_cache: Dict[str, Tuple[Any, float]] = {}
 _VALUATION_CACHE_TTL = 300.0
+# Latest composite_verdict per ticker (watchlist LT "Limited" uses this; DATA LIMITED is not cached in _valuation_cache)
+_valuation_verdict_snapshot: Dict[str, str] = {}
 
 
 def screen_single_stock(ticker: str, progress_callback=None) -> Optional[ScreenerResult]:
@@ -2005,15 +2007,28 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             cache_key = ticker.strip().upper()
             now_v = time.time()
             cached = _valuation_cache.get(cache_key)
+            val_result = None
             if cached and (now_v - cached[1]) < _VALUATION_CACHE_TTL:
                 val_result = cached[0]
-            else:
+            if val_result is None:
                 try:
-                    val_result = run_valuation(ticker, info)
-                    _valuation_cache[cache_key] = (val_result, now_v)
+                    val_result = run_valuation(
+                        ticker, info,
+                        current_price_override=float(last_price),
+                    )
+                    _vver = getattr(val_result, "composite_verdict", "") or ""
+                    if val_result is not None and _vver not in (
+                        "DATA LIMITED",
+                        "INSUFFICIENT DATA",
+                    ):
+                        _valuation_cache[cache_key] = (val_result, now_v)
                 except Exception as val_exc:
                     logger.debug("Screener valuation skip %s: %s", ticker, val_exc)
                     val_result = None
+            if val_result is not None:
+                _valuation_verdict_snapshot[cache_key] = val_result.composite_verdict
+            else:
+                _valuation_verdict_snapshot.pop(cache_key, None)
             if val_result and val_result.composite_fair_value is not None:
                 fair_value = val_result.composite_fair_value
                 curr = val_result.current_price
@@ -3941,6 +3956,14 @@ class StockPredictorApp(tk.Tk):
 
     def _watchlist_row_values(self, row: dict) -> Tuple[str, ...]:
         """Build Treeview values tuple for one watchlist row (live $ from _live_prices)."""
+        def _pricing_suffix(label: Any) -> str:
+            v = (str(label or "")).strip().lower()
+            if not v:
+                return ""
+            if v in ("underpriced", "overpriced", "accurately priced"):
+                return f" ({v.title()})"
+            return ""
+
         t = row.get("ticker", "") or ""
         name = row.get("display_name") or t
         ns = str(name)
@@ -3950,22 +3973,6 @@ class StockPredictorApp(tk.Tk):
         lp = self._live_prices.get(t)
         if lp:
             live = f"${lp[0]:,.2f}"
-        live_price = None
-        try:
-            if lp:
-                live_price = float(lp[0])
-        except (TypeError, ValueError):
-            live_price = None
-
-        def _fv_label(fv_num: Optional[float]) -> str:
-            if live_price is None or fv_num is None or fv_num <= 0:
-                return ""
-            # Keep labels intuitive and stable: +/-10% band is "fair value".
-            if live_price < fv_num * 0.90:
-                return " (underpriced)"
-            if live_price > fv_num * 1.10:
-                return " (overpriced)"
-            return " (fair value)"
         if "div_yield_pct" in row:
             try:
                 div_s = f"{float(row['div_yield_pct']):.2f}%"
@@ -3978,8 +3985,7 @@ class StockPredictorApp(tk.Tk):
             st_s = "—"
         else:
             try:
-                st_f = float(st_v)
-                st_s = f"${st_f:,.2f}{_fv_label(st_f)}"
+                st_s = f"${float(st_v):,.2f}{_pricing_suffix(row.get('st_pricing'))}"
             except (TypeError, ValueError):
                 st_s = "—"
         if row.get("lt_limited"):
@@ -3990,8 +3996,7 @@ class StockPredictorApp(tk.Tk):
                 lt_s = "—"
             else:
                 try:
-                    lt_f = float(lt_v)
-                    lt_s = f"${lt_f:,.2f}{_fv_label(lt_f)}"
+                    lt_s = f"${float(lt_v):,.2f}{_pricing_suffix(row.get('lt_pricing'))}"
                 except (TypeError, ValueError):
                     lt_s = "—"
         if "tac_score" in row:
@@ -4059,16 +4064,36 @@ class StockPredictorApp(tk.Tk):
             if (row.get("ticker") or "").strip().upper() != tt:
                 continue
             if r is not None:
+                st_pr = ""
+                st_verdict = (getattr(r, "short_term_verdict", "") or "").strip()
+                if st_verdict == "Below short-term average":
+                    st_pr = "underpriced"
+                elif st_verdict == "Above short-term average":
+                    st_pr = "overpriced"
+                elif st_verdict == "Near short-term average":
+                    st_pr = "accurately priced"
+                lt_pr = ""
+                lt_verdict = (getattr(r, "valuation_verdict", "") or "").strip()
+                if lt_verdict == "Undervalued":
+                    lt_pr = "underpriced"
+                elif lt_verdict == "Overvalued":
+                    lt_pr = "overpriced"
+                elif lt_verdict == "Fair":
+                    lt_pr = "accurately priced"
                 row["display_name"] = ((r.company_name or tt or "").strip() or tt)
                 row["div_yield_pct"] = float(r.dividend_yield or 0.0)
                 row["st_fv"] = r.short_term_fv
                 row["lt_fv"] = r.fair_value
+                row["st_pricing"] = st_pr
+                row["lt_pricing"] = lt_pr
                 row["tac_score"] = float(r.tactical_score or 0.0)
                 row["tac_tier"] = str(r.tactical_tier or "—")
                 lt_limited = False
                 try:
-                    cached = _valuation_cache.get(tt)
-                    if cached and getattr(cached[0], "composite_verdict", "") == "DATA LIMITED":
+                    if _valuation_verdict_snapshot.get(tt) in (
+                        "DATA LIMITED",
+                        "INSUFFICIENT DATA",
+                    ):
                         lt_limited = True
                 except Exception:
                     pass
@@ -8211,6 +8236,11 @@ class StockPredictorApp(tk.Tk):
                 price_override = float(self._last_dash_price)
             result = run_valuation(self._ticker, company_info=info, current_price_override=price_override)
             self._valuation_result = result
+            if result is not None:
+                _valuation_verdict_snapshot[self._ticker.strip().upper()] = result.composite_verdict
+                _dv = getattr(result, "composite_verdict", "") or ""
+                if _dv not in ("DATA LIMITED", "INSUFFICIENT DATA"):
+                    _valuation_cache[self._ticker.strip().upper()] = (result, time.time())
             self.after(0, lambda r=result: self._draw_valuation(r))
         except Exception as exc:
             logger.warning("Valuation refresh failed: %s", exc)

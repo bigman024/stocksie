@@ -27,6 +27,7 @@ Verdict thresholds:
 """
 
 import logging
+import math
 import time as _time
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any
@@ -34,6 +35,117 @@ import numpy as np
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
+
+# Yahoo sometimes returns 0 or empty strings for missing fields — don't clobber good caller data.
+_SKIP_YAHOO_ZERO_NUMERIC_KEYS = frozenset({
+    "trailingEps", "forwardEps", "epsTrailingTwelveMonths", "bookValue",
+    "freeCashflow", "marketCap", "sharesOutstanding", "floatShares",
+    "operatingCashflow", "totalCashFromOperatingActivities",
+})
+
+
+def _info_scalar_meaningful(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return False
+    if isinstance(value, str) and not str(value).strip():
+        return False
+    if isinstance(value, (dict, list)) and len(value) == 0:
+        return False
+    return True
+
+
+def _merge_info_layer(base: Dict[str, Any], layer: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge one Yahoo/fast_info layer into base; only copy meaningful values."""
+    if not layer:
+        return base
+    for k, v in layer.items():
+        if not _info_scalar_meaningful(v):
+            continue
+        if k in _SKIP_YAHOO_ZERO_NUMERIC_KEYS:
+            try:
+                if float(v) == 0.0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        old = base.get(k)
+        if k in _SKIP_YAHOO_ZERO_NUMERIC_KEYS and old not in (None, "", 0, 0.0):
+            try:
+                if float(old) != 0.0 and float(v) == 0.0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        if k == "sector":
+            v_up = str(v).strip().upper()
+            old_up = str(old).strip().upper() if old is not None else ""
+            if v_up in ("N/A", "NONE", "") and old_up and old_up not in ("N/A", "NONE"):
+                continue
+        base[k] = v
+    return base
+
+
+def _build_merged_info(
+    company_info: Optional[Dict[str, Any]],
+    raw_info: Dict[str, Any],
+    fast_layer: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Start from main.py company_info, then fast_info, then full Yahoo info.
+    Later layers only overwrite with non-empty / non-degenerate values.
+    """
+    out: Dict[str, Any] = dict(company_info or {})
+    _merge_info_layer(out, fast_layer)
+    _merge_info_layer(out, raw_info or {})
+    return out
+
+
+def _fast_info_layer(stock: yf.Ticker) -> Dict[str, Any]:
+    """Normalize yfinance fast_info into keys run_valuation already understands."""
+    layer: Dict[str, Any] = {}
+    try:
+        fi = getattr(stock, "fast_info", None)
+        if fi is None:
+            return layer
+        if callable(fi):
+            fi = fi()
+        if not isinstance(fi, dict):
+            return layer
+        layer.update(fi)
+        # Map common fast_info names → Yahoo `info`-style keys
+        if fi.get("last_price") is not None:
+            layer.setdefault("currentPrice", fi["last_price"])
+            layer.setdefault("regularMarketPrice", fi["last_price"])
+        pc = fi.get("previous_close") or fi.get("regular_market_previous_close")
+        if pc is not None:
+            layer.setdefault("previousClose", pc)
+        sh = fi.get("shares")
+        if sh is not None and _info_scalar_meaningful(sh):
+            layer.setdefault("sharesOutstanding", sh)
+        mc = fi.get("market_cap")
+        if mc is not None and _info_scalar_meaningful(mc):
+            layer.setdefault("marketCap", mc)
+    except Exception as e:
+        logger.debug("fast_info for %s: %s", getattr(stock, "ticker", "?"), e)
+    return layer
+
+
+def _sanitize_eps_for_price(eps: float, current_price: float) -> float:
+    """Drop absurd derived EPS (wrong units / bad shares) before running P/E, PEG, Graham."""
+    try:
+        e = float(eps)
+    except (TypeError, ValueError):
+        return 0.0
+    if e <= 0 or not current_price or current_price <= 0:
+        return 0.0 if e <= 0 else e
+    pe = current_price / e
+    if pe < 0.25 or pe > 600:
+        logger.debug("EPS sanity: implied P/E %.2f for eps=%s price=%s — treating as unusable", pe, e, current_price)
+        return 0.0
+    if e > current_price * 2.5:
+        logger.debug("EPS sanity: eps > 2.5x price — treating as unusable")
+        return 0.0
+    return e
 
 # ── Sector average P/E benchmarks (approximate market norms) ─────────
 SECTOR_PE_AVERAGES = {
@@ -505,9 +617,9 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
             logger.debug("Yahoo info failed for %s (attempt %s): %s", ticker, attempt + 1, e)
             if attempt == 0:
                 _time.sleep(2.0)
-    # Merge passed company_info so we have sector/name even when Yahoo info is empty (e.g. 401)
-    info = dict(company_info or {})
-    info.update(raw_info)
+    fast_layer = _fast_info_layer(stock)
+    # company_info first; fast_info fills gaps when full `info` is empty/rate-limited; raw_info wins when good
+    info = _build_merged_info(company_info, raw_info, fast_layer)
     # Normalize main.py keys to Yahoo-style so valuation sees them
     if info.get("dividend_yield") is not None and "dividendYield" not in info:
         info["dividendYield"] = info["dividend_yield"]
@@ -521,24 +633,35 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
 
     name = info.get("shortName") or info.get("name", ticker)
     sector = info.get("sector", "N/A")
-    current_price = (info.get("currentPrice")
-                     or info.get("regularMarketPrice")
-                     or info.get("previousClose", 0.0))
+    def _coerce_price(v: Any) -> float:
+        try:
+            if v is None:
+                return 0.0
+            x = float(v)
+            return x if x > 0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    current_price = (
+        _coerce_price(info.get("currentPrice"))
+        or _coerce_price(info.get("regularMarketPrice"))
+        or _coerce_price(info.get("previousClose"))
+    )
+
+    if not current_price and current_price_override is not None:
+        current_price = _coerce_price(current_price_override)
 
     if not current_price:
-        # Fallback 1: use price passed by caller (e.g. dashboard already has price_df)
-        if current_price_override is not None and current_price_override > 0:
-            current_price = float(current_price_override)
-        else:
-            # Fallback 2: get from history (often works when info is blocked)
-            for period in ("5d", "1mo", "3mo", "1y"):
-                try:
-                    hist = stock.history(period=period)
-                    if not hist.empty and "Close" in hist.columns:
-                        current_price = float(hist["Close"].iloc[-1])
+        # History often works when `info` / fast_info are blocked (401 / rate limit)
+        for period in ("5d", "1mo", "3mo", "1y"):
+            try:
+                hist = stock.history(period=period)
+                if not hist.empty and "Close" in hist.columns:
+                    current_price = _coerce_price(hist["Close"].iloc[-1])
+                    if current_price:
                         break
-                except Exception:
-                    continue
+            except Exception:
+                continue
     if not current_price:
         logger.warning("Could not get price for %s", ticker)
         return ValuationResult(
@@ -564,7 +687,11 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         eps = info.get("trailingEps") or info.get("epsTrailingTwelveMonths", 0.0) or 0.0
         # Try income statement DataFrames with multiple possible column names (yfinance version variance)
         ni_cols = ("Net Income", "Net Income Common Stockholders", "NetIncome")
-        for attr in ("financials", "income_stmt"):
+        _income_attrs = (
+            "income_stmt", "financials", "quarterly_income_stmt",
+            "quarterly_financials", "ttm_income_stmt",
+        )
+        for attr in _income_attrs:
             if eps and eps != 0:
                 break
             try:
@@ -605,6 +732,7 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                     eps = float(fe)
             except (TypeError, ValueError):
                 pass
+        eps = _sanitize_eps_for_price(float(eps or 0), float(current_price))
         result.eps = eps
 
         # EPS growth: use 5-year expected or fall back to historical
@@ -648,17 +776,21 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         fcf = info.get("freeCashflow", 0.0) or 0.0
         fcf_cols = ("Free Cash Flow", "FreeCashFlow")
         if (not fcf or fcf == 0) and shares > 0:
-            try:
-                cf = getattr(stock, "cashflow", None)
-                if cf is not None and not cf.empty:
+            for cf_attr in ("cashflow", "quarterly_cashflow"):
+                try:
+                    cf = getattr(stock, cf_attr, None)
+                    if cf is None or cf.empty:
+                        continue
                     for col in fcf_cols:
                         if col in cf.columns:
                             fcf_series = cf[col].dropna()
                             if len(fcf_series) > 0:
                                 fcf = float(fcf_series.iloc[0])
                                 break
-            except Exception:
-                pass
+                    if fcf and fcf > 0:
+                        break
+                except Exception:
+                    pass
         # FCF proxies when Yahoo line-item FCF is missing (still conservative)
         if (not fcf or fcf <= 0) and shares > 0:
             ocf_info = info.get("operatingCashflow") or info.get("totalCashFromOperatingActivities")
@@ -669,7 +801,11 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
                 pass
         if (not fcf or fcf <= 0) and shares > 0:
             try:
-                cf = getattr(stock, "cashflow", None)
+                cf = None
+                for cf_attr in ("cashflow", "quarterly_cashflow"):
+                    cf = getattr(stock, cf_attr, None)
+                    if cf is not None and not cf.empty:
+                        break
                 if cf is not None and not cf.empty:
                     ocf_row = None
                     capex_row = None
