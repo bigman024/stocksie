@@ -205,13 +205,20 @@ class DataFetcher:
         yahoo_ex = (info.get("exchange") or "").strip().upper()
         exchange_map = {"NMS": "NASDAQ", "NGM": "NASDAQ", "NCM": "NASDAQ", "NYQ": "NYSE", "NYS": "NYSE", "PCX": "NYSEARCA"}
         exchange = exchange_map.get(yahoo_ex, "NASDAQ")
+        summary = (info.get("longBusinessSummary") or info.get("description") or "").strip()
+        qt = (info.get("quoteType") or "").strip()
         out = {
             "name": info.get("shortName", ticker),
+            "long_name": (info.get("longName") or info.get("shortName") or ticker or "").strip(),
             "sector": info.get("sector", "N/A"),
             "industry": info.get("industry", "N/A"),
             "market_cap": info.get("marketCap", 0),
             "dividend_yield": dy,
             "exchange": exchange,
+            "long_business_summary": summary,
+            "quote_type": qt,
+            "website": (info.get("website") or "").strip(),
+            "category": (info.get("category") or "").strip(),
         }
         if key:
             self._company_info_cache[key] = (out, now)
@@ -3798,6 +3805,31 @@ def generate_analysis_narrative(
     return "\n".join(lines)
 
 
+def _set_readonly_scrolledtext(widget: Any, text: str) -> None:
+    """Replace contents of a ScrolledText while keeping it read-only for the user."""
+    if widget is None:
+        return
+    try:
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text or "")
+        widget.configure(state="disabled")
+    except Exception:
+        pass
+
+
+_COMPANY_OVERVIEW_QUOTE_TYPE_LABELS = {
+    "EQUITY": "Stock (equity)",
+    "ETF": "ETF / exchange-traded fund",
+    "MUTUALFUND": "Mutual fund",
+    "INDEX": "Index",
+    "CURRENCY": "Currency / FX",
+    "CRYPTOCURRENCY": "Cryptocurrency",
+    "OPTION": "Option",
+    "FUTURE": "Future",
+}
+
+
 class StockPredictorApp(tk.Tk):
 
     def __init__(self):
@@ -4597,6 +4629,28 @@ class StockPredictorApp(tk.Tk):
                                       font=FONT, bg=BG_CARD, fg=DIM,
                                       wraplength=900, justify="left")
         self._pred_detail.pack(anchor="w")
+
+        # ── Company / asset overview (Yahoo business summary) ─────────
+        _, overview_card = _make_card(
+            f, title="Company & asset overview",
+            border_color="#2563eb", padx=16, pady=12,
+            margin_x=16, margin_y=(2, 4))
+        self._company_overview_sub = tk.Label(
+            overview_card,
+            text="Run Search & Analyze to load a short profile of what this company or fund does.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=920, justify="left")
+        self._company_overview_sub.pack(anchor="w", pady=(0, 6))
+        self._company_overview_text = scrolledtext.ScrolledText(
+            overview_card, font=FONT_SM, bg=BG_SECTION, fg=FG, height=9,
+            relief="flat", wrap="word", highlightthickness=1,
+            highlightbackground=BG_CARD_BORDER, insertbackground=FG)
+        self._company_overview_text.pack(fill="both", expand=True)
+        self._company_overview_text.configure(state="disabled")
+        tk.Label(
+            overview_card,
+            text="Source: Yahoo Finance profile data. Not investment advice.",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=900, justify="left",
+        ).pack(anchor="w", pady=(8, 0))
 
         # ── FAIR VALUE TRACKER ─────────────────────────────────────────
         _, fv_card = _make_card(f, title="Fair Value Tracker",
@@ -7306,7 +7360,16 @@ class StockPredictorApp(tk.Tk):
                 try:
                     info = fut_info.result(timeout=30)
                 except Exception:
-                    info = {"name": ticker, "sector": "N/A", "industry": "N/A"}
+                    info = {
+                        "name": ticker,
+                        "long_name": ticker,
+                        "sector": "N/A",
+                        "industry": "N/A",
+                        "long_business_summary": "",
+                        "quote_type": "",
+                        "website": "",
+                        "category": "",
+                    }
                 try:
                     insider_df = fut_insider.result(timeout=45)
                 except Exception:
@@ -7391,6 +7454,37 @@ class StockPredictorApp(tk.Tk):
             f"Last Close: ${last_price:,.2f}  |  Horizon: {horizon} days  |  "
             f"Best Model: {best_name} (F1={results[best_name].f1:.3f})\n"
             f"Insider Alerts: {len(flags)}  |  Data: {len(price_df)} days  |  Features: {feature_df.shape[1]}"))
+
+        # ── Company & asset overview (Yahoo longBusinessSummary, etc.) ─
+        qt_raw = (info.get("quote_type") or "").strip().upper()
+        qt_disp = _COMPANY_OVERVIEW_QUOTE_TYPE_LABELS.get(
+            qt_raw, (info.get("quote_type") or "").strip() or "Security"
+        )
+        display_name = (info.get("long_name") or info.get("name") or ticker).strip()
+        web = (info.get("website") or "").strip()
+        sub_line = f"{display_name}  ·  Type: {qt_disp}"
+        if web:
+            sub_line += f"  ·  Website: {web}"
+        if getattr(self, "_company_overview_sub", None):
+            self._company_overview_sub.config(text=sub_line, fg=FG)
+        summary = (info.get("long_business_summary") or "").strip()
+        category = (info.get("category") or "").strip()
+        if not summary:
+            if category:
+                summary = (
+                    f"Fund / category: {category}\n\n"
+                    "Yahoo Finance did not return a full written description for this symbol. "
+                    "Use the fund factsheet or issuer site for objectives and holdings."
+                )
+            else:
+                summary = (
+                    "No business summary is available from Yahoo Finance for this symbol right now "
+                    "(rate limits, thin coverage, or non-standard listings). For stocks, check the "
+                    "company’s investor relations or SEC filings; for ETFs/funds, see the prospectus "
+                    "or fund overview on the issuer’s website."
+                )
+        if getattr(self, "_company_overview_text", None):
+            _set_readonly_scrolledtext(self._company_overview_text, summary)
 
         # ── Fair Value Tracker (on Dashboard) ────────────────────────
         # Use valuation result; if missing/invalid, use screener's fair value when user clicked from screener
