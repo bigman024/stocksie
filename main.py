@@ -151,6 +151,165 @@ def _app_cache_dir() -> str:
     return d
 
 
+_GOOGLE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+def _extract_description_from_ld_json(html: str) -> str:
+    """Best-effort: pull longest description from JSON-LD blocks (Google Finance / search)."""
+    best = ""
+    for m in re.finditer(r'<script type="application/ld\+json"[^>]*>([\s\S]*?)</script>', html, re.IGNORECASE):
+        raw = m.group(1).strip()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        candidates: List[dict] = []
+
+        def _collect(obj: Any) -> None:
+            if isinstance(obj, dict):
+                candidates.append(obj)
+                g = obj.get("@graph")
+                if isinstance(g, list):
+                    for x in g:
+                        if isinstance(x, dict):
+                            candidates.append(x)
+            elif isinstance(obj, list):
+                for x in obj:
+                    if isinstance(x, dict):
+                        candidates.append(x)
+
+        _collect(data)
+        for d in candidates:
+            desc = d.get("description")
+            if isinstance(desc, str) and len(desc) > len(best):
+                best = desc
+    return best.strip()
+
+
+def _try_google_finance_about(ticker: str, exchange: str) -> str:
+    """Fetch Google Finance quote page and extract company description from embedded JSON-LD."""
+    t = (ticker or "").strip().upper()
+    ex = (exchange or "NASDAQ").strip().upper().replace(" ", "")
+    if not t:
+        return ""
+    headers = {"User-Agent": _GOOGLE_UA, "Accept-Language": "en-US,en;q=0.9"}
+    for ex_try in (ex, "NASDAQ", "NYSE", "NYSEARCA", "OTCMKTS"):
+        url = f"https://www.google.com/finance/quote/{quote_plus(t)}:{quote_plus(ex_try)}"
+        try:
+            r = requests.get(url, timeout=14, headers=headers)
+            if r.status_code != 200:
+                continue
+            text = _extract_description_from_ld_json(r.text)
+            if len(text) >= 60:
+                return text[:4000]
+            # Some GF pages embed summary in inline JSON
+            m = re.search(
+                r'"about"\s*:\s*\{[^}]{0,800}?"summary"\s*:\s*"((?:[^"\\]|\\.){40,})"',
+                r.text,
+            )
+            if m:
+                frag = m.group(1).replace("\\n", " ").replace('\\"', '"')
+                frag = html_mod.unescape(frag)
+                if len(frag) >= 40:
+                    return frag[:4000]
+        except Exception as exc:
+            logger.debug("Google Finance page fetch failed %s %s: %s", t, ex_try, exc)
+    return ""
+
+
+def _try_google_search_company_blurb(display_name: str, ticker: str) -> str:
+    """Fallback: take a snippet from Google web results (no Custom Search API)."""
+    t = (ticker or "").strip().upper()
+    name = (display_name or t or "").strip()
+    if not name and not t:
+        return ""
+    q = quote_plus(f"{name} {t} company".strip())
+    url = f"https://www.google.com/search?q={q}&hl=en&num=5"
+    headers = {"User-Agent": _GOOGLE_UA, "Accept-Language": "en-US,en;q=0.9"}
+    try:
+        r = requests.get(url, timeout=14, headers=headers)
+        if r.status_code != 200:
+            return ""
+        html = r.text
+        # Common snippet containers (class names change; keep a few patterns)
+        snippets = re.findall(
+            r'<div[^>]*class="[^"]*(?:VwiC3b|MUxGbd[^"]*|yXK7lf)[^"]*"[^>]*>([^<]+)</div>',
+            html,
+        )
+        for raw in snippets:
+            s = html_mod.unescape(re.sub(r"<[^>]+>", "", raw)).strip()
+            s = re.sub(r"\s+", " ", s)
+            if len(s) < 90:
+                continue
+            if t and (t in s.upper() or name.split()[0].lower() in s.lower()):
+                return s[:2000]
+        for raw in snippets:
+            s = html_mod.unescape(re.sub(r"<[^>]+>", "", raw)).strip()
+            s = re.sub(r"\s+", " ", s)
+            if len(s) >= 120:
+                return s[:2000]
+    except Exception as exc:
+        logger.debug("Google web snippet failed for %s: %s", t, exc)
+    return ""
+
+
+def _try_google_business_summary(ticker: str, display_name: str, exchange: str) -> str:
+    """
+    When Yahoo omits longBusinessSummary, try Google Finance (JSON-LD) then Google web snippet.
+    Returns empty string if nothing usable.
+    """
+    g = _try_google_finance_about(ticker, exchange)
+    if len(g) >= 50:
+        return g
+    g2 = _try_google_search_company_blurb(display_name, ticker)
+    if len(g2) >= 50:
+        return g2
+    return g if len(g) >= 50 else ""
+
+
+def _try_google_news_rss_snippet_for_title(headline: str) -> str:
+    """Use Google News RSS search by headline to get a short description when Yahoo left summary blank."""
+    h = (headline or "").strip()
+    if len(h) < 12:
+        return ""
+    q = quote_plus(h[:120])
+    url = f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
+    try:
+        resp = requests.get(url, timeout=7, headers={"User-Agent": _GOOGLE_UA})
+        if resp.status_code != 200:
+            return ""
+        root = ET.fromstring(resp.content)
+        for item in root.findall(".//item")[:4]:
+            desc = item.findtext("description", "") or ""
+            desc_clean = re.sub(r"<[^>]+>", "", str(desc))
+            desc_clean = html_mod.unescape(desc_clean).strip()
+            if len(desc_clean) >= 40:
+                return desc_clean[:600]
+    except Exception as exc:
+        logger.debug("Google News RSS headline lookup failed: %s", exc)
+    return ""
+
+
+def _fill_empty_news_summaries_from_google(news_items: List[dict], max_lookups: int = 4) -> None:
+    """Attach snippet text from Google News RSS when a story had no summary (often Yahoo)."""
+    n_done = 0
+    for n in news_items:
+        if n_done >= max_lookups:
+            break
+        if (n.get("summary") or "").strip():
+            continue
+        title = (n.get("title") or "").strip()
+        if not title:
+            continue
+        sn = _try_google_news_rss_snippet_for_title(title)
+        if sn:
+            n["summary"] = sn
+            n_done += 1
+
+
 class DataFetcher:
     """Single entry point for stock data, company info (cached), insider data, and news. Reuse one instance for shared cache."""
     def __init__(
@@ -285,11 +444,36 @@ class DataFetcher:
         if key:
             entry = self._company_info_cache.get(key)
             if entry is not None and (now - entry[1]) < self._company_info_ttl:
-                return entry[0].copy()
+                out_m = entry[0].copy()
+                if len((out_m.get("long_business_summary") or "").strip()) < 50:
+                    alt = _try_google_business_summary(
+                        key,
+                        str(out_m.get("long_name") or out_m.get("name") or key),
+                        str(out_m.get("exchange") or "NASDAQ"),
+                    )
+                    if alt:
+                        out_m["long_business_summary"] = alt
+                        out_m["business_summary_source"] = "google"
+                        self._company_info_cache[key] = (out_m, now)
+                        self._save_info_disk(key, out_m)
+                return out_m
             disk_info = self._try_load_info_disk(key)
             if disk_info is not None:
-                self._company_info_cache[key] = (disk_info, now)
-                return dict(disk_info)
+                out_disk = dict(disk_info)
+                self._company_info_cache[key] = (out_disk, now)
+                sm = (out_disk.get("long_business_summary") or "").strip()
+                if len(sm) < 50:
+                    alt = _try_google_business_summary(
+                        key,
+                        str(out_disk.get("long_name") or out_disk.get("name") or key),
+                        str(out_disk.get("exchange") or "NASDAQ"),
+                    )
+                    if alt:
+                        out_disk["long_business_summary"] = alt
+                        out_disk["business_summary_source"] = "google"
+                        self._company_info_cache[key] = (out_disk, now)
+                        self._save_info_disk(key, out_disk)
+                return out_disk
         stock = yf.Ticker(ticker)
         info = stock.info or {}
         dy = info.get("dividendYield") or 0
@@ -305,16 +489,26 @@ class DataFetcher:
         exchange_map = {"NMS": "NASDAQ", "NGM": "NASDAQ", "NCM": "NASDAQ", "NYQ": "NYSE", "NYS": "NYSE", "PCX": "NYSEARCA"}
         exchange = exchange_map.get(yahoo_ex, "NASDAQ")
         summary = (info.get("longBusinessSummary") or info.get("description") or "").strip()
+        long_nm = (info.get("longName") or info.get("shortName") or ticker or "").strip()
+        summary_source = "yahoo" if len(summary) >= 50 else None
+        if len(summary) < 50 and key:
+            alt = _try_google_business_summary(key, long_nm, exchange)
+            if alt:
+                summary = alt
+                summary_source = "google"
+        if summary_source is None:
+            summary_source = "yahoo" if len(summary) >= 50 else "none"
         qt = (info.get("quoteType") or "").strip()
         out: Dict[str, Any] = {
             "name": info.get("shortName", ticker),
-            "long_name": (info.get("longName") or info.get("shortName") or ticker or "").strip(),
+            "long_name": long_nm,
             "sector": info.get("sector", "N/A"),
             "industry": info.get("industry", "N/A"),
             "market_cap": info.get("marketCap", 0),
             "dividend_yield": dy,
             "exchange": exchange,
             "long_business_summary": summary,
+            "business_summary_source": summary_source,
             "quote_type": qt,
             "website": (info.get("website") or "").strip(),
             "category": (info.get("category") or "").strip(),
@@ -2832,6 +3026,8 @@ def fetch_news_impl(ticker: str, company_name: str = "") -> List[dict]:
         except Exception as exc:
             logger.debug("Finviz news fetch failed for %s: %s", ticker, exc)
 
+    _fill_empty_news_summaries_from_google(news_items)
+
     logger.info("Fetched %d news items for %s", len(news_items), ticker)
     return news_items[:20]  # Cap at 20 — enough for sentiment + overview
 
@@ -4229,9 +4425,14 @@ def _format_extended_company_overview(
 
     _hdr("WHAT THIS COMPANY OR ASSET DOES")
     summary = (info.get("long_business_summary") or "").strip()
+    src = (info.get("business_summary_source") or "").strip().lower()
     cat = (info.get("category") or "").strip()
     if summary:
         lines.append(summary)
+        if src == "google":
+            lines.append(
+                "(Description sourced from Google — Yahoo did not provide a long business summary.)"
+            )
     elif cat:
         lines.append(f"Fund / category: {cat}")
         lines.append(
@@ -4239,7 +4440,7 @@ def _format_extended_company_overview(
         )
     else:
         lines.append(
-            "No business summary from Yahoo for this symbol. Check investor relations, SEC filings, "
+            "No business summary from Yahoo or Google for this symbol. Check investor relations, SEC filings, "
             "or the fund issuer for what the asset is."
         )
 
