@@ -30,7 +30,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 # Headless (e.g. Render): no tkinter so API can import this module. Prefer try/except
 # so we work even when RENDER env is not set (e.g. Render may not set it at import time).
@@ -308,6 +308,1012 @@ def _fill_empty_news_summaries_from_google(news_items: List[dict], max_lookups: 
         if sn:
             n["summary"] = sn
             n_done += 1
+
+
+# ── Overview: Prediction Summary + Niche Summary (Google News RSS + optional DDG) ────────────────
+_TRUSTED_INTEL_HOST_FRAGMENTS = (
+    "reuters.com",
+    "bloomberg.com",
+    "wsj.com",
+    "barrons.com",
+    "marketwatch.com",
+    "morningstar.com",
+    "fool.com",
+    "seekingalpha.com",
+    "investopedia.com",
+    "benzinga.com",
+    "tipranks.com",
+    "nasdaq.com",
+    "ft.com",
+    "economist.com",
+    "forbes.com",
+    "cnbc.com",
+    "fortune.com",
+    "zacks.com",
+)
+
+
+def _intel_trust_rank(link: str) -> int:
+    h = (link or "").lower()
+    for i, frag in enumerate(_TRUSTED_INTEL_HOST_FRAGMENTS):
+        if frag in h:
+            return 100 - i
+    return 0
+
+
+def _parse_google_news_rss_intel(url: str, max_items: int = 8) -> List[dict]:
+    """Parse Google News RSS into the same news-item dict shape as fetch_news_impl."""
+    out: List[dict] = []
+    try:
+        resp = requests.get(url, timeout=8, headers={"User-Agent": _GOOGLE_UA})
+        if resp.status_code != 200:
+            return out
+        root = ET.fromstring(resp.content)
+        for item in root.findall(".//item")[:max_items]:
+            title = item.findtext("title", "") or ""
+            source = item.findtext("source", "Google News") or "Google News"
+            link = item.findtext("link", "") or ""
+            pub = item.findtext("pubDate", "") or ""
+            desc = item.findtext("description", "") or ""
+            desc_clean = re.sub(r"<[^>]+>", "", str(desc))
+            desc_clean = html_mod.unescape(desc_clean).strip()
+            if not title:
+                continue
+            out.append({
+                "title": html_mod.unescape(title),
+                "source": html_mod.unescape(source) if source else "Google News",
+                "link": link,
+                "published": pub,
+                "summary": desc_clean[:600] if desc_clean else "",
+            })
+    except Exception as exc:
+        logger.debug("RSS intel parse failed %s: %s", url[:80], exc)
+    return out
+
+
+def _sort_intel_by_trust(items: List[dict]) -> List[dict]:
+    return sorted(items, key=lambda x: _intel_trust_rank(x.get("link", "")), reverse=True)
+
+
+def _try_ddg_text(query: str, max_results: int = 4) -> List[dict]:
+    """Optional DuckDuckGo text results (pip install duckduckgo-search)."""
+    try:
+        from duckduckgo_search import DDGS  # type: ignore
+    except ImportError:
+        return []
+    try:
+        with DDGS() as ddgs:
+            rows = list(ddgs.text(query, max_results=max_results))
+        out: List[dict] = []
+        for r in rows:
+            t = (r.get("title") or "").strip()
+            b = (r.get("body") or "").strip()
+            u = (r.get("href") or "").strip()
+            if not t and not b:
+                continue
+            host = ""
+            if u:
+                try:
+                    host = urlparse(u).netloc.lower()
+                except Exception:
+                    pass
+            out.append({
+                "title": t,
+                "source": host or "Web",
+                "link": u,
+                "published": "",
+                "summary": b[:500],
+            })
+        return out
+    except Exception as exc:
+        logger.debug("DDG intel failed: %s", exc)
+        return []
+
+
+def fetch_overview_intel_rss(ticker: str, company_name: str = "") -> Dict[str, List[dict]]:
+    """
+    Headline intel for Overview 'Prediction Summary' and 'Niche Summary'.
+    Primary: Google News RSS search (aligned with the app's news pipeline).
+    Supplement: optional DuckDuckGo text results when RSS is thin (pip install duckduckgo-search).
+    """
+    t = (ticker or "").strip().upper()
+    nm = (company_name or t).strip()
+    short_nm = " ".join(nm.replace(",", "").split()[:4]) if nm else t
+
+    pred_queries = [
+        f"{t} stock analyst outlook forecast price target",
+        f"{short_nm} stock earnings guidance outlook",
+    ]
+    niche_queries = [
+        f"{short_nm} competitive advantage moat differentiation",
+        f"{short_nm} vs competitors strengths weaknesses market share",
+    ]
+
+    pred_items: List[dict] = []
+    niche_items: List[dict] = []
+    seen_p: set = set()
+    seen_n: set = set()
+
+    for q in pred_queries:
+        url = f"https://news.google.com/rss/search?q={quote_plus(q)}&hl=en-US&gl=US&ceid=US:en"
+        for it in _parse_google_news_rss_intel(url, max_items=6):
+            k = (it.get("title") or "").lower().strip()
+            if not k or k in seen_p:
+                continue
+            seen_p.add(k)
+            pred_items.append(it)
+        if len(pred_items) >= 10:
+            break
+
+    for q in niche_queries:
+        url = f"https://news.google.com/rss/search?q={quote_plus(q)}&hl=en-US&gl=US&ceid=US:en"
+        for it in _parse_google_news_rss_intel(url, max_items=6):
+            k = (it.get("title") or "").lower().strip()
+            if not k or k in seen_n:
+                continue
+            seen_n.add(k)
+            niche_items.append(it)
+        if len(niche_items) >= 10:
+            break
+
+    pred_items = _sort_intel_by_trust(pred_items)[:12]
+    niche_items = _sort_intel_by_trust(niche_items)[:12]
+
+    if len(pred_items) < 4:
+        for it in _try_ddg_text(f"{t} {short_nm} stock analyst rating outlook", max_results=4):
+            k = (it.get("title") or "").lower().strip()
+            if k and k not in seen_p:
+                seen_p.add(k)
+                pred_items.append(it)
+        pred_items = _sort_intel_by_trust(pred_items)[:12]
+
+    if len(niche_items) < 4:
+        for it in _try_ddg_text(
+            f"{short_nm} business model competitive advantage reviews", max_results=4
+        ):
+            k = (it.get("title") or "").lower().strip()
+            if k and k not in seen_n:
+                seen_n.add(k)
+                niche_items.append(it)
+        niche_items = _sort_intel_by_trust(niche_items)[:12]
+
+    return {"prediction": pred_items, "niche": niche_items}
+
+
+def _negative_niche_signal(text: str) -> bool:
+    """Heuristic: text suggests problems or failure rather than differentiation."""
+    low = (text or "").lower()
+    bad = (
+        "lawsuit", "lawsuits", "probe", "investigation", "downgrade", "layoff",
+        "layoffs", "decline", "loss ", "losses", "warning", "risk", "concern",
+        "fail", "weak", "weakness", "underperform", "scandal", "fraud", "bankruptcy",
+        "recall", "lay off",
+    )
+    return any(b in low for b in bad)
+
+
+def compose_niche_summary_text(
+    *,
+    ticker: str,
+    display_name: str,
+    info: Dict[str, Any],
+    intel_items: List[dict],
+    news_items: Optional[List[dict]] = None,
+) -> str:
+    """
+    In-depth narrative: differentiation, moat, competition, and where the story breaks down
+    (Yahoo + Google News RSS / optional DDG + main news feed samples).
+    """
+    lines: List[str] = []
+    news_items = list(news_items or [])
+    sec = (info.get("sector") or "N/A").strip()
+    ind = (info.get("industry") or "N/A").strip()
+    web = (info.get("website") or "").strip()
+    ex = (info.get("exchange") or "").strip()
+
+    lines.append("══════════════════════════════════════════════════════════════")
+    lines.append("  NICHE SUMMARY — differentiation, moat & competition")
+    lines.append(f"  {display_name} ({ticker})")
+    lines.append(
+        "  This section answers: What does the company claim it does, what do outsiders say about its edge "
+        "or lack of edge vs peers, and where might the narrative fail?"
+    )
+    lines.append("══════════════════════════════════════════════════════════════")
+    lines.append("")
+    lines.append("── Executive read ──")
+    lines.append(
+        f"{display_name} operates in {sec} / {ind}. The blocks below stack (1) Yahoo’s own description, "
+        f"(2) structural facts from profile fields, (3) a wide scan of headlines about moat, competitors, "
+        f"and risks, and (4) a sample of your main news feed for overlap. None of this replaces reading "
+        f"10-K/10-Q, earnings calls, or primary research."
+    )
+    lines.append("")
+
+    lines.append("── 1. Official story — what the company says it does (Yahoo) ──")
+    lines.append(f"Sector: {sec}  ·  Industry: {ind}")
+    if web:
+        lines.append(f"Investor / corporate site (field): {web}")
+    if ex:
+        lines.append(f"Exchange (field): {ex}")
+    y = (info.get("long_business_summary") or "").strip()
+    if y:
+        lines.append("")
+        lines.append("Long business summary (Yahoo, excerpt — full text may be longer on their site):")
+        cap = 2200
+        lines.append(y[:cap] + ("…" if len(y) > cap else ""))
+    else:
+        lines.append("")
+        lines.append(
+            f"No long business summary on file for {ticker}. For the official narrative, use SEC filings "
+            f"(10-K business description), the annual report PDF, and the issuer’s IR site."
+        )
+    lines.append("")
+
+    lines.append("── 1b. Holdings & investments (Yahoo / yfinance) ──")
+    lines.append(
+        "For funds/ETFs: top positions and sector weights when Yahoo exposes them. "
+        "For operating companies: balance-sheet lines that look like investments / marketable securities, "
+        "plus a few aggregate info fields. Data may be incomplete — always verify on issuer filings."
+    )
+    lines.extend(_format_holdings_snapshot_lines(info.get("holdings_snapshot")))
+    lines.append("")
+
+    lines.append("── 1c. Employee equity (grants / stock-based comp — Yahoo statements) ──")
+    lines.append(
+        "Scans income and cash-flow statements for lines like stock-based compensation. "
+        "That usually means equity-style pay to employees (RSUs, options, etc.); it does **not** alone prove "
+        "an ESPP or that the company **sold** shares to staff — confirm in 10-K / proxy."
+    )
+    lines.extend(_format_employee_equity_lines(info.get("employee_equity_snapshot"), info))
+    lines.append("")
+
+    lines.append("── 2. How to read “niche” and “moat” here ──")
+    lines.append(
+        "• Niche = what product, customer, or geography the business is trying to own vs generic peers.\n"
+        "• Economic moat = durable advantage (brand, scale, switching costs, regulation, network effects) "
+        "that shows up in margins or share over years — headlines rarely “prove” it; fundamentals do.\n"
+        "• When headlines are negative, they may reflect legal, cyclical, or execution issues that erode "
+        "perceived differentiation — or may be noise."
+    )
+    lines.append("")
+
+    lines.append("── 3. Market context (selected Yahoo fields) ──")
+    b = info.get("beta")
+    try:
+        if b is not None and str(b).strip() != "":
+            lines.append(f"Beta (field): {float(b):.2f} — sensitivity vs the broad market; not a quality score.")
+    except (TypeError, ValueError):
+        pass
+    pm = info.get("profitMargins")
+    om = info.get("operatingMargins")
+    try:
+        if pm is not None:
+            pfv = float(pm)
+            if 0 < abs(pfv) < 1:
+                pfv *= 100
+            lines.append(f"Profit margin (field): {pfv:.1f}%")
+    except (TypeError, ValueError):
+        pass
+    try:
+        if om is not None:
+            ofv = float(om)
+            if 0 < abs(ofv) < 1:
+                ofv *= 100
+            lines.append(f"Operating margin (field): {ofv:.1f}%")
+    except (TypeError, ValueError):
+        pass
+    lines.append("Margins vs peers matter for whether an “edge” shows up economically — compare to industry medians.")
+
+    lines.append("")
+    lines.append(
+        "── 4. Outsider scan — Google News & web (moat, competitors, differentiation, risks) ──"
+    )
+    lines.append(
+        "Queries favor: competitive advantage, moat, peers, market share, business model. "
+        "Trusted domains are listed first when the RSS link includes them."
+    )
+    lines.append("")
+
+    neg_hits: List[Tuple[str, str, str]] = []
+    pos_hits: List[Tuple[str, str, str]] = []
+    if not intel_items:
+        lines.append(
+            "  • No niche / differentiation headlines were returned. Try again later, check your connection, "
+            "or open Glassdoor / SEC / Google News links under Company overview."
+        )
+    else:
+        for it in intel_items[:16]:
+            title = (it.get("title") or "").strip()
+            src = (it.get("source") or "").strip() or "source"
+            sn = (it.get("summary") or "").strip()
+            blob = f"{title} {sn}"
+            if _negative_niche_signal(blob):
+                neg_hits.append((title, src, sn))
+            else:
+                pos_hits.append((title, src, sn))
+            line = f"  • {title}"
+            if sn:
+                line += f"\n    {sn[:420]}{'…' if len(sn) > 420 else ''}"
+            line += f"\n    — {src}"
+            lines.append(line)
+            lines.append("")
+
+        lines.append("── Headline balance (rough heuristic) ──")
+        lines.append(
+            f"Items flagged as more “risk / failure” flavored by keyword scan: {len(neg_hits)}. "
+            f"Other items: {len(pos_hits)}."
+        )
+        if neg_hits and len(neg_hits) >= len(pos_hits):
+            lines.append(
+                "Read: many items lean negative (legal, competition, execution). That does not prove the "
+                "company has no niche — verify against filings and segment revenue."
+            )
+        elif neg_hits:
+            lines.append(
+                "Read: mix of positive differentiation language and some cautionary items; weigh both."
+            )
+        else:
+            lines.append(
+                "Read: few obvious “negative” keyword hits in this batch — still verify fundamentals independently."
+            )
+
+    lines.append("")
+    lines.append("── 5. Cross-check — sample from the main app news feed (not niche-only search) ──")
+    if news_items:
+        lines.append(
+            "These headlines come from the same aggregated feed as News Sentiment (Yahoo + Google News RSS + Finviz). "
+            "They may mention macro, earnings, or legal stories — useful to see if the “niche” story matches the tape."
+        )
+        lines.append("")
+        for n in news_items[:10]:
+            t = (n.get("title") or "").strip()
+            if not t:
+                continue
+            src = (n.get("source") or "").strip() or "?"
+            sent = _simple_sentiment(t + " " + (n.get("summary") or ""))
+            icon = "▲" if sent == "POSITIVE" else "▼" if sent == "NEGATIVE" else "●"
+            lines.append(f"  {icon} [{src}] {t[:220]}{'…' if len(t) > 220 else ''}")
+    else:
+        lines.append("No news items in this run — run analysis again or check connectivity.")
+
+    lines.append("")
+    lines.append("── 6. Where to go deeper (not automated here) ──")
+    lines.append(
+        "  • SEC EDGAR: 10-K business, risk factors, MD&A — best source for stated niche and risks.\n"
+        "  • Competitor 10-Ks and industry reports — for real peer comparison.\n"
+        "  • Glassdoor / Indeed / BBB — employee and customer angles (links under Company overview).\n"
+        "  • Earnings call transcripts — management’s own wording on strategy and competition."
+    )
+    lines.append("")
+    lines.append("Educational synthesis only — not investment advice.")
+    return "\n".join(lines).strip()
+
+
+_PREDICTION_VERB_PLAIN = {
+    "BUY": "Bullish vs the app’s blended rules (ML + valuation + context). Think: accumulate / long bias.",
+    "HOLD": "No strong edge — mixed signals, low ML conviction, or data limits. Think: wait or keep size small.",
+    "SELL": "Bearish vs the model when price looks rich. Think: trim, take profit, or exit longs.",
+    "SHORT": "Bearish directional call from the blend. Think: downside bet / hedge — not a broker instruction.",
+}
+
+
+def compose_prediction_summary_text(
+    *,
+    ticker: str,
+    display_name: str,
+    info: Dict[str, Any],
+    insider_dict: dict,
+    flags: list,
+    news_stance: str,
+    ml_direction: int,
+    ml_confidence: float,
+    analyst_signal: Optional[str],
+    analyst_detail: str,
+    app_verb: str,
+    app_why: str,
+    intel_items: List[dict],
+    ml_ready: bool = True,
+    news_items: Optional[List[dict]] = None,
+    valuation: Any = None,
+    last_price: Optional[float] = None,
+    prediction_horizon_days: int = 5,
+) -> str:
+    """
+    In-depth narrative: what insiders vs outsiders imply about forward conditions,
+    and whether the blended view is BUY / HOLD / SELL / SHORT (educational only).
+    """
+    lines: List[str] = []
+    news_items = list(news_items or [])
+    _, stance_summary = _news_stance_and_summary(news_items)
+
+    av = (app_verb or "HOLD").strip().upper()
+    if av not in _PREDICTION_VERB_PLAIN:
+        av = "HOLD"
+    plain = _PREDICTION_VERB_PLAIN.get(av, _PREDICTION_VERB_PLAIN["HOLD"])
+    asig = analyst_signal or "No consensus"
+
+    try:
+        ph = max(1, int(prediction_horizon_days or 5))
+    except (TypeError, ValueError):
+        ph = 5
+
+    lines.append("══════════════════════════════════════════════════════════════")
+    lines.append(f"  APP SUGGESTION:  {av}")
+    lines.append(
+        f"  Timeframe for this suggestion: SHORT- TO MEDIUM-TERM (app model) "
+        f"— ML is trained on a {ph}-trading-day forward window, combined with composite fair value & context. "
+        f"Think roughly weeks to a few quarters for how this label is meant to be read, not a multi-year plan."
+    )
+    lines.append(f"  {plain}")
+    lines.append(f"  Why (one line): {app_why}")
+    lines.append("")
+    lines.append(
+        f"  Wall Street (Yahoo analysts; typically LONGER-TERM): {asig} — {analyst_detail}"
+    )
+    lines.append(
+        "  Sell-side ratings and price targets usually embed ~12-month (or similar) fundamentals & target prices — "
+        "they can disagree with the app’s short/medium-term label without either being “wrong.”"
+    )
+    lines.append(
+        "  If APP SUGGESTION and analysts diverge, compare horizons: short-term momentum vs Street’s forward year."
+    )
+    lines.append("══════════════════════════════════════════════════════════════")
+    lines.append("")
+    lines.append("── Executive read (what this section is for) ──")
+    lines.append(
+        f"This block compares (1) people inside the company (officers/directors via SEC Form 4), "
+        f"(2) outsiders — sell‑side analysts and the news tape — and (3) this app’s quantitative blend "
+        f"(ML + fair‑value context) into a single directional label: {av}. "
+        f"It is meant to answer: “Given insiders, Street opinion, and headlines, what future conditions "
+        f"are people pricing in, and how does that line up with buy / hold / sell / short framing?” "
+        f"Nothing here is a recommendation to trade."
+    )
+    lines.append("")
+
+    # ── Insiders (depth) ─────────────────────────────────────────────
+    lines.append("── 1. Insiders — confidence, timing, and forward implications ──")
+    ins = insider_dict or {}
+    score = ins.get("insider_score", 0.0)
+    tb = ins.get("total_buys", 0)
+    ts = ins.get("total_sells", 0)
+    net = ins.get("net_insider", 0)
+    notable = (ins.get("notable_insiders") or "").strip() or "—"
+    recent = ins.get("most_recent_trade", "N/A")
+    n_flags = len(flags or [])
+    pch = ins.get("price_change_since", 0.0)
+    lines.append(
+        f"Insider data (SEC Form 4 + Yahoo, scored 0–100): composite score {score}/100. "
+        f"In the app’s lookback window: {tb} buy clusters vs {ts} sell-side dispositions, "
+        f"net {net:+d}. Most recent reported activity: {recent}."
+    )
+    if net > 0 and score >= 55:
+        lines.append(
+            "Interpretation: insiders skew toward accumulation — often read as internal confidence in "
+            "value or outlook, but can also reflect compensation, pre-planned sales, or one-off events. "
+            "Always read the actual Form 4 footnotes on EDGAR."
+        )
+    elif net < 0 and score >= 55:
+        lines.append(
+            "Interpretation: more insider selling than buying — can reflect diversification, tax planning, "
+            "or concern; large coordinated sales sometimes warrant extra scrutiny."
+        )
+    else:
+        lines.append(
+            "Interpretation: insider flow is mixed or neutral — no clean “insiders know something” story "
+            "from volume alone; pair with fundamentals and news."
+        )
+    if notable and notable != "—":
+        lines.append(f"Notable names appearing in filings: {notable}.")
+    if n_flags:
+        lines.append(
+            f"The app flagged {n_flags} insider pattern alert(s) (e.g. clusters, size vs history). "
+            f"Scroll to Insider Intelligence below for detail — do not treat alerts as proof of wrongdoing."
+        )
+    else:
+        lines.append("No insider pattern alerts in this run — either quiet filings or nothing crossing thresholds.")
+    try:
+        if pch and float(pch) != 0:
+            lines.append(
+                f"Price change since the most recent buy cluster (context only): {float(pch):+.1f}%."
+            )
+    except (TypeError, ValueError):
+        pass
+    lines.append("")
+
+    # ── Analysts & targets ───────────────────────────────────────────
+    lines.append("── 2. Outsiders — sell-side analysts & implied future price levels ──")
+    lines.append(f"Consensus label (Yahoo): {asig}. Detail: {analyst_detail}")
+    n_ao = info.get("numberOfAnalystOpinions")
+    if n_ao is not None:
+        try:
+            lines.append(f"Analyst opinions counted (field): {int(n_ao)}.")
+        except (TypeError, ValueError):
+            pass
+    rm = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+    rh = info.get("targetHighPrice")
+    rl = info.get("targetLowPrice")
+    try:
+        lp = float(last_price) if last_price is not None else None
+        for label, v in (
+            ("Mean / consensus-style target", rm),
+            ("High target", rh),
+            ("Low target", rl),
+        ):
+            if v is None:
+                continue
+            fv = float(v)
+            lines.append(f"{label} (Yahoo field): ${fv:,.2f}.")
+            if lp and lp > 0:
+                gap = (fv / lp - 1) * 100
+                lines.append(
+                    f"  vs last price ~${lp:,.2f}: implied gap {gap:+.1f}% (analysts’ horizon may be 12+ months; not a timing tool)."
+                )
+    except (TypeError, ValueError):
+        pass
+    rec_mean = info.get("recommendationMean")
+    if rec_mean is not None:
+        try:
+            lines.append(f"Recommendation mean (Yahoo 1–5 scale, lower is more bullish): {float(rec_mean):.2f}.")
+        except (TypeError, ValueError):
+            pass
+    lines.append(
+        "How to read this: analysts publish forward EPS, price targets, and ratings that embed expectations "
+        "for growth, margins, and risk. They can lag fast-moving news and differ from short-term price action."
+    )
+    lines.append("")
+
+    # ── News tape ────────────────────────────────────────────────────
+    lines.append("── 3. News & media — what the headline tape says about near-term sentiment ──")
+    lines.append(f"Stance tag (keyword scan of headlines in this app): {news_stance}.")
+    lines.append(f"Narrative: {stance_summary}")
+    if news_items:
+        lines.append("Sample headlines (most recent in feed; ▲/▼/● = rough sentiment tag):")
+        for n in news_items[:10]:
+            t = (n.get("title") or "").strip()
+            if not t:
+                continue
+            blob = t + " " + (n.get("summary") or "")
+            sent = _simple_sentiment(blob)
+            icon = "▲" if sent == "POSITIVE" else "▼" if sent == "NEGATIVE" else "●"
+            src = (n.get("source") or "").strip() or "?"
+            lines.append(f"  {icon} [{src}] {t[:200]}{'…' if len(t) > 200 else ''}")
+    else:
+        lines.append("No headlines were available for this run.")
+    lines.append("")
+
+    # ── ML & valuation ─────────────────────────────────────────────
+    lines.append("── 4. App model — short-horizon ML and fair-value context ──")
+    if ml_ready:
+        ml_w = "BULLISH" if int(ml_direction) == 1 else "BEARISH"
+        lines.append(
+            f"ML direction (educational classifier): {ml_w}, confidence {float(ml_confidence)*100:.1f}%. "
+            f"Horizon: features target ~{ph} trading days ahead (matches your Prediction Horizon setting). "
+            f"This is a statistical pattern on historical features — not a guarantee."
+        )
+    else:
+        lines.append("ML: still training in this view.")
+    if valuation is not None:
+        vv = str(getattr(valuation, "composite_verdict", "") or "")
+        cfv = getattr(valuation, "composite_fair_value", None)
+        prem = getattr(valuation, "composite_premium_pct", None)
+        curp = getattr(valuation, "current_price", None)
+        try:
+            if cfv and float(cfv) > 0:
+                lines.append(
+                    f"Composite fair value (app model): ${float(cfv):,.2f} "
+                    f"(verdict: {vv or 'n/a'})."
+                )
+            if prem is not None and str(vv).upper() not in ("DATA LIMITED", "INSUFFICIENT"):
+                lines.append(
+                    f"Price vs composite: ~{float(prem):+.1f}% premium/discount vs model — "
+                    f"used in BUY/HOLD/SELL/SHORT rules together with ML confidence."
+                )
+            if curp:
+                lines.append(f"Current price used in valuation block: ${float(curp):,.2f}.")
+        except (TypeError, ValueError):
+            lines.append("Fair value: partial data — see Fair Value Tracker below.")
+    else:
+        lines.append("No valuation object in this run — see Fair Value Tracker when available.")
+    lines.append("")
+
+    # ── Short interest ───────────────────────────────────────────────
+    lines.append("── 5. Short interest & positioning (outsiders betting against the stock) ──")
+    spf = info.get("shortPercentOfFloat")
+    try:
+        spfv = float(spf) if spf is not None else None
+        if spfv is not None and 0 < spfv < 1:
+            spfv = spfv * 100
+        if spfv is not None and spfv > 0:
+            lines.append(
+                f"Short % of float (Yahoo): {spfv:.2f}%. High short interest can mean crowded skepticism, "
+                f"hedging by long holders, or controversy — it is not by itself a bull or bear case."
+            )
+        else:
+            lines.append("Short % of float: not available or zero in Yahoo fields.")
+    except (TypeError, ValueError):
+        lines.append("Short % of float: could not parse.")
+    lines.append("")
+
+    # ── Google News intel (extended) ───────────────────────────────
+    lines.append(
+        "── 6. Extended corroboration — Google News & web (outlook, targets, guidance) ──"
+    )
+    lines.append(
+        "These items are from the same Google News RSS search used for the Prediction Summary "
+        "(plus optional DuckDuckGo when RSS is thin). Longer excerpts below."
+    )
+    lines.append("")
+    if not intel_items:
+        lines.append("  (No extra items returned — check connectivity or try again later.)")
+    else:
+        for it in intel_items[:14]:
+            title = (it.get("title") or "").strip()
+            src = (it.get("source") or "").strip() or "source"
+            sn = (it.get("summary") or "").strip()
+            line = f"  • {title}"
+            if sn:
+                line += f"\n    {sn[:420]}{'…' if len(sn) > 420 else ''}"
+            line += f"\n    — {src}"
+            lines.append(line)
+            lines.append("")
+
+    # ── Tensions ─────────────────────────────────────────────────────
+    lines.append("── 7. Where signals disagree (sanity check) ──")
+    tensions: List[str] = []
+    bull_a = analyst_signal in ("STRONG BUY", "BUY")
+    bear_a = analyst_signal in ("STRONG SELL", "SELL")
+    if bull_a and av in ("SELL", "SHORT"):
+        tensions.append("Analysts lean buy-side but the app’s blended label is bearish — reconcile time horizon and model inputs.")
+    if bear_a and av == "BUY":
+        tensions.append("Analysts lean cautious/sell-side but the app’s label is bullish — verify catalysts and valuation.")
+    if news_stance == "BULLISH" and int(ml_direction) != 1:
+        tensions.append("Headlines skew positive but the ML model is bearish — tape can be backward-looking.")
+    if news_stance == "BEARISH" and int(ml_direction) == 1:
+        tensions.append("Headlines skew negative but the ML model is bullish — price may have already reflected bad news.")
+    if net > 2 and news_stance == "BEARISH":
+        tensions.append("Insiders net buyers while news is negative — possible divergence worth reading filings for.")
+    if net < -2 and news_stance == "BULLISH":
+        tensions.append("Insiders net sellers while news is positive — often benign (planned sales) but worth noting.")
+    if not tensions:
+        lines.append("No major cross-signal conflicts flagged by these simple rules — still verify the full thesis.")
+    else:
+        for t in tensions:
+            lines.append(f"  • {t}")
+    lines.append("")
+
+    lines.append(
+        f"Reminder: APP SUGGESTION ({av}) matches the Analyst Recommendation card for this run. "
+        f"Educational synthesis only — not investment advice."
+    )
+    return "\n".join(lines).strip()
+
+
+def fetch_holdings_and_investments(ticker: str) -> Dict[str, Any]:
+    """
+    Best-effort snapshot of what the ticker holds or invests in (Yahoo via yfinance).
+    ETFs/mutuals: top holdings + sector weights when get_funds_data() works.
+    Operating companies: balance-sheet lines whose names suggest investments / securities.
+    """
+    t = (ticker or "").strip().upper()
+    out: Dict[str, Any] = {
+        "ticker": t,
+        "etf_top_holdings": [],
+        "sector_weights": {},
+        "bond_holdings_rows": 0,
+        "balance_sheet_lines": [],
+        "info_financial_snippets": {},
+        "notes": [],
+    }
+
+    stock = yf.Ticker(t)
+    try:
+        raw_info = getattr(stock, "info", None)
+        if callable(raw_info):
+            raw_info = raw_info() or {}
+        elif raw_info is None:
+            raw_info = {}
+        for k in (
+            "totalCash",
+            "totalDebt",
+            "enterpriseValue",
+            "quoteType",
+            "shortName",
+        ):
+            if raw_info.get(k) is not None:
+                out["info_financial_snippets"][k] = raw_info.get(k)
+    except Exception as exc:
+        out["notes"].append(f"info: {exc}")
+
+    try:
+        gfd = getattr(stock, "get_funds_data", None)
+        if callable(gfd):
+            fd = gfd()
+            if fd is not None:
+                th = getattr(fd, "top_holdings", None)
+                if th is not None and hasattr(th, "empty") and not th.empty:
+                    df = th.head(25)
+                    for idx, row in df.iterrows():
+                        rec: Dict[str, Any] = {"name_or_index": str(idx)}
+                        for c in df.columns:
+                            v = row[c]
+                            try:
+                                if pd.isna(v):
+                                    rec[str(c)] = None
+                                elif isinstance(v, (int, float, np.integer, np.floating)):
+                                    rec[str(c)] = float(v)
+                                else:
+                                    rec[str(c)] = str(v)
+                            except Exception:
+                                rec[str(c)] = str(v)
+                        out["etf_top_holdings"].append(rec)
+                sw = getattr(fd, "sector_weightings", None)
+                if isinstance(sw, dict):
+                    for k, v in sw.items():
+                        try:
+                            out["sector_weights"][str(k)] = float(v)
+                        except (TypeError, ValueError):
+                            out["sector_weights"][str(k)] = v
+                bh = getattr(fd, "bond_holdings", None)
+                if bh is not None and hasattr(bh, "__len__"):
+                    try:
+                        out["bond_holdings_rows"] = int(len(bh))
+                    except Exception:
+                        pass
+    except Exception as exc:
+        out["notes"].append(f"funds_data: {exc}")
+
+    _inv_fragments = (
+        "investment",
+        "marketable",
+        "securit",
+        "equity method",
+        "associated",
+        "interests in",
+        "accounted for using",
+    )
+    try:
+        for attr in ("balance_sheet", "quarterly_balance_sheet"):
+            bal = getattr(stock, attr, None)
+            if bal is None or (hasattr(bal, "empty") and bal.empty):
+                continue
+            for idx in bal.index:
+                s = str(idx).lower()
+                if not any(frag in s for frag in _inv_fragments):
+                    continue
+                if "debt" in s and "invest" not in s and "marketable" not in s:
+                    continue
+                ser = bal.loc[idx]
+                if hasattr(ser, "dropna"):
+                    ser = ser.dropna()
+                if len(ser) == 0:
+                    continue
+                try:
+                    val = float(ser.iloc[0])
+                except (TypeError, ValueError):
+                    val = None
+                out["balance_sheet_lines"].append({
+                    "statement": attr,
+                    "line": str(idx),
+                    "latest_value": val,
+                })
+    except Exception as exc:
+        out["notes"].append(f"balance_sheet: {exc}")
+
+    if (
+        not out["etf_top_holdings"]
+        and not out["balance_sheet_lines"]
+        and not out["sector_weights"]
+        and not out["notes"]
+    ):
+        out["notes"].append(
+            "No ETF holdings or investment line items returned — common for many tickers or API limits."
+        )
+    return out
+
+
+def _format_holdings_snapshot_lines(h: Any) -> List[str]:
+    """Turn fetch_holdings_and_investments() output into plain lines for Niche Summary."""
+    lines: List[str] = []
+    if not isinstance(h, dict):
+        lines.append("Holdings / investments: not available.")
+        return lines
+    etf = h.get("etf_top_holdings") or []
+    sw = h.get("sector_weights") or {}
+    bal = h.get("balance_sheet_lines") or []
+    notes = h.get("notes") or []
+    fin = h.get("info_financial_snippets") or {}
+    br = h.get("bond_holdings_rows", 0)
+
+    if etf:
+        lines.append("Fund / ETF — top reported holdings (Yahoo / yfinance; columns vary by fund):")
+        for i, row in enumerate(etf[:20], 1):
+            if not isinstance(row, dict):
+                continue
+            bits = [f"{k}={v}" for k, v in row.items() if v is not None and str(v).strip() != ""]
+            lines.append(f"  {i}. " + "  |  ".join(bits[:8]))
+    if sw:
+        lines.append("Sector weightings (when provided):")
+        for k, v in list(sw.items())[:16]:
+            try:
+                lines.append(f"  • {k}: {float(v):.2f}%")
+            except (TypeError, ValueError):
+                lines.append(f"  • {k}: {v}")
+    if br and int(br) > 0:
+        lines.append(f"Bond holdings table: {br} row(s) reported (see issuer factsheet for detail).")
+
+    if bal:
+        lines.append("Balance sheet — lines suggesting corporate investments / securities (latest column):")
+        for b in bal[:12]:
+            if not isinstance(b, dict):
+                continue
+            ln = b.get("line", "")
+            v = b.get("latest_value")
+            st = b.get("statement", "")
+            if v is not None:
+                lines.append(f"  • [{st}] {ln}: {v:,.0f}")
+            else:
+                lines.append(f"  • [{st}] {ln}")
+
+    if fin and not etf:
+        lines.append("Financial snapshot (Yahoo info — aggregate; not a full stock-by-stock list):")
+        for k, v in fin.items():
+            lines.append(f"  • {k}: {v}")
+
+    if notes:
+        lines.append("Notes:")
+        for n in notes[:5]:
+            lines.append(f"  — {n}")
+
+    if not etf and not bal and not sw:
+        lines.append(
+            "No detailed holdings table from Yahoo for this symbol. For ETFs, use the issuer’s holdings page; "
+            "for operating companies, see 10-K investments & fair value footnotes."
+        )
+    return lines
+
+
+_EMPLOYEE_EQUITY_ROW_FRAGMENTS = (
+    "stock based compensation",
+    "share based compensation",
+    "share-based compensation",
+    "stock-based compensation",
+    "stock compensation",
+    "equity compensation",
+    "employee stock",
+    "restricted stock",
+    "stock option",
+    "espp",
+)
+
+
+def fetch_employee_equity_signals(ticker: str) -> Dict[str, Any]:
+    """
+    Best-effort signals that the company uses equity for employees (options, RSUs, SBC expense, etc.).
+    Uses Yahoo financial statement rows via yfinance — not a legal determination of ESPP or share *sales*.
+    """
+    t = (ticker or "").strip().upper()
+    out: Dict[str, Any] = {
+        "ticker": t,
+        "statement_hits": [],
+        "notes": [],
+        "interpretation": "",
+    }
+    seen: set = set()
+
+    def _row_label(idx: Any) -> str:
+        if isinstance(idx, tuple):
+            return str(idx[0]) if idx else ""
+        return str(idx)
+
+    def scan_df(df: Any, stmt_name: str) -> None:
+        if df is None or (hasattr(df, "empty") and df.empty):
+            return
+        try:
+            for idx in df.index:
+                raw_lbl = _row_label(idx)
+                s = raw_lbl.lower()
+                if "comprehensive" in s and "compensation" not in s:
+                    continue
+                if not any(frag in s for frag in _EMPLOYEE_EQUITY_ROW_FRAGMENTS):
+                    continue
+                key = (stmt_name, raw_lbl)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ser = df.loc[idx]
+                if hasattr(ser, "dropna"):
+                    ser = ser.dropna()
+                if len(ser) == 0:
+                    continue
+                try:
+                    val = float(ser.iloc[0])
+                except (TypeError, ValueError):
+                    val = None
+                out["statement_hits"].append({
+                    "statement": stmt_name,
+                    "line": raw_lbl,
+                    "latest_period_value": val,
+                })
+        except Exception as exc:
+            out["notes"].append(f"{stmt_name}: {exc}")
+
+    stock = yf.Ticker(t)
+    for attr, lab in (
+        ("income_stmt", "income_statement_annual"),
+        ("quarterly_income_stmt", "income_statement_quarterly"),
+        ("cashflow", "cashflow_annual"),
+        ("quarterly_cashflow", "cashflow_quarterly"),
+    ):
+        try:
+            df = getattr(stock, attr, None)
+            if callable(df):
+                df = df()
+            scan_df(df, lab)
+        except Exception as exc:
+            out["notes"].append(f"{attr}: {exc}")
+
+    hits = out["statement_hits"]
+    if hits:
+        has_sbc = any(
+            "compensation" in (h.get("line") or "").lower()
+            for h in hits
+        )
+        if has_sbc:
+            out["interpretation"] = (
+                "Financial statements include stock- or share-based compensation lines (expense/non-cash "
+                "adjustment). That usually means the company grants equity-style awards (e.g. RSUs, options) "
+                "to employees and recognizes cost — it does **not** by itself prove an ESPP or that the company "
+                "**sold** shares to employees; read the 10-K equity & employee benefit footnotes for plans."
+            )
+        else:
+            out["interpretation"] = (
+                "Statement lines matched keywords related to employee / restricted stock or options — "
+                "confirm details in SEC filings (10-K, proxy)."
+            )
+    else:
+        out["interpretation"] = (
+            "No matching stock-compensation lines were found in the statements Yahoo returned (labels vary, "
+            "or data missing). Many public companies still run equity plans — check the 10-K **Stock-based "
+            "compensation** and **Employee benefit plans** sections if you need a definitive answer."
+        )
+    return out
+
+
+def _format_employee_equity_lines(h: Any, info: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Format fetch_employee_equity_signals for Niche Summary and company overview."""
+    lines: List[str] = []
+    if info is not None:
+        emp = info.get("fullTimeEmployees")
+        if emp is not None:
+            try:
+                lines.append(f"Employee count (Yahoo fullTimeEmployees): {int(emp):,}")
+            except (TypeError, ValueError):
+                lines.append(f"Employee count (Yahoo fullTimeEmployees): {emp}")
+        else:
+            lines.append("Employee count (Yahoo fullTimeEmployees): not in profile for this symbol.")
+    if not isinstance(h, dict):
+        lines.append("Employee equity signals: not available.")
+        return lines
+    interp = (h.get("interpretation") or "").strip()
+    if interp:
+        lines.append(interp)
+    hits = h.get("statement_hits") or []
+    if hits:
+        lines.append("Matching statement lines (latest column shown when numeric):")
+        for row in hits[:14]:
+            if not isinstance(row, dict):
+                continue
+            ln = row.get("line", "")
+            st = row.get("statement", "")
+            v = row.get("latest_period_value")
+            if v is not None:
+                lines.append(f"  • [{st}] {ln}: {v:,.0f}")
+            else:
+                lines.append(f"  • [{st}] {ln}")
+    notes = h.get("notes") or []
+    for n in notes[:4]:
+        lines.append(f"  — {n}")
+    return lines
 
 
 class DataFetcher:
@@ -4474,6 +5480,18 @@ def _format_extended_company_overview(
     if cur:
         lines.append(f"Reporting currency (field): {cur}")
 
+    _hdr("HOLDINGS, INVESTMENTS & EMPLOYEE EQUITY (YAHOO / YFINANCE)")
+    lines.append(
+        "Funds/ETFs: top positions and sector weights when Yahoo exposes them. Operating companies: "
+        "balance-sheet lines that look like investments / securities. Employee equity: income & cash-flow "
+        "lines for stock-based compensation (grants/RSUs/options — not the same as ESPP or share sales). "
+        "Verify details in SEC filings; the same snapshots appear in Niche Summary (1b–1c)."
+    )
+    lines.extend(_format_holdings_snapshot_lines(info.get("holdings_snapshot")))
+    lines.append("")
+    lines.extend(_format_employee_equity_lines(info.get("employee_equity_snapshot"), info))
+    lines.append("")
+
     _hdr("WORKPLACE, CUSTOMERS & REPUTATION (NOT FROM YAHOO FINANCE PROFILE)")
     lines.append(
         "This block intentionally does not use Yahoo’s company-profile or ESG fields for “reputation.” "
@@ -5385,6 +6403,7 @@ class StockPredictorApp(tk.Tk):
     def _build_dashboard(self):
         # Scrollable container for dashboard
         dash_canvas = tk.Canvas(self._tab_dash, bg=BG, highlightthickness=0)
+        self._dash_canvas = dash_canvas
         dash_scroll = ttk.Scrollbar(self._tab_dash, orient="vertical", command=dash_canvas.yview)
         self._dash_inner = tk.Frame(dash_canvas, bg=BG)
         self._dash_inner.bind("<Configure>", lambda e: dash_canvas.configure(scrollregion=dash_canvas.bbox("all")))
@@ -5563,6 +6582,74 @@ class StockPredictorApp(tk.Tk):
             justify="left",
         )
         self._company_overview_action_label.pack(anchor="w", pady=(12, 0))
+
+        # ── Prediction Summary (insiders + outsiders + buy/sell/hold/short context) ──
+        _, pred_sum_card = _make_card(
+            f, title="Prediction Summary",
+            border_color="#0ea5e9", padx=16, pady=12,
+            margin_x=16, margin_y=(2, 4))
+        pred_sum_top = tk.Frame(pred_sum_card, bg=BG_CARD)
+        pred_sum_top.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            pred_sum_top,
+            text="Insiders vs outsiders (analysts, media) on forward conditions, then BUY / HOLD / SELL / SHORT. "
+                 "Educational only.",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=720, justify="left",
+        ).pack(side="left", anchor="nw")
+        tk.Button(
+            pred_sum_top,
+            text="Full screen",
+            font=("Segoe UI", 9, "bold"),
+            bg="#0ea5e9",
+            fg="#0f172a",
+            activebackground="#38bdf8",
+            activeforeground="#0f172a",
+            relief="flat",
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            command=self._show_prediction_summary_fullscreen,
+        ).pack(side="right", anchor="ne")
+        self._prediction_summary_text = scrolledtext.ScrolledText(
+            pred_sum_card, font=FONT_SM, bg=BG_SECTION, fg=FG, height=20,
+            relief="flat", wrap="word", highlightthickness=1,
+            highlightbackground=BG_CARD_BORDER, insertbackground=FG)
+        self._prediction_summary_text.pack(fill="both", expand=True)
+        self._prediction_summary_text.configure(state="disabled")
+
+        # ── Niche Summary (differentiation / moat / where it struggles) ──
+        _, niche_sum_card = _make_card(
+            f, title="Niche Summary",
+            border_color="#a855f7", padx=16, pady=12,
+            margin_x=16, margin_y=(2, 4))
+        niche_sum_top = tk.Frame(niche_sum_card, bg=BG_CARD)
+        niche_sum_top.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            niche_sum_top,
+            text="Differentiation, moat, competition, and failure modes — Yahoo profile + Google News scan + "
+                 "main news feed. Educational only.",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=720, justify="left",
+        ).pack(side="left", anchor="nw")
+        tk.Button(
+            niche_sum_top,
+            text="Full screen",
+            font=("Segoe UI", 9, "bold"),
+            bg="#a855f7",
+            fg="#1e1b4b",
+            activebackground="#c084fc",
+            activeforeground="#1e1b4b",
+            relief="flat",
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            command=self._show_niche_summary_fullscreen,
+        ).pack(side="right", anchor="ne")
+        self._niche_summary_text = scrolledtext.ScrolledText(
+            niche_sum_card, font=FONT_SM, bg=BG_SECTION, fg=FG, height=20,
+            relief="flat", wrap="word", highlightthickness=1,
+            highlightbackground=BG_CARD_BORDER, insertbackground=FG)
+        self._niche_summary_text.pack(fill="both", expand=True)
+        self._niche_summary_text.configure(state="disabled")
 
         # ── FAIR VALUE TRACKER ─────────────────────────────────────────
         _, fv_card = _make_card(f, title="Fair Value Tracker",
@@ -5804,6 +6891,46 @@ class StockPredictorApp(tk.Tk):
             "    (scroll down), detailed valuation (below that), and news. Use the Screener tab\n"
             "    to discover ideas; double-click a row to analyze here.\n")
 
+        def _dash_skip_wheel_bind(w):
+            try:
+                if isinstance(w, (tk.Text, tk.Listbox, tk.Entry, tk.Spinbox)):
+                    return True
+                if isinstance(w, (ttk.Treeview, ttk.Scrollbar)):
+                    return True
+                cls = w.winfo_class() or ""
+                if cls in ("Text", "Listbox", "Treeview", "TEntry", "Entry", "Spinbox", "TScrollbar", "Scrollbar"):
+                    return True
+            except tk.TclError:
+                pass
+            return False
+
+        def _dash_on_wheel(event):
+            if getattr(event, "delta", 0):
+                self._dash_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            return "break"
+
+        def _dash_on_wheel_linux_up(_event):
+            self._dash_canvas.yview_scroll(-1, "units")
+            return "break"
+
+        def _dash_on_wheel_linux_down(_event):
+            self._dash_canvas.yview_scroll(1, "units")
+            return "break"
+
+        def _bind_dash_wheel(w):
+            for ch in w.winfo_children():
+                _bind_dash_wheel(ch)
+            if _dash_skip_wheel_bind(w):
+                return
+            w.bind("<MouseWheel>", _dash_on_wheel)
+            w.bind("<Button-4>", _dash_on_wheel_linux_up)
+            w.bind("<Button-5>", _dash_on_wheel_linux_down)
+
+        dash_canvas.bind("<MouseWheel>", _dash_on_wheel)
+        dash_canvas.bind("<Button-4>", _dash_on_wheel_linux_up)
+        dash_canvas.bind("<Button-5>", _dash_on_wheel_linux_down)
+        _bind_dash_wheel(self._dash_inner)
+
     def _embed_chart_url(self, ticker: str, exchange: str = "NASDAQ") -> str:
         """Return Google Finance quote/chart URL for this stock (exchange required for page to load)."""
         t = (ticker or "").strip().upper()
@@ -5811,6 +6938,118 @@ class StockPredictorApp(tk.Tk):
             return "https://www.google.com/finance/"
         ex = (exchange or "NASDAQ").strip().upper() or "NASDAQ"
         return f"https://www.google.com/finance/quote/{t}:{ex}"
+
+    def _show_prediction_summary_fullscreen(self):
+        """Maximized window with the full in-depth Prediction Summary text."""
+        body = (getattr(self, "_last_prediction_summary_text", None) or "").strip()
+        if not body:
+            body = (
+                "Run Search & Analyze on a ticker to generate the Prediction Summary.\n\n"
+                "This view shows the same long-form text as the Overview card, in a maximized window."
+            )
+        win = tk.Toplevel(self)
+        win.title("Prediction Summary — full screen")
+        win.configure(bg=BG)
+        top = tk.Frame(win, bg=BG)
+        top.pack(fill="x", padx=8, pady=6)
+        tk.Label(
+            top,
+            text="Prediction Summary (insiders vs outsiders, forward conditions, BUY / HOLD / SELL / SHORT)",
+            font=("Segoe UI", 12, "bold"),
+            bg=BG,
+            fg=FG,
+        ).pack(side="left")
+        tk.Button(
+            top,
+            text="Close (Esc)",
+            font=FONT_SM,
+            bg=BG_SECTION,
+            fg=ACCENT,
+            relief="flat",
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            command=win.destroy,
+        ).pack(side="right")
+        txt = scrolledtext.ScrolledText(
+            win,
+            wrap="word",
+            font=("Segoe UI", 11),
+            bg=BG_SECTION,
+            fg=FG,
+            insertbackground=FG,
+            relief="flat",
+            padx=12,
+            pady=12,
+        )
+        txt.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        txt.insert("1.0", body)
+        txt.config(state="disabled")
+        try:
+            win.state("zoomed")
+        except tk.TclError:
+            try:
+                win.attributes("-zoomed", True)
+            except tk.TclError:
+                win.geometry("1200x800")
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.focus_force()
+
+    def _show_niche_summary_fullscreen(self):
+        """Maximized window with the full in-depth Niche Summary text."""
+        body = (getattr(self, "_last_niche_summary_text", None) or "").strip()
+        if not body:
+            body = (
+                "Run Search & Analyze on a ticker to generate the Niche Summary.\n\n"
+                "This view shows the same long-form text as the Overview card, in a maximized window."
+            )
+        win = tk.Toplevel(self)
+        win.title("Niche Summary — full screen")
+        win.configure(bg=BG)
+        top = tk.Frame(win, bg=BG)
+        top.pack(fill="x", padx=8, pady=6)
+        tk.Label(
+            top,
+            text="Niche Summary (differentiation, moat, competition, risks)",
+            font=("Segoe UI", 12, "bold"),
+            bg=BG,
+            fg=FG,
+        ).pack(side="left")
+        tk.Button(
+            top,
+            text="Close (Esc)",
+            font=FONT_SM,
+            bg=BG_SECTION,
+            fg=ACCENT,
+            relief="flat",
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            command=win.destroy,
+        ).pack(side="right")
+        txt = scrolledtext.ScrolledText(
+            win,
+            wrap="word",
+            font=("Segoe UI", 11),
+            bg=BG_SECTION,
+            fg=FG,
+            insertbackground=FG,
+            relief="flat",
+            padx=12,
+            pady=12,
+        )
+        txt.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        txt.insert("1.0", body)
+        txt.config(state="disabled")
+        try:
+            win.state("zoomed")
+        except tk.TclError:
+            try:
+                win.attributes("-zoomed", True)
+            except tk.TclError:
+                win.geometry("1200x800")
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.focus_force()
 
     def _show_quant_methodology(self):
         """Popup explaining how the Quantitative Analyst synthesis works."""
@@ -8379,6 +9618,22 @@ class StockPredictorApp(tk.Tk):
             self._price_df = price_df
             self._insider_df = insider_df
 
+            try:
+                if isinstance(info, dict):
+                    info["holdings_snapshot"] = fetch_holdings_and_investments(ticker)
+            except Exception as exc:
+                logger.debug("Holdings snapshot failed for %s: %s", ticker, exc)
+                if isinstance(info, dict):
+                    info["holdings_snapshot"] = {"notes": [f"fetch error: {exc}"]}
+
+            try:
+                if isinstance(info, dict):
+                    info["employee_equity_snapshot"] = fetch_employee_equity_signals(ticker)
+            except Exception as exc:
+                logger.debug("Employee equity snapshot failed for %s: %s", ticker, exc)
+                if isinstance(info, dict):
+                    info["employee_equity_snapshot"] = {"notes": [f"fetch error: {exc}"]}
+
             self._set_status("Analyzing insider trading patterns...")
             flags = analyze_insider_activity(insider_df, price_df)
             self._flags = flags
@@ -8395,6 +9650,13 @@ class StockPredictorApp(tk.Tk):
                 except Exception:
                     return []
 
+            def _fetch_intel_task():
+                try:
+                    return fetch_overview_intel_rss(ticker, info.get("name", ticker))
+                except Exception as exc:
+                    logger.warning("Overview intel fetch failed for %s: %s", ticker, exc)
+                    return {"prediction": [], "niche": []}
+
             def _run_valuation_task():
                 try:
                     return run_valuation(ticker, info, current_price_override=last_close)
@@ -8402,16 +9664,18 @@ class StockPredictorApp(tk.Tk):
                     logger.warning("Valuation analysis failed: %s", exc)
                     return None
 
-            # ML + news + valuation (3 workers). Multi-horizon runs after main ML on a daemon thread (not on critical path).
-            self._set_status("Training ML + news + valuation (parallel)...")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            # ML + news + valuation + overview intel (Google News RSS for Prediction / Niche summaries).
+            self._set_status("Training ML + news + valuation + web intel (parallel)...")
+            intel_pack: Dict[str, List[dict]] = {"prediction": [], "niche": []}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 fut_main = pool.submit(
                     lambda: self._ml_pipeline.train_and_predict(feature_df, fast=True),
                 )
                 fut_news = pool.submit(_fetch_news_task)
                 fut_val = pool.submit(_run_valuation_task)
+                fut_intel = pool.submit(_fetch_intel_task)
                 concurrent.futures.wait(
-                    [fut_news, fut_val], timeout=40,
+                    [fut_news, fut_val, fut_intel], timeout=45,
                     return_when=concurrent.futures.ALL_COMPLETED,
                 )
                 if fut_news.done():
@@ -8436,12 +9700,24 @@ class StockPredictorApp(tk.Tk):
                     except Exception:
                         logger.debug("Valuation timed out or failed for %s", ticker)
                         valuation = None
+                if fut_intel.done():
+                    try:
+                        intel_pack = fut_intel.result(timeout=0)
+                    except Exception:
+                        intel_pack = {"prediction": [], "niche": []}
+                else:
+                    try:
+                        intel_pack = fut_intel.result(timeout=22)
+                    except Exception:
+                        logger.debug("Intel RSS timed out or failed for %s", ticker)
+                        intel_pack = {"prediction": [], "niche": []}
 
             self.after(
                 0,
                 lambda ti=ticker, inf=info, pdf=price_df, idf=insider_df, fl=flags,
-                hz=horizon, ni=list(news_items or []), val=valuation: self._paint_fundamentals_early(
-                    ti, inf, pdf, idf, fl, hz, ni, val,
+                hz=horizon, ni=list(news_items or []), val=valuation,
+                ip=intel_pack: self._paint_fundamentals_early(
+                    ti, inf, pdf, idf, fl, hz, ni, val, ip,
                 ),
             )
 
@@ -8477,7 +9753,7 @@ class StockPredictorApp(tk.Tk):
 
             self.after(
                 0,
-                lambda: self._update_ui(
+                lambda ip=intel_pack: self._update_ui(
                     ticker,
                     info,
                     price_df,
@@ -8492,6 +9768,7 @@ class StockPredictorApp(tk.Tk):
                     news_items,
                     None,
                     valuation,
+                    ip,
                 ),
             )
 
@@ -8829,6 +10106,7 @@ class StockPredictorApp(tk.Tk):
         horizon: int,
         news_items,
         valuation,
+        intel_pack: Optional[Dict[str, List[dict]]] = None,
     ):
         """Stage A: show fundamentals while ML is still training (no progress bar / run button changes)."""
         self._live_dash_ticker = ticker
@@ -8892,9 +10170,29 @@ class StockPredictorApp(tk.Tk):
             ticker, info.get("sector", "N/A"), info.get("name", "") or ""
         )
 
+        ip = intel_pack or {"prediction": [], "niche": []}
+        if getattr(self, "_niche_summary_text", None):
+            ns_body = compose_niche_summary_text(
+                ticker=ticker,
+                display_name=(info.get("name") or info.get("long_name") or ticker).strip(),
+                info=info,
+                intel_items=ip.get("niche") or [],
+                news_items=news_items or [],
+            )
+            self._last_niche_summary_text = ns_body
+            _set_readonly_scrolledtext(self._niche_summary_text, ns_body)
+        if getattr(self, "_prediction_summary_text", None):
+            _ps_loading = (
+                "Prediction summary: waiting for the main ML model and full analyst line to finish.\n\n"
+                "Insider scores and news stance above refresh now; this box updates when training completes."
+            )
+            self._last_prediction_summary_text = _ps_loading
+            _set_readonly_scrolledtext(self._prediction_summary_text, _ps_loading)
+
     def _update_ui(self, ticker, info, price_df, insider_df, feature_df,
                    results, flags, best_name, direction, confidence, horizon,
-                   news_items=None, multi_horizon_preds=None, valuation=None):
+                   news_items=None, multi_horizon_preds=None, valuation=None,
+                   intel_pack: Optional[Dict[str, List[dict]]] = None):
         self._analysis_in_progress = False
         self._progress.stop()
         self._run_btn.config(state="normal", text="  Search & Analyze")
@@ -9124,6 +10422,42 @@ class StockPredictorApp(tk.Tk):
         source_text = "Source: Analyst consensus (Yahoo Finance). Not investment advice."
         self._action_holding_label.config(text=source_text, fg=DIM)
         self._action_holding_label.pack(anchor="w", pady=(2, 0))
+
+        # ── Prediction Summary + Niche Summary (Google News RSS + optional DDG) ───
+        ip = intel_pack or {"prediction": [], "niche": []}
+        if getattr(self, "_prediction_summary_text", None):
+            ps_body = compose_prediction_summary_text(
+                ticker=ticker,
+                display_name=(info.get("name") or info.get("long_name") or ticker).strip(),
+                info=info,
+                insider_dict=insider_dict,
+                flags=flags,
+                news_stance=stance,
+                ml_direction=int(direction),
+                ml_confidence=float(confidence),
+                analyst_signal=expert_signal,
+                analyst_detail=av_detail,
+                app_verb=app_verb,
+                app_why=app_why,
+                intel_items=ip.get("prediction") or [],
+                ml_ready=True,
+                news_items=news_items or [],
+                valuation=valuation,
+                last_price=float(last_price) if last_price is not None else None,
+                prediction_horizon_days=int(horizon),
+            )
+            self._last_prediction_summary_text = ps_body
+            _set_readonly_scrolledtext(self._prediction_summary_text, ps_body)
+        if getattr(self, "_niche_summary_text", None):
+            ns_body = compose_niche_summary_text(
+                ticker=ticker,
+                display_name=(info.get("name") or info.get("long_name") or ticker).strip(),
+                info=info,
+                intel_items=ip.get("niche") or [],
+                news_items=news_items or [],
+            )
+            self._last_niche_summary_text = ns_body
+            _set_readonly_scrolledtext(self._niche_summary_text, ns_body)
 
         # ── Quantitative Analyst (unified synthesis; educational only) ───
         qv = compute_quant_verdict(
