@@ -5804,6 +5804,9 @@ class StockPredictorApp(tk.Tk):
         self._launch_rec_after_id = None
         self._launch_rec_running = False
         self._launch_rec_tickers: List[str] = []  # tickers in Recommended picks (for live price poll)
+        self._launch_rec_rows_source: List[ScreenerResult] = []  # last fetch; sort reorders this
+        self._launch_rec_sort_col: Optional[str] = None
+        self._launch_rec_sort_desc: bool = False  # False = lower→higher (asc), True = higher→lower (desc)
         self._load_watchlist()
 
         self._build_ui()
@@ -7767,12 +7770,18 @@ class StockPredictorApp(tk.Tk):
             "signal": "Signal", "w12": "~1–2w batch", "action": "Suggested action", "tac": "Tac",
             "live": "Live $", "day": "Day %",
         }
+        self._launch_rec_head_labels = dict(_lhead)
+        self._launch_rec_cols = _lcols
         _lw = {
             "rank": 36, "ticker": 68, "combined": 72, "signal": 96, "w12": 180,
             "action": 200, "tac": 44, "live": 78, "day": 62,
         }
         for c in _lcols:
-            self._launch_rec_tree.heading(c, text=_lhead[c])
+            self._launch_rec_tree.heading(
+                c,
+                text=_lhead[c],
+                command=lambda col=c: self._launch_rec_sort_by(col),
+            )
             self._launch_rec_tree.column(c, width=_lw[c], anchor="w")
         self._launch_rec_tree.pack(fill="x", pady=(6, 0))
         self._launch_rec_tree.bind("<Double-1>", self._on_launch_rec_double_click)
@@ -8768,12 +8777,111 @@ class StockPredictorApp(tk.Tk):
         finally:
             self._launch_rec_running = False
 
-    def _paint_launch_recommendations(self, rows: list, gen: int):
+    def _launch_rec_refresh_headers(self) -> None:
+        """Update Recommended picks column titles with sort direction (lower→higher / higher→lower)."""
+        tree = getattr(self, "_launch_rec_tree", None)
+        labels = getattr(self, "_launch_rec_head_labels", None)
+        cols = getattr(self, "_launch_rec_cols", None)
+        if not tree or not labels or not cols:
+            return
+        col = self._launch_rec_sort_col
+        desc = self._launch_rec_sort_desc
+        for c in cols:
+            base = labels.get(c, c)
+            if col == c:
+                # ▲ = lower→higher (asc), ▼ = higher→lower (desc)
+                arrow = " ▼" if desc else " ▲"
+                tree.heading(c, text=f"{base}{arrow}")
+            else:
+                tree.heading(c, text=base)
+
+    def _launch_rec_live_sort_val(self, r: ScreenerResult) -> float:
+        t = (getattr(r, "ticker", None) or "").strip().upper()
+        lp = self._live_prices.get(t) if t else None
+        if lp:
+            return float(lp[0])
+        lp0 = getattr(r, "last_price", None)
+        if lp0 is not None:
+            try:
+                v = float(lp0)
+                if v > 0:
+                    return v
+            except (TypeError, ValueError):
+                pass
+        return float("-inf")
+
+    def _launch_rec_day_sort_val(self, r: ScreenerResult) -> float:
+        t = (getattr(r, "ticker", None) or "").strip().upper()
+        lp = self._live_prices.get(t) if t else None
+        if lp:
+            return float(lp[1])
+        d1 = getattr(r, "return_1d_pct", None)
+        if d1 is not None:
+            try:
+                return float(d1)
+            except (TypeError, ValueError):
+                pass
+        return float("-inf")
+
+    def _launch_rec_sort_key(
+        self,
+        col: str,
+        r: ScreenerResult,
+        source_index: Dict[str, int],
+    ) -> Any:
+        """Return a sortable key for Recommended picks (consistent types per column)."""
+        if col == "rank":
+            return source_index.get((r.ticker or "").strip().upper(), 10**9)
+        if col == "ticker":
+            return (r.ticker or "").strip().upper()
+        if col == "combined":
+            return float(r.combined_score)
+        if col == "signal":
+            return (r.signal or "").strip().lower()
+        if col == "w12":
+            return batch_strategy_for_screener_row(r).strip().lower()
+        if col == "action":
+            return _recommended_action_for_pick(r).strip().lower()
+        if col == "tac":
+            return float(getattr(r, "tactical_score", 0.0))
+        if col == "live":
+            return self._launch_rec_live_sort_val(r)
+        if col == "day":
+            return self._launch_rec_day_sort_val(r)
+        return (r.ticker or "").strip().upper()
+
+    def _launch_rec_sorted_rows(self) -> List[ScreenerResult]:
+        rows = list(self._launch_rec_rows_source)
+        col = self._launch_rec_sort_col
+        if not rows or not col:
+            return rows
+        idx = {rr.ticker.upper(): i for i, rr in enumerate(self._launch_rec_rows_source)}
+        try:
+            return sorted(
+                rows,
+                key=lambda r: self._launch_rec_sort_key(col, r, idx),
+                reverse=self._launch_rec_sort_desc,
+            )
+        except Exception:
+            return rows
+
+    def _launch_rec_sort_by(self, col: str) -> None:
+        """Toggle sort: first click lower→higher, second click higher→lower on same column."""
+        if self._launch_rec_sort_col == col:
+            self._launch_rec_sort_desc = not self._launch_rec_sort_desc
+        else:
+            self._launch_rec_sort_col = col
+            self._launch_rec_sort_desc = False
+        self._launch_rec_refresh_headers()
+        self._launch_rec_fill_tree(self._launch_rec_gen)
+
+    def _launch_rec_fill_tree(self, gen: int) -> None:
         if gen != self._launch_rec_gen:
             return
         tree = getattr(self, "_launch_rec_tree", None)
         if not tree:
             return
+        rows = self._launch_rec_sorted_rows()
         for iid in tree.get_children():
             tree.delete(iid)
         ts = dt.datetime.now().strftime("%H:%M:%S")
@@ -8783,6 +8891,7 @@ class StockPredictorApp(tk.Tk):
                 text=(
                     f"Top {len(rows)} from {LAUNCH_REC_POOL_SIZE}-ticker sample  |  Updated {ts}  |  "
                     f"Live $ / Day % refresh with the app’s live feed (~2s). * = scan price until first live tick.  "
+                    f"Column headers: sort lower→higher / higher→lower.  "
                     f"Not financial advice."
                 ),
                 fg=DIM)
@@ -8817,6 +8926,15 @@ class StockPredictorApp(tk.Tk):
             except Exception:
                 pass
         self._launch_rec_after_id = self.after(LAUNCH_REC_REFRESH_MS, self._schedule_launch_recommendations)
+
+    def _paint_launch_recommendations(self, rows: list, gen: int):
+        if gen != self._launch_rec_gen:
+            return
+        tree = getattr(self, "_launch_rec_tree", None)
+        if not tree:
+            return
+        self._launch_rec_rows_source = list(rows)
+        self._launch_rec_fill_tree(gen)
 
     def _watchlist_add_selected_launch_rec(self):
         """Add selected Recommended picks row(s) to the watchlist (no Overview jump)."""
