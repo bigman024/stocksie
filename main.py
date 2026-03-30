@@ -88,6 +88,7 @@ from valuation_engine import (
     run_valuation,
     generate_valuation_report,
     ValuationResult,
+    normalize_dividend_yield_pct,
 )
 from tactical_metrics import compute_tactical_metrics
 from quant_analyst import (
@@ -717,6 +718,8 @@ def compose_prediction_summary_text(
     valuation: Any = None,
     last_price: Optional[float] = None,
     prediction_horizon_days: int = 5,
+    recommendation_confidence: Optional["RecommendationConfidence"] = None,
+    quant_conflicts: Optional[List[str]] = None,
 ) -> str:
     """
     In-depth narrative: what insiders vs outsiders imply about forward conditions,
@@ -768,6 +771,28 @@ def compose_prediction_summary_text(
         f"are people pricing in, and how does that line up with buy / hold / sell / short framing?” "
         f"Nothing here is a recommendation to trade."
     )
+    lines.append("")
+    lines.append("── How to read the two “confidence” ideas in this app ──")
+    lines.append(
+        "• Recommendation confidence (Overview headline after analysis): blends ML certainty with whether news, "
+        "valuation, and insider flow agree with the model — higher = fewer internal contradictions, "
+        "not a promise of profit."
+    )
+    lines.append(
+        "• ML model certainty: probability the price/insider classifier assigned to its chosen bull vs bear class "
+        "only; it can be high and still be wrong (regimes, overfit, thin data)."
+    )
+    lines.append(
+        "• Tactical (TAC) on the dashboard: liquidity + volatility + unusual volume — measures how ‘tradeable’ "
+        "the tape is, not whether price should rise or fall."
+    )
+    if recommendation_confidence is not None:
+        rc = recommendation_confidence
+        lines.append(
+            f"• This run: recommendation confidence ≈ {rc.pct:.0f}% ({rc.tier})  |  "
+            f"ML model certainty ≈ {rc.ml_certainty_pct:.0f}%."
+        )
+        lines.append(f"  ({rc.summary_line})")
     lines.append("")
 
     # ── Insiders (depth) ─────────────────────────────────────────────
@@ -886,9 +911,11 @@ def compose_prediction_summary_text(
     if ml_ready:
         ml_w = "BULLISH" if int(ml_direction) == 1 else "BEARISH"
         lines.append(
-            f"ML direction (educational classifier): {ml_w}, confidence {float(ml_confidence)*100:.1f}%. "
-            f"Horizon: features target ~{ph} trading days ahead (matches your Prediction Horizon setting). "
-            f"This is a statistical pattern on historical features — not a guarantee."
+            f"ML direction (educational classifier): {ml_w}; "
+            f"ML model certainty {float(ml_confidence)*100:.1f}% (probability on the chosen bull/bear class — "
+            f"not the same as recommendation confidence above). "
+            f"Horizon: features target ~{ph} trading days ahead. "
+            f"Statistical pattern on historical features — not a guarantee."
         )
     else:
         lines.append("ML: still training in this view.")
@@ -915,6 +942,11 @@ def compose_prediction_summary_text(
     else:
         lines.append("No valuation object in this run — see Fair Value Tracker when available.")
     lines.append("")
+    if quant_conflicts:
+        lines.append("── Cross-signal trade-offs (same signals as Quantitative Analyst) ──")
+        for c in quant_conflicts[:5]:
+            lines.append(f"  ⚠ {c}")
+        lines.append("")
 
     # ── Short interest ───────────────────────────────────────────────
     lines.append("── 5. Short interest & positioning (outsiders betting against the stock) ──")
@@ -1451,6 +1483,7 @@ class DataFetcher:
             entry = self._company_info_cache.get(key)
             if entry is not None and (now - entry[1]) < self._company_info_ttl:
                 out_m = entry[0].copy()
+                out_m["dividend_yield"] = normalize_dividend_yield_pct(out_m)
                 if len((out_m.get("long_business_summary") or "").strip()) < 50:
                     alt = _try_google_business_summary(
                         key,
@@ -1466,6 +1499,7 @@ class DataFetcher:
             disk_info = self._try_load_info_disk(key)
             if disk_info is not None:
                 out_disk = dict(disk_info)
+                out_disk["dividend_yield"] = normalize_dividend_yield_pct(out_disk)
                 self._company_info_cache[key] = (out_disk, now)
                 sm = (out_disk.get("long_business_summary") or "").strip()
                 if len(sm) < 50:
@@ -1482,14 +1516,7 @@ class DataFetcher:
                 return out_disk
         stock = yf.Ticker(ticker)
         info = stock.info or {}
-        dy = info.get("dividendYield") or 0
-        try:
-            dy = float(dy)
-            # Yahoo often returns decimal (0.04 = 4%); only convert when clearly decimal (0 < x < 1)
-            if 0 < dy < 1:
-                dy = dy * 100
-        except (TypeError, ValueError):
-            dy = 0
+        dy = normalize_dividend_yield_pct(info)
         # Map Yahoo exchange to Google Finance exchange (required for quote URL to load)
         yahoo_ex = (info.get("exchange") or "").strip().upper()
         exchange_map = {"NMS": "NASDAQ", "NGM": "NASDAQ", "NCM": "NASDAQ", "NYQ": "NYSE", "NYS": "NYSE", "PCX": "NYSEARCA"}
@@ -1521,6 +1548,7 @@ class DataFetcher:
         }
         # Rich profile fields for the extended Company/Asset overview panel
         _profile_keys = (
+            "currentPrice", "regularMarketPrice", "previousClose",
             "fullTimeEmployees", "city", "state", "country", "address1", "zip", "phone",
             "beta", "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "fiftyDayAverage", "twoHundredDayAverage",
             "52WeekChange", "SandP52WeekChange",
@@ -2643,6 +2671,94 @@ def generate_insider_report(flags):
     return "\n".join(lines)
 
 
+def compose_insider_takeaway_plain_english(
+    insider_df: Optional[pd.DataFrame],
+    price_df: Optional[pd.DataFrame],
+    flags: list,
+    insider_dict: Optional[dict] = None,
+) -> Tuple[str, str, str]:
+    """
+    One-glance headline + body for Overview (same pattern logic as _explain_insider_pattern).
+    Returns (headline, body, fg_key) where fg_key is GREEN_C, RED_C, ORANGE_C, ACCENT, or DIM.
+    """
+    insider_dict = insider_dict or {}
+    n_flags = len(flags or [])
+    if insider_df is None or insider_df.empty:
+        return (
+            "HOLD — no insider rows for this run (not enough data to say buy or sell from insiders).",
+            "Try a liquid US stock, or wait for filings to populate. Verify anything important on SEC EDGAR. "
+            "Education only — not advice.",
+            "DIM",
+        )
+
+    patterns = _explain_insider_pattern(insider_df, price_df)
+    score = 0
+    for p in patterns:
+        sig = str(p.get("signal", ""))
+        if sig == "STRONG_BULLISH":
+            score += 3
+        elif sig == "BULLISH":
+            score += 1
+        elif sig == "STRONG_BEARISH":
+            score -= 3
+        elif sig == "BEARISH":
+            score -= 1
+
+    net = int(insider_dict.get("net_insider") or 0)
+    ins_sc = float(insider_dict.get("insider_score") or 50.0)
+    tb = int(insider_dict.get("total_buys") or 0)
+    ts = int(insider_dict.get("total_sells") or 0)
+    if tb + ts > 0:
+        if net >= 2 and score >= -1:
+            score += 1
+        if net <= -2 and score <= 1:
+            score -= 1
+        if ins_sc >= 58 and net > 0:
+            score += 1
+        if ins_sc <= 42 and net < 0:
+            score -= 1
+
+    if score >= 5:
+        headline = "BUY (insiders) — strong insider buying skew vs selling in this window."
+        fg = "GREEN_C"
+    elif score >= 2:
+        headline = "LEAN BUY (insiders) — more buying than selling; still verify filings."
+        fg = "GREEN_C"
+    elif score <= -5:
+        headline = "SELL / avoid adding (insiders) — heavy selling skew; don’t ignore it."
+        fg = "RED_C"
+    elif score <= -2:
+        headline = "LEAN SELL (insiders) — tilt toward selling (many sells are routine—check Form 4s)."
+        fg = "RED_C"
+    elif not patterns and net > 0:
+        headline = "HOLD / mild BUY tilt — net buying but no big pattern flags."
+        fg = "ACCENT"
+    elif not patterns and net < 0:
+        headline = "HOLD / mild caution — net selling; often taxes or planned sales."
+        fg = "ORANGE_C"
+    else:
+        headline = "HOLD — mixed or light insider activity; no clear crowd signal."
+        fg = "ORANGE_C"
+
+    body_parts: List[str] = [
+        f"Counts in this window: {tb} buy clusters vs {ts} sells, net {net:+d}. "
+        f"Insider score {ins_sc:.0f}/100 (app’s 0–100 read).",
+    ]
+    if patterns:
+        p0 = patterns[0]
+        title = str(p0.get("title", "")).strip()
+        det = str(p0.get("detail", "")).strip()
+        if len(det) > 220:
+            det = det[:217] + "…"
+        body_parts.append(f"Top pattern: {title} — {det}")
+    if n_flags:
+        body_parts.append(
+            f"{n_flags} heuristic alert(s) below — “look closer,” not proof of wrongdoing."
+        )
+    body_parts.append("Confirm every line on SEC EDGAR. Education only — not advice.")
+    return headline, " ".join(body_parts), fg
+
+
 # ╔════════════════════════════════════════════════════════════════════╗
 # ║  SECTION 4B — INSIDER SCREENER ENGINE                              ║
 # ║  Scans a universe of stocks for insider activity & ML signals       ║
@@ -3114,7 +3230,7 @@ class ScreenerResult:
     # Short-term fair value = 10-day SMA of close (for screener column + filter)
     short_term_fv: Optional[float] = None
     short_term_verdict: str = "N/A"        # "Above short-term average" / "Near short-term average" / "Below short-term average"
-    dividend_yield: float = 0.0            # trailing dividend yield % (for Dividend focused filter)
+    dividend_yield: float = 0.0            # percent points from normalize_dividend_yield_pct()
     asset_type: str = "stock"              # stock | crypto | forex | commodity | etf | bond | cd
     # Price returns % for performance filter (today = 1d, week = 5d, month = 21d, year = 252d)
     return_1d_pct: Optional[float] = None
@@ -3527,17 +3643,17 @@ def _recommended_action_for_pick(r: ScreenerResult) -> str:
     if sig in ("STRONG BUY", "BUY") and val == "Undervalued" and tac >= 55:
         return "Research long — value + setup"
     if sig in ("STRONG BUY", "BUY") and tac >= 56 and rvol >= 1.15:
-        return "Tactical long — momentum"
+        return "Tactical long — momentum (Tac = activity, not direction)"
     if sig in ("STRONG BUY", "BUY"):
-        return "Cautious long — confirm thesis"
+        return "Cautious long — composite bullish; confirm vs news & horizon"
     if val == "Undervalued" and sig == "NEUTRAL":
         return "Value watchlist"
     if sig in ("SELL", "STRONG SELL") and tac >= 50:
-        return "Avoid / fade strength"
+        return "Avoid / fade bounce risk (weak composite but hot tape — not a buy)"
     if sig in ("SELL", "STRONG SELL"):
         return "Avoid / trim bias"
     if tac >= 58:
-        return "Tradeable — size risk"
+        return "Tradeable setup — size risk (Tac high = liquid/volatile, not bull/bear)"
     return "Watch / no edge"
 
 
@@ -3747,7 +3863,9 @@ def _filter_screener_results(results: list, filter_name: str) -> list:
             if low_vol:
                 out.append(r)
         elif filter_name == "Dividend focused":
-            if getattr(r, "dividend_yield", 0) >= 2.0:
+            dy = float(getattr(r, "dividend_yield", 0) or 0)
+            # Percent points (e.g. 1.03) or legacy decimal yield in (0,1)
+            if dy >= 1.0 or (0 < dy < 1 and dy >= 0.02):
                 out.append(r)
         elif filter_name == "Short-term momentum":
             # Tactical quality + underpriced + participation (not just fair value vs 10d)
@@ -4207,6 +4325,130 @@ def _action_verdict(
         return "SHORT", "Short-term"
 
 
+@dataclass(frozen=True)
+class RecommendationConfidence:
+    """How aligned the app's inputs are with the directional story (not P(profit))."""
+
+    pct: float
+    tier: str
+    ml_certainty_pct: float
+    summary_line: str
+
+
+def _valuation_data_limited_for_rec(valuation: Any) -> bool:
+    if valuation is None:
+        return True
+    cv = getattr(valuation, "composite_verdict", "") or ""
+    return "LIMITED" in cv.upper() or "INSUFFICIENT" in cv.upper()
+
+
+def compute_recommendation_confidence(
+    *,
+    ml_direction: int,
+    ml_confidence: float,
+    news_stance: str,
+    valuation_undervalued: bool,
+    valuation_overvalued: bool,
+    valuation_limited: bool,
+    insider_score: float,
+    net_insider: int,
+    quant_conflicts: Optional[List[str]] = None,
+    factor_conviction: str,
+) -> RecommendationConfidence:
+    """
+    Single 0–100% style score for "how confident the program is in its overall read"
+    (ML + news + valuation + insiders − conflicts). Distinct from raw ML class probability.
+    """
+    qc = list(quant_conflicts or [])
+    mc = float(np.clip(float(ml_confidence or 0.0), 0.0, 1.0))
+    ml_certainty_pct = round(mc * 100.0, 1)
+
+    score = 52.0
+    score += (mc - 0.5) * 44.0
+
+    st = (news_stance or "NEUTRAL").strip().upper()
+    if st == "NEUTRAL":
+        score -= 2.0
+    elif (st == "BULLISH" and ml_direction == 1) or (st == "BEARISH" and ml_direction == 0):
+        score += 14.0
+    elif (st == "BEARISH" and ml_direction == 1) or (st == "BULLISH" and ml_direction == 0):
+        score -= 22.0
+
+    if not valuation_limited:
+        if ml_direction == 1:
+            if valuation_undervalued:
+                score += 11.0
+            elif valuation_overvalued:
+                score -= 12.0
+        else:
+            if valuation_overvalued:
+                score += 11.0
+            elif valuation_undervalued:
+                score -= 10.0
+    else:
+        score -= 14.0
+
+    ins = float(insider_score or 0.0)
+    net = int(net_insider or 0)
+    if ml_direction == 1 and net >= 1 and ins >= 52.0:
+        score += 8.0
+    elif ml_direction == 0 and net <= -1 and ins <= 48.0:
+        score += 8.0
+    elif ml_direction == 1 and net <= -2 and ins < 45.0:
+        score -= 7.0
+    elif ml_direction == 0 and net >= 2 and ins > 58.0:
+        score -= 7.0
+
+    n_conf = min(len(qc), 4)
+    score -= 11.0 * n_conf
+
+    conv = (factor_conviction or "").upper()
+    if "VERY HIGH" in conv:
+        score += 6.0
+    elif "HIGH" in conv and "VERY" not in conv:
+        score += 3.0
+    elif "LOW" in conv or "MIXED" in conv:
+        score -= 9.0
+
+    pct = float(np.clip(round(score, 1), 6.0, 96.0))
+    if pct >= 72.0:
+        tier = "HIGH"
+    elif pct >= 48.0:
+        tier = "MEDIUM"
+    else:
+        tier = "LOW"
+
+    parts = [
+        f"blend of ML certainty ({ml_certainty_pct:.0f}%), news vs model, valuation & insiders",
+    ]
+    if n_conf:
+        parts.append(f"{n_conf} cross-signal warning(s) applied")
+    summary_line = " — ".join(parts)
+    return RecommendationConfidence(
+        pct=pct,
+        tier=tier,
+        ml_certainty_pct=ml_certainty_pct,
+        summary_line=summary_line,
+    )
+
+
+OVERVIEW_SIGNALS_LEGEND = (
+    "How to read signals: "
+    "Recommendation confidence = how much ML, news stance, valuation, and insiders agree with each other "
+    "(not odds of profit). "
+    "ML model certainty = probability the price model put on its chosen bull/bear class only. "
+    "Tactical (TAC) = liquidity + volatility + volume activity — tradeability, not up vs down. "
+    "News stance = headline scan in this app, separate from Yahoo analyst ratings."
+)
+
+SCREENER_SIGNALS_LEGEND = (
+    "Recommended picks: Signal = composite (analysts + ML/insider score + simple FV vs price). "
+    "Tac = tape quality (RVOL, range, liquidity), not direction. "
+    "Suggested action uses Signal + Tac + valuation — not the Overview BUY/SHORT line. "
+    "Sort columns with headers (▲/▼)."
+)
+
+
 def _categorize_news(title: str, summary: str = "") -> dict:
     """Categorize a news item by type and estimate its price impact."""
     text = (title + " " + summary).lower()
@@ -4551,7 +4793,9 @@ def generate_analysis_narrative(
         ticker: str, info: dict, price_df: pd.DataFrame,
         insider_df: pd.DataFrame, flags: list, news_items: list,
         direction: int, confidence: float, results: dict,
-        feature_df: pd.DataFrame, horizon: int) -> str:
+        feature_df: pd.DataFrame, horizon: int,
+        recommendation_confidence: Optional[RecommendationConfidence] = None,
+) -> str:
     """
     Generate a comprehensive narrative explaining WHY the stock is predicted
     to go up or down, combining insider activity, news, and technicals.
@@ -4568,7 +4812,17 @@ def generate_analysis_narrative(
     lines.append("=" * 75)
     lines.append(f"  WHY {ticker} IS PREDICTED {arrow}")
     lines.append(f"  {name}  |  {sector}  |  {industry}")
-    lines.append(f"  Current Price: ${last_price:,.2f}  |  Confidence: {confidence * 100:.1f}%")
+    lines.append(f"  Current Price: ${last_price:,.2f}")
+    if recommendation_confidence is not None:
+        rc = recommendation_confidence
+        lines.append(
+            f"  Recommendation confidence: {rc.pct:.1f}% ({rc.tier})  |  "
+            f"ML model certainty: {rc.ml_certainty_pct:.1f}% (predicted class probability)"
+        )
+    else:
+        lines.append(
+            f"  ML model certainty: {confidence * 100:.1f}% (probability on predicted bull/bear class)"
+        )
     lines.append(f"  Prediction Horizon: {horizon} trading days")
     lines.append(f"  Generated: {dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append("=" * 75)
@@ -5103,9 +5357,9 @@ def generate_analysis_narrative(
 
     if confidence > 0.7:
         if direction == 1:
-            bull_factors.append(f"High ML confidence ({confidence*100:.1f}%)")
+            bull_factors.append(f"Strong ML model certainty ({confidence*100:.1f}% on predicted class)")
         else:
-            bear_factors.append(f"High ML confidence ({confidence*100:.1f}%)")
+            bear_factors.append(f"Strong ML model certainty ({confidence*100:.1f}% on predicted class)")
 
     lines.append("  REASONS IT COULD GO UP:")
     if bull_factors:
@@ -5136,7 +5390,12 @@ def generate_analysis_narrative(
     lines.append(f"  Overall Signal: {arrow}")
     lines.append(f"  Signal Strength: {conviction} "
                  f"({len(bull_factors)} bull vs {len(bear_factors)} bear factors)")
-    lines.append(f"  ML Confidence: {confidence*100:.1f}%")
+    lines.append(
+        f"  ML model certainty: {confidence*100:.1f}%  |  "
+        f"Recommendation confidence: {recommendation_confidence.pct:.1f}% ({recommendation_confidence.tier})"
+        if recommendation_confidence is not None
+        else f"  ML model certainty: {confidence*100:.1f}%"
+    )
     lines.append("")
     lines.append("  ⚠ DISCLAIMER: This analysis is for educational and research")
     lines.append("  purposes only. It is NOT financial advice. Past insider trading")
@@ -6537,6 +6796,11 @@ class StockPredictorApp(tk.Tk):
                                      text="Search any stock above to get full analysis, fair value, and news sentiment.",
                                      font=FONT_H1, bg=BG_CARD, fg=DIM)
         self._pred_label.pack(anchor="w")
+        self._pred_conf_sub = tk.Label(
+            pred_card,
+            text="After analysis: recommendation confidence (whole-app agreement) vs ML model certainty (class probability).",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=920, justify="left")
+        self._pred_conf_sub.pack(anchor="w", pady=(6, 0))
 
         # ── COMPANY INFO BOX ─────────────────────────────────────────
         _, info_card = _make_card(f, title=None, padx=20, pady=10,
@@ -6546,6 +6810,11 @@ class StockPredictorApp(tk.Tk):
                                       font=FONT, bg=BG_CARD, fg=DIM,
                                       wraplength=900, justify="left")
         self._pred_detail.pack(anchor="w")
+        tk.Label(
+            info_card,
+            text=OVERVIEW_SIGNALS_LEGEND,
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=920, justify="left",
+        ).pack(anchor="w", pady=(8, 0))
 
         # ── Company/Asset overview (extended dossier) ─────────────────
         _, overview_card = _make_card(
@@ -6796,6 +7065,11 @@ class StockPredictorApp(tk.Tk):
             verdict_card, text="",
             font=("Segoe UI", 9), bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
         self._action_holding_label.pack(anchor="w", pady=(2, 0))
+        self._app_rec_confidence_label = tk.Label(
+            verdict_card,
+            text="Recommendation confidence appears after analysis (ML + news + valuation + insiders − conflicts).",
+            font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=DIM, wraplength=880, justify="left")
+        self._app_rec_confidence_label.pack(anchor="w", pady=(8, 0))
         # Hold period + source set in _update_ui
 
         # ── LIVE PRICE TICKER BOX ────────────────────────────────────
@@ -7073,12 +7347,71 @@ class StockPredictorApp(tk.Tk):
 
     def _build_insider(self, parent):
         """Insider SEC report — lives on Overview (scroll below summary)."""
+        _, takeaway_card = _make_card(
+            parent,
+            title="Insider takeaway (plain buy/sell/hold read · education only)",
+            title_fg=GREEN_C,
+            border_color="#15803d",
+            padx=16,
+            pady=12,
+            margin_y=(8, 4),
+        )
+        self._insider_takeaway_headline = tk.Label(
+            takeaway_card,
+            text="Run Search & Analyze for a plain BUY / SELL / HOLD read from insider filings.",
+            font=("Segoe UI", 14, "bold"),
+            bg=BG_CARD,
+            fg=DIM,
+            wraplength=920,
+            justify="left",
+        )
+        self._insider_takeaway_headline.pack(anchor="w")
+        self._insider_takeaway_body = tk.Label(
+            takeaway_card,
+            text=(
+                "Headline = simple command from buys vs sells and patterns; body = counts + one detail line. "
+                "Always confirm on SEC EDGAR."
+            ),
+            font=FONT_SM,
+            bg=BG_CARD,
+            fg=DIM,
+            wraplength=920,
+            justify="left",
+        )
+        self._insider_takeaway_body.pack(anchor="w", pady=(8, 0))
+        tk_btn = tk.Frame(takeaway_card, bg=BG_CARD)
+        tk_btn.pack(anchor="w", pady=(10, 0))
+        tk.Button(
+            tk_btn,
+            text="Open full insider & alert report (new window)",
+            font=FONT_SM,
+            bg=BG_SECTION,
+            fg=ACCENT,
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._show_insider_alerts_window,
+        ).pack(side="left", padx=(0, 8))
+        tk.Button(
+            tk_btn,
+            text="Scroll to detailed report on Overview",
+            font=FONT_SM,
+            bg=BG_SECTION,
+            fg=ORANGE_C,
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._scroll_dashboard_to_insider_detail,
+        ).pack(side="left")
+
         # Header card
-        _, hdr_card = _make_card(parent, title="Insider Intelligence",
+        _, hdr_card = _make_card(parent, title="Insider Intelligence — heuristic alerts",
                                   title_fg=ORANGE_C, border_color=ORANGE_C,
                                   padx=16, pady=10, margin_y=(8, 4))
         tk.Label(hdr_card, text="SEC EDGAR Form 4 filings + Yahoo Finance insider data  |  "
-                 "Detects cluster trades, outsized trades, pre-move trades, contrarian buys",
+                 "Cluster / outsized / pre-move / contrarian pattern flags (educational — verify on EDGAR)",
                  font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=900,
                  justify="left").pack(anchor="w")
 
@@ -7095,6 +7428,71 @@ class StockPredictorApp(tk.Tk):
         self._insider_text.insert("1.0",
             "\n\n    Run Search & Analyze on a ticker to see insider intelligence here.\n\n"
             "    Or use the Screener tab and double-click a row.\n")
+
+    def _paint_insider_takeaway(
+        self,
+        insider_df: Optional[pd.DataFrame],
+        price_df: Optional[pd.DataFrame],
+        flags: list,
+        insider_dict: Optional[dict],
+    ) -> None:
+        hl = getattr(self, "_insider_takeaway_headline", None)
+        if not hl:
+            return
+        h, b, fk = compose_insider_takeaway_plain_english(
+            insider_df, price_df, flags or [], insider_dict,
+        )
+        fg_map = {
+            "GREEN_C": GREEN_C, "RED_C": RED_C, "ORANGE_C": ORANGE_C,
+            "ACCENT": ACCENT, "DIM": DIM,
+        }
+        hl.config(text=h, fg=fg_map.get(fk, DIM))
+        body = getattr(self, "_insider_takeaway_body", None)
+        if body:
+            body.config(text=b, fg=FG)
+
+    def _show_insider_alerts_window(self) -> None:
+        flags = getattr(self, "_flags", None) or []
+        body = generate_insider_report(flags)
+        win = tk.Toplevel(self)
+        win.title("Insider alerts — full report")
+        win.configure(bg=BG)
+        win.geometry("780x640")
+        outer = tk.Frame(win, bg=BG)
+        outer.pack(fill="both", expand=True, padx=10, pady=10)
+        tk.Label(
+            outer,
+            text="Heuristic pattern flags from Form 4–style data. Verify every line on SEC EDGAR. Not investment advice.",
+            font=FONT_XS, bg=BG, fg=DIM, wraplength=720, justify="left",
+        ).pack(anchor="w")
+        st = scrolledtext.ScrolledText(
+            outer, font=FONT_MONO, bg=BG_SECTION, fg=FG,
+            wrap="word", height=30, insertbackground=FG,
+            relief="flat", highlightthickness=1,
+            highlightbackground=BG_CARD_BORDER,
+        )
+        st.pack(fill="both", expand=True, pady=(8, 0))
+        st.insert("1.0", body or "")
+        st.configure(state="disabled")
+
+    def _scroll_dashboard_to_insider_detail(self) -> None:
+        """Scroll Overview canvas so the detailed insider report is in view."""
+        self.update_idletasks()
+        inner = getattr(self, "_dash_inner", None)
+        canvas = getattr(self, "_dash_canvas", None)
+        widget = getattr(self, "_insider_text", None)
+        if not inner or not canvas or not widget:
+            return
+        try:
+            y_inner = inner.winfo_rooty()
+            y_target = widget.winfo_rooty()
+            offset = max(0, y_target - y_inner - 24)
+            ih = max(int(inner.winfo_height()), 1)
+            frac = min(0.999, max(0.0, offset / float(ih)))
+            canvas.yview_moveto(frac)
+            widget.focus_set()
+        except tk.TclError:
+            pass
 
     def _build_models_dialog(self):
         """ML accuracy + feature importance — separate window (advanced)."""
@@ -7724,13 +8122,12 @@ class StockPredictorApp(tk.Tk):
         sc_canvas.configure(yscrollcommand=sc_scroll.set)
         sc_canvas.pack(side="left", fill="both", expand=True)
         sc_scroll.pack(side="right", fill="y")
-        sc_canvas.bind("<Configure>", lambda e: sc_canvas.itemconfig("inner", width=e.width))
+        def _on_screener_canvas_configure(event):
+            sc_canvas.itemconfig("inner", width=event.width)
+
+        sc_canvas.bind("<Configure>", _on_screener_canvas_configure)
         self._screener_canvas = sc_canvas
-        # Fullscreen reparent restore (pack kwargs for each section outer frame)
-        self._rec_picks_pack_kw = dict(side="top", fill="x", expand=False, padx=12, pady=(8, 4))
-        self._tree_screener_pack_kw = dict(side="top", fill="both", expand=True, padx=12, pady=(2, 2))
-        self._scan_detail_pack_kw = dict(side="top", fill="both", expand=True, padx=12, pady=(2, 8))
-        self._screener_fs_payload = None  # {outer, host, restore_kw} while section is fullscreen
+        self._screener_fs_win = None  # Toplevel when screener section is opened fullscreen
 
         f = self._screener_inner
 
@@ -7760,6 +8157,11 @@ class StockPredictorApp(tk.Tk):
             text="Loading recommendations… (scans a random subset of the index universe; first run may take a few minutes)",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=1100, justify="left")
         self._launch_rec_status.pack(anchor="w")
+        tk.Label(
+            rec_card,
+            text=SCREENER_SIGNALS_LEGEND,
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=1050, justify="left",
+        ).pack(anchor="w", pady=(4, 0))
         _lcols = ("rank", "ticker", "combined", "signal", "w12", "action", "tac", "live", "day")
         self._launch_rec_tree = ttk.Treeview(
             rec_card, columns=_lcols, show="headings", height=10,
@@ -8135,154 +8537,235 @@ class StockPredictorApp(tk.Tk):
         except tk.TclError:
             pass
 
-    def _screener_pack_restore_kw(self, outer: tk.Widget, base_kw: dict) -> dict:
-        """
-        Copy pack kwargs and add ``before=`` the next sibling so that after pack_forget,
-        repacking restores the original vertical order (otherwise Tk appends to the end).
-        """
-        kw = dict(base_kw)
-        try:
-            master = outer.master
-            slaves = list(master.pack_slaves())
-            idx = slaves.index(outer)
-            if idx + 1 < len(slaves):
-                nxt = slaves[idx + 1]
-                if nxt.winfo_exists():
-                    kw["before"] = nxt
-        except (ValueError, tk.TclError):
-            pass
-        return kw
-
-    def _close_screener_section_fullscreen(self):
-        """Restore a screener section from fullscreen overlay back into the tab layout."""
-        p = getattr(self, "_screener_fs_payload", None)
-        if not p:
-            return
-        outer = p["outer"]
-        host = p["host"]
-        restore_kw = p["restore_kw"]
-        self._screener_fs_payload = None
-        try:
-            if outer.winfo_exists():
-                outer.pack_forget()
-                rw = dict(restore_kw)
-                before = rw.pop("before", None)
-                if before is not None:
-                    try:
-                        if before.winfo_exists():
-                            rw["before"] = before
-                    except tk.TclError:
-                        pass
-                outer.pack(**rw)
-        except tk.TclError:
-            pass
-        try:
-            if host.winfo_exists():
-                host.place_forget()
-                host.destroy()
-        except tk.TclError:
-            pass
+    def _close_screener_fullscreen_window(self) -> None:
+        """Close screener fullscreen Toplevel if open."""
+        win = getattr(self, "_screener_fs_win", None)
+        self._screener_fs_win = None
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
         self.after_idle(self._screener_refresh_scrollregion)
 
-    def _open_screener_section_fullscreen(self, outer, title: str, restore_kw: dict):
-        """
-        Expand one screener card over the whole Screener tab scroll area.
+    def _apply_screener_popup_tree_tags(self, tree: ttk.Treeview) -> None:
+        """Match main screener row colors on a cloned Treeview."""
+        tree.tag_configure("strong_buy", background="#0d3320", foreground="#00d4aa")
+        tree.tag_configure("buy", background="#1a2e1a", foreground="#7bed9f")
+        tree.tag_configure("neutral", background="#2d2a1a", foreground="#ffd43b")
+        tree.tag_configure("sell", background="#2e1a1a", foreground="#ff9f43")
+        tree.tag_configure("strong_sell", background="#3d1515", foreground="#ff4757")
+        tree.tag_configure("score_up", background="#0a3d1f")
+        tree.tag_configure("score_down", background="#3d1515")
+        tree.tag_configure("new_entry", background="#1a1a3d")
 
-        Tk's pack(slave, in_=toplevel) is invalid when the slave lives under an inner
-        frame (toplevel is not a descendant of that frame), so the old Toplevel
-        approach raised TclError after pack_forget() — leaving the section gone.
-        Using a host Frame on _screener_inner satisfies pack rules and reliably lifts
-        above sibling cards via place + tkraise.
-        """
-        self._close_screener_section_fullscreen()
-
-        def close_fs(_=None):
-            self._close_screener_section_fullscreen()
-
-        restore_effective = self._screener_pack_restore_kw(outer, restore_kw)
-
-        host = tk.Frame(self._screener_inner, bg=BG, highlightthickness=0)
-        topbar = tk.Frame(host, bg=BG_CARD_ALT, highlightthickness=1,
-                          highlightbackground=BG_CARD_BORDER)
-        topbar.pack(side="top", fill="x")
-        tk.Label(
-            topbar, text=title, font=FONT_SM, bg=BG_CARD_ALT, fg=ACCENT,
-        ).pack(side="left", padx=10, pady=6)
-        tk.Button(
-            topbar, text="Exit fullscreen (Esc)", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
-            relief="flat", padx=12, pady=4, cursor="hand2", command=close_fs,
-        ).pack(side="right", padx=8, pady=4)
-        body = tk.Frame(host, bg=BG)
-        body.pack(side="top", fill="both", expand=True)
-
-        failed = True
-        try:
-            outer.pack_forget()
-            host.place(relx=0, rely=0, relwidth=1, relheight=1)
-            host.lift()
-            outer.pack(in_=body, fill="both", expand=True)
-            failed = False
-        except tk.TclError as exc:
-            logger.warning("Screener fullscreen failed: %s", exc)
-        if failed:
-            try:
-                if outer.winfo_exists():
-                    rw = dict(restore_effective)
-                    b = rw.pop("before", None)
-                    if b is not None and b.winfo_exists():
-                        rw["before"] = b
-                    outer.pack(**rw)
-            except tk.TclError:
-                pass
-            try:
-                host.destroy()
-            except tk.TclError:
-                pass
+    def _clone_flat_treeview(self, src: Optional[ttk.Treeview], dst: ttk.Treeview) -> None:
+        """Copy columns, headings, and root-level rows from src into dst (new window)."""
+        if src is None:
             return
+        try:
+            cols = src.cget("columns")
+        except tk.TclError:
+            return
+        for c in cols:
+            try:
+                dst.column(
+                    c,
+                    width=src.column(c, "width"),
+                    minwidth=src.column(c, "minwidth"),
+                    anchor=src.column(c, "anchor"),
+                )
+                dst.heading(c, text=src.heading(c, "text"))
+            except tk.TclError:
+                pass
+        for iid in src.get_children(""):
+            try:
+                dst.insert(
+                    "",
+                    "end",
+                    values=src.item(iid, "values"),
+                    tags=src.item(iid, "tags"),
+                )
+            except tk.TclError:
+                pass
 
-        host.bind("<Escape>", close_fs)
-        self._screener_fs_payload = {
-            "outer": outer, "host": host, "restore_kw": restore_effective,
-        }
+    def _on_popup_screener_double_click(self, event):
+        tree = event.widget
+        if not isinstance(tree, ttk.Treeview):
+            return
+        sel = tree.selection()
+        if not sel:
+            return
+        ticker = self._screener_ticker_from_row_values(tree.item(sel[0], "values"))
+        if not ticker:
+            return
+        self._selected_screener_ticker = ticker
+        self._analyze_selected_stock()
+
+    def _on_popup_launch_rec_double_click(self, event):
+        tree = event.widget
+        if not isinstance(tree, ttk.Treeview):
+            return
+        sel = tree.selection()
+        if not sel:
+            return
+        vals = tree.item(sel[0], "values")
+        if len(vals) < 2:
+            return
+        tick = str(vals[1]).strip().upper()
+        if not tick:
+            return
+        self._ticker_var.set(tick)
+        if not self._run_analysis():
+            return
+        self._jump_after_analysis = True
+
+    def _open_screener_fullscreen_window(self, mode: str, title: str) -> None:
+        """
+        Open Recommended picks, Insider results table, or Scan details in a separate window.
+
+        Tk cannot move packed widgets into another Toplevel, so Treeviews are cloned;
+        the main tab keeps the live tables. Double-click in the popup matches main behavior.
+        """
+        self._close_screener_fullscreen_window()
+
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.configure(bg=BG)
+        win.minsize(720, 420)
+        try:
+            win.transient(self)
+        except tk.TclError:
+            pass
+        self._screener_fs_win = win
+
+        def _close(_=None):
+            self._close_screener_fullscreen_window()
+
+        top = tk.Frame(win, bg=BG_CARD_ALT, highlightthickness=1,
+                       highlightbackground=BG_CARD_BORDER)
+        top.pack(side="top", fill="x")
+        tk.Label(top, text=title, font=FONT_SM, bg=BG_CARD_ALT, fg=ACCENT).pack(
+            side="left", padx=12, pady=8)
+        tk.Button(
+            top, text="Close (Esc)", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=14, pady=4, cursor="hand2", command=_close,
+        ).pack(side="right", padx=10, pady=6)
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.bind("<Escape>", lambda e: _close())
+
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+
+        try:
+            win.state("zoomed")
+        except tk.TclError:
+            try:
+                win.attributes("-zoomed", True)
+            except tk.TclError:
+                win.geometry("1400x850")
+
+        if mode == "scan_detail":
+            src = getattr(self, "_screen_detail", None)
+            txt = scrolledtext.ScrolledText(
+                body, font=FONT_MONO_SM, bg=BG_SECTION, fg=FG,
+                insertbackground=FG, relief="flat", wrap="word",
+                highlightthickness=1, highlightbackground=BG_CARD_BORDER,
+                highlightcolor=BG_CARD_BORDER,
+            )
+            txt.pack(fill="both", expand=True)
+            if src is not None:
+                try:
+                    txt.insert("1.0", src.get("1.0", "end"))
+                except tk.TclError:
+                    txt.insert("1.0", "(Could not read scan details.)")
+            txt.config(state="disabled")
+        elif mode == "screener_tree":
+            hint = tk.Label(
+                body,
+                text="Snapshot of the table below — live updates continue on the Screener tab. Double-click a row to analyze.",
+                font=FONT_XS, bg=BG, fg=DIM, wraplength=900, justify="left",
+            )
+            hint.pack(anchor="w", pady=(0, 6))
+            wrap = tk.Frame(body, bg=BG)
+            wrap.pack(fill="both", expand=True)
+            vsb = ttk.Scrollbar(wrap, orient="vertical")
+            hsb = ttk.Scrollbar(wrap, orient="horizontal")
+            pop = ttk.Treeview(
+                wrap,
+                columns=self._screener_scr_cols,
+                show="headings",
+                style="Screener.Treeview",
+                selectmode="extended",
+            )
+            vsb.config(command=pop.yview)
+            hsb.config(command=pop.xview)
+            pop.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+            pop.grid(row=0, column=0, sticky="nsew")
+            vsb.grid(row=0, column=1, sticky="ns")
+            hsb.grid(row=1, column=0, sticky="ew")
+            wrap.grid_rowconfigure(0, weight=1)
+            wrap.grid_columnconfigure(0, weight=1)
+            self._apply_screener_popup_tree_tags(pop)
+            self._clone_flat_treeview(getattr(self, "_screen_tree", None), pop)
+            pop.bind("<Double-1>", self._on_popup_screener_double_click)
+            pop.bind("<Return>", self._on_popup_screener_double_click)
+        elif mode == "launch_rec":
+            hint = tk.Label(
+                body,
+                text="Snapshot — sort on the main Screener tab for live resort. Double-click a row to analyze.",
+                font=FONT_XS, bg=BG, fg=DIM, wraplength=900, justify="left",
+            )
+            hint.pack(anchor="w", pady=(0, 6))
+            wrap = tk.Frame(body, bg=BG)
+            wrap.pack(fill="both", expand=True)
+            vsb = ttk.Scrollbar(wrap, orient="vertical")
+            hsb = ttk.Scrollbar(wrap, orient="horizontal")
+            _lc = getattr(self, "_launch_rec_cols", ())
+            pop = ttk.Treeview(
+                wrap, columns=_lc, show="headings", height=24, selectmode="extended",
+            )
+            vsb.config(command=pop.yview)
+            hsb.config(command=pop.xview)
+            pop.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+            pop.grid(row=0, column=0, sticky="nsew")
+            vsb.grid(row=0, column=1, sticky="ns")
+            hsb.grid(row=1, column=0, sticky="ew")
+            wrap.grid_rowconfigure(0, weight=1)
+            wrap.grid_columnconfigure(0, weight=1)
+            self._clone_flat_treeview(getattr(self, "_launch_rec_tree", None), pop)
+            pop.bind("<Double-1>", self._on_popup_launch_rec_double_click)
+            pop.bind("<Return>", self._on_popup_launch_rec_double_click)
+        else:
+            tk.Label(body, text="Unknown fullscreen mode.", bg=BG, fg=RED_C).pack()
+
         try:
             self._nb.select(self._tab_screener)
         except tk.TclError:
             pass
-        try:
-            self._screener_canvas.yview_moveto(0)
-        except tk.TclError:
-            pass
 
-        def _focus_host():
+        def _focus_win():
             try:
-                if host.winfo_exists():
-                    host.tkraise()
-                    host.focus_set()
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_force()
             except tk.TclError:
                 pass
 
-        self.after_idle(_focus_host)
+        self.after_idle(_focus_win)
 
     def _fullscreen_recommended_picks(self):
-        self._open_screener_section_fullscreen(
-            self._rec_picks_outer,
-            "Recommended picks — fullscreen",
-            self._rec_picks_pack_kw,
-        )
+        self._open_screener_fullscreen_window(
+            "launch_rec", "Recommended picks — full window")
 
     def _fullscreen_screener_table(self):
-        self._open_screener_section_fullscreen(
-            self._tree_screener_outer,
-            "Insider screener — fullscreen",
-            self._tree_screener_pack_kw,
-        )
+        self._open_screener_fullscreen_window(
+            "screener_tree", "Insider screener — full window")
 
     def _fullscreen_scan_details(self):
-        self._open_screener_section_fullscreen(
-            self._scan_detail_outer,
-            "Scan details — fullscreen",
-            self._scan_detail_pack_kw,
-        )
+        self._open_screener_fullscreen_window(
+            "scan_detail", "Scan details — full window")
 
     def _build_market_sectors(self):
         """Market & Sectors tab removed; init vars for background sentiment (status bar)."""
@@ -9219,10 +9702,7 @@ class StockPredictorApp(tk.Tk):
         def _div_y():
             try:
                 y = getattr(r, "dividend_yield", 0) or 0
-                fv = float(y)
-                if 0 < fv < 1:
-                    fv *= 100
-                return (0, fv)
+                return (0, float(y))
             except (TypeError, ValueError):
                 return (1, 0.0)
 
@@ -9423,8 +9903,6 @@ class StockPredictorApp(tk.Tk):
             div_y = getattr(r, "dividend_yield", 0) or 0
             try:
                 div_pct = float(div_y)
-                if 0 < div_pct < 1:
-                    div_pct = div_pct * 100  # decimal (0.01) -> percent (1.0)
                 div_str = f"{div_pct:.2f}%" if div_pct > 0 else "—"
             except (TypeError, ValueError):
                 div_str = "—"
@@ -10170,8 +10648,8 @@ class StockPredictorApp(tk.Tk):
                      f"20d range {tac_d['range_pct_20d']:.1f}%  |  ~${tac_d['dollar_adv_millions']:.1f}M/day",
                 fg=ACCENT if tac_d["tactical_score"] >= 58 else DIM)
             self._tactical_dash_detail.config(
-                text="Higher score = unusual volume, meaningful daily range vs price, and liquidity — "
-                     "better for short-term % moves than price vs 10d average alone.",
+                text="Tactical score = liquidity + volatility + volume vs average (how ‘active’ the tape is). "
+                     "It does not predict up vs down — use ML direction & recommendation confidence for bias.",
                 fg=DIM)
             self._tactical_dash_frame.pack(anchor="w", pady=(10, 0))
         elif getattr(self, "_tactical_dash_frame", None):
@@ -10259,6 +10737,11 @@ class StockPredictorApp(tk.Tk):
             ml_direction=0,
             ml_confidence=0.0,
         )
+        _idict_early = _score_insider_activity(
+            insider_df if insider_df is not None else pd.DataFrame(),
+            price_df if price_df is not None else pd.DataFrame(),
+        )
+        self._paint_insider_takeaway(insider_df, price_df, flags, _idict_early)
 
         for w in self._stats_frame.winfo_children():
             w.destroy()
@@ -10323,8 +10806,12 @@ class StockPredictorApp(tk.Tk):
 
         arrow = "BULLISH (UP)" if direction == 1 else "BEARISH (DOWN)"
         color = GREEN_C if direction == 1 else RED_C
-        self._pred_label.config(
-            text=f"{ticker}  ->  {arrow}   ({confidence*100:.1f}% confidence)", fg=color)
+        self._pred_label.config(text=f"{ticker}  →  {arrow}", fg=color)
+        if getattr(self, "_pred_conf_sub", None):
+            self._pred_conf_sub.config(
+                text="Recommendation confidence fills in after cross-checking news, valuation & insiders…",
+                fg=DIM,
+            )
         last_price = price_df["Close"].iloc[-1]
         self._pred_detail.config(text=(
             f"Company: {info.get('name', ticker)}  |  Sector: {info.get('sector','N/A')}  |  "
@@ -10384,12 +10871,13 @@ class StockPredictorApp(tk.Tk):
         div_yield = info.get("dividend_yield") or (getattr(valuation, "dividend_yield", None) if valuation else None)
         try:
             div_pct = float(div_yield) if div_yield is not None else None
-            if div_pct is not None and 0 < div_pct < 1:
-                div_pct = div_pct * 100  # decimal (0.01) -> percent (1.0)
         except (TypeError, ValueError):
             div_pct = None
         div_display = f"{div_pct:.2f}%" if div_pct and div_pct > 0 else "—"
-        div_color = GREEN_C if div_pct and div_pct >= 2 else (ACCENT if div_pct else DIM)
+        _dy_hi = div_pct and (
+            div_pct >= 1.0 or (0 < div_pct < 1 and div_pct >= 0.02)
+        )
+        div_color = GREEN_C if _dy_hi else (ACCENT if div_pct else DIM)
 
         # Trade frequency trend uses larger font so ▲▲/▼▼/── are more obvious
         VOL_TREND_FONT = ("Segoe UI", 16, "bold")
@@ -10502,7 +10990,7 @@ class StockPredictorApp(tk.Tk):
 
         if confidence > 0.7:
             (bull_factors if direction == 1 else bear_factors).append(
-                f"High ML confidence ({confidence*100:.1f}%)")
+                f"Strong ML model certainty ({confidence*100:.1f}% on predicted class)")
 
         strength = len(bull_factors) - len(bear_factors)
         # Broader conviction bands: more analyses get HIGH so BUY/SHORT is more common
@@ -10541,6 +11029,50 @@ class StockPredictorApp(tk.Tk):
         self._action_holding_label.config(text=source_text, fg=DIM)
         self._action_holding_label.pack(anchor="w", pady=(2, 0))
 
+        # ── Quant verdict first (Prediction Summary text needs conflicts + recommendation confidence) ───
+        qv = compute_quant_verdict(
+            ticker=ticker,
+            valuation=valuation,
+            tac_d=tac_d,
+            short_term=st,
+            ml_direction=int(direction),
+            ml_confidence=float(confidence),
+            insider=insider_dict,
+            news_stance=stance,
+            news_items=news_items or [],
+            insider_alert_count=len(flags),
+            analyst_consensus=av_text,
+        )
+        vlim_rec = _valuation_data_limited_for_rec(valuation)
+        rec_conf = compute_recommendation_confidence(
+            ml_direction=int(direction),
+            ml_confidence=float(confidence),
+            news_stance=stance,
+            valuation_undervalued=valuation_undervalued,
+            valuation_overvalued=valuation_overvalued,
+            valuation_limited=vlim_rec,
+            insider_score=float(insider_dict.get("insider_score") or 0),
+            net_insider=int(insider_dict.get("net_insider") or 0),
+            quant_conflicts=list(qv.conflicts or []),
+            factor_conviction=conviction,
+        )
+        if getattr(self, "_pred_conf_sub", None):
+            self._pred_conf_sub.config(
+                text=(
+                    f"Recommendation confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — "
+                    f"agreement across ML, news, valuation & insiders  |  "
+                    f"ML model certainty: {rec_conf.ml_certainty_pct:.0f}% (class probability only)"
+                ),
+                fg=DIM,
+            )
+        if getattr(self, "_app_rec_confidence_label", None):
+            self._app_rec_confidence_label.config(
+                text=(
+                    f"Recommendation confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — {rec_conf.summary_line}"
+                ),
+                fg=GREEN_C if rec_conf.tier == "HIGH" else (ACCENT if rec_conf.tier == "MEDIUM" else DIM),
+            )
+
         # ── Prediction Summary + Niche Summary (Google News RSS + optional DDG) ───
         ip = intel_pack or {"prediction": [], "niche": []}
         if getattr(self, "_prediction_summary_text", None):
@@ -10563,6 +11095,8 @@ class StockPredictorApp(tk.Tk):
                 valuation=valuation,
                 last_price=float(last_price) if last_price is not None else None,
                 prediction_horizon_days=int(horizon),
+                recommendation_confidence=rec_conf,
+                quant_conflicts=list(qv.conflicts or []),
             )
             self._last_prediction_summary_text = ps_body
             _set_readonly_scrolledtext(self._prediction_summary_text, ps_body)
@@ -10578,19 +11112,6 @@ class StockPredictorApp(tk.Tk):
             _set_readonly_scrolledtext(self._niche_summary_text, ns_body)
 
         # ── Quantitative Analyst (unified synthesis; educational only) ───
-        qv = compute_quant_verdict(
-            ticker=ticker,
-            valuation=valuation,
-            tac_d=tac_d,
-            short_term=st,
-            ml_direction=int(direction),
-            ml_confidence=float(confidence),
-            insider=insider_dict,
-            news_stance=stance,
-            news_items=news_items or [],
-            insider_alert_count=len(flags),
-            analyst_consensus=av_text,
-        )
         if getattr(self, "_qa_headline", None):
             self._qa_headline.config(text=qv.headline, fg=ACCENT)
             self._qa_long_label.config(
@@ -10622,8 +11143,15 @@ class StockPredictorApp(tk.Tk):
                 _st_fg = GREEN_C
             elif any(x in qv.stance for x in ("AVOID", "TRIM", "DEFENSIVE")):
                 _st_fg = RED_C
+            elif "SPECULATIVE" in qv.stance:
+                _st_fg = ORANGE_C
+            _qpc = getattr(qv, "plain_command", None) or ""
+            _qdt = getattr(qv, "data_trust_line", None) or ""
             self._qa_stance_label.config(
-                text=f"Stance: {qv.stance}  |  Synthesis confidence: {qv.confidence_tier}",
+                text=(
+                    f"What to do: {_qpc}  |  {_qdt}  |  "
+                    f"App recommendation confidence: {rec_conf.pct:.0f}% ({rec_conf.tier})"
+                ),
                 fg=_st_fg)
             self._qa_materiality.config(text=qv.news_materiality_line, fg=DIM)
             self._qa_bullets.config(state="normal")
@@ -10632,12 +11160,12 @@ class StockPredictorApp(tk.Tk):
             self._qa_bullets.config(state="disabled")
             if qv.conflicts:
                 self._qa_conflicts.config(
-                    text="Trade-offs / conflicts:\n" + "\n".join(
-                        f"  ⚠ {c}" for c in qv.conflicts),
+                    text="Heads-up (signals disagree):\n" + "\n".join(
+                        f"  • {c}" for c in qv.conflicts),
                     fg=ORANGE_C)
             else:
                 self._qa_conflicts.config(
-                    text="No major cross-signal conflicts flagged (still verify thesis).",
+                    text="No big disagreements between signals (still verify your own thesis).",
                     fg=DIM)
 
         holding_line = f"{hold_period_text}\n  {source_text}"
@@ -10656,7 +11184,8 @@ class StockPredictorApp(tk.Tk):
             "",
             f"  WHY {ticker} IS PREDICTED {'BULLISH (UP)' if direction == 1 else 'BEARISH (DOWN)'}",
             f"  {info.get('name', ticker)}  |  ${last_price:,.2f}  |  "
-            f"Confidence: {confidence*100:.1f}%  |  Horizon: {horizon} days",
+            f"Recommendation confidence: {rec_conf.pct:.1f}% ({rec_conf.tier})  |  "
+            f"ML model certainty: {rec_conf.ml_certainty_pct:.1f}%  |  Horizon: {horizon} days",
             f"  Signal Strength: {conviction} "
             f"({len(bull_factors)} bull vs {len(bear_factors)} bear factors)",
             f"  Trade frequency: {vol_metrics['level']} ({vol_metrics['adv_display']} avg vol); "
@@ -10706,6 +11235,7 @@ class StockPredictorApp(tk.Tk):
         # Insider report
         self._insider_text.delete("1.0", "end")
         self._insider_text.insert("1.0", generate_insider_report(flags))
+        self._paint_insider_takeaway(insider_df, price_df, flags, insider_dict)
         # Model table
         self._models_placeholder.pack_forget()
         for row in self._model_tree.get_children():
@@ -10731,7 +11261,9 @@ class StockPredictorApp(tk.Tk):
         }
         narrative = generate_analysis_narrative(
             ticker, info, price_df, insider_df, flags, news_items,
-            direction, confidence, results, feature_df, horizon)
+            direction, confidence, results, feature_df, horizon,
+            recommendation_confidence=rec_conf,
+        )
 
         # Load News Affecting [TICKER] for this asset
         self._request_dashboard_market_intel(
@@ -11343,8 +11875,7 @@ class StockPredictorApp(tk.Tk):
             stat_items.append((f"${v.eps:.2f}", "EPS (TTM)", FG))
         dy = getattr(v, "dividend_yield", None)
         if dy is not None and float(dy) > 0:
-            dy_pct = float(dy) * 100 if 0 < float(dy) < 1 else float(dy)
-            stat_items.append((f"{dy_pct:.2f}%", "Dividend Yield", FG))
+            stat_items.append((f"{float(dy):.2f}%", "Dividend Yield", FG))
         for val, label, clr in stat_items[:7]:
             _make_stat_box(self._val_stats_frame, val, label, color=clr,
                            bg=BG_CARD_ALT, border_color="#2d1f4a")

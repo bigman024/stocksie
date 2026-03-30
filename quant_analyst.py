@@ -24,6 +24,49 @@ class QuantAnalystVerdict:
     conflicts: List[str] = field(default_factory=list)
     news_materiality_line: str = ""
     methodology_short: str = ""
+    plain_command: str = ""
+    data_trust_line: str = ""
+
+
+def plain_command_for_stance(stance: str) -> str:
+    """One-line buy/sell/hold style wording (education only — not advice)."""
+    u = (stance or "").upper()
+    if "REASSESS" in u or "INCOMPLETE" in u:
+        return "WAIT — not enough reliable data to lean hard on this read."
+    if "ACCUMULATE" in u:
+        return "BUY bias — long-term and near-term both look supportive to the model."
+    if "LONG-TERM BIAS" in u or "WAIT FOR BETTER ENTRY" in u:
+        return "HOLD off on buying — longer view is OK-ish, but near-term setup is weak."
+    if "TRIM" in u or "AVOID" in u:
+        return "SELL or stop adding — long-term and near-term both look weak."
+    if "SPECULATIVE" in u:
+        return "RISKY — only for active traders; looks pricey vs fair value."
+    if "SHORT-TERM OPPORTUNITY" in u:
+        return "SHORT-TERM BUY idea — check your own catalysts; not a blanket long-term call."
+    if "HOLD / RESEARCH" in u:
+        return "HOLD — do more homework; no strong edge either way."
+    if "HOLD (MIXED" in u:
+        return "HOLD — mixed signals; read the notes below."
+    return "HOLD — see details below."
+
+
+def data_trust_line_for_tier(tier: str) -> str:
+    """Explain tier as data/tape quality, not profit odds."""
+    t = (tier or "LOW").strip().upper()
+    if t == "HIGH":
+        return (
+            "How much to trust this block: HIGH — inputs are fairly complete and the stock looks "
+            "normally tradeable. That is not your chance of making money."
+        )
+    if t == "MEDIUM":
+        return (
+            "How much to trust this block: MEDIUM — some data is thin or trading conditions are only OK. "
+            "Not your chance of making money."
+        )
+    return (
+        "How much to trust this block: LOW — missing data or a messy tape; take this lightly. "
+        "Not your chance of making money."
+    )
 
 
 METHODOLOGY_FULL = """
@@ -60,7 +103,7 @@ This module combines multiple independent signals. None guarantee future returns
 def summarize_news_materiality(news_items: Optional[List[dict]], max_items: int = 12) -> str:
     """One-line summary of potentially market-moving headline categories."""
     if not news_items:
-        return "No headlines — materiality not assessed."
+        return "No headlines loaded — we couldn’t scan for story-type words."
     counts: Dict[str, int] = {}
     high_impact = 0
     for n in news_items[:max_items]:
@@ -84,12 +127,15 @@ def summarize_news_materiality(news_items: Optional[List[dict]], max_items: int 
         if tags:
             high_impact += 1
     if not counts:
-        return f"Scanned {len(news_items)} headlines — no high-impact keywords detected (still check sentiment)."
+        return (
+            f"Scanned {len(news_items)} headlines — no strong “event” words "
+            f"(earnings shock, lawsuit, merger, etc.). Still read overall tone yourself."
+        )
     top = sorted(counts.items(), key=lambda x: -x[1])[:4]
     parts = [f"{k} ({v})" for k, v in top]
     return (
-        f"Materiality scan: {', '.join(parts)}. "
-        f"{high_impact}/{min(len(news_items), max_items)} items tagged with catalyst keywords."
+        f"Saw catalyst-style words in {high_impact} of {min(len(news_items), max_items)} headlines: "
+        f"{', '.join(parts)}."
     )
 
 
@@ -249,54 +295,85 @@ def compute_quant_verdict(
     else:
         tier_conf = "LOW"
 
-    headline = (
-        f"{ticker}: {stance}  |  Confidence: {tier_conf}"
-    )
+    plain_command = plain_command_for_stance(stance)
+    data_trust = data_trust_line_for_tier(tier_conf)
+    headline = f"{ticker}: {plain_command}"
 
+    scoring_notes = list(bullets)
     if analyst_consensus and analyst_consensus not in ("", "No analyst rating"):
-        bullets.append(f"Street consensus (Yahoo): {analyst_consensus} — compare to model synthesis.")
+        scoring_notes.append(f"Wall Street label (Yahoo): {analyst_consensus}.")
 
     mat = summarize_news_materiality(news_items or [])
 
-    ml_side = "Bullish" if ml_direction == 1 else "Bearish"
-    more_bullets = [
-        f"Long-term lens ({lt_label}): valuation + insiders + news, confidence {conf}, methods {methods_used}/5.",
-        f"Short-term lens ({st_label}): ML {ml_side} @ {ml_confidence*100:.0f}%, "
-        f"tactical {tier} ({t_score:.0f}/100), RVOL {rvol:.2f}, ATR {atrp:.1f}%.",
-    ]
-    bullets = more_bullets + bullets
-    bullets = bullets[:10]
+    ml_side = "bullish" if ml_direction == 1 else "bearish"
+    if news_stance == "BULLISH":
+        news_plain = "headlines leaned positive"
+    elif news_stance == "BEARISH":
+        news_plain = "headlines leaned negative"
+    else:
+        news_plain = "headlines were mostly neutral"
+
+    long_term = (
+        f"{lt_label} — blends (1) price vs fair value, (2) insider buys/sells, "
+        f"and (3) news ({news_plain})."
+    )
+
+    if rvol < 0.85:
+        vol_words = "Volume is below its recent norm"
+    elif rvol > 1.15:
+        vol_words = "Volume is above its recent norm"
+    else:
+        vol_words = "Volume is near its recent norm"
+    short_term = (
+        f"{st_label} — near-term model leans {ml_side} (about {ml_confidence * 100:.0f}% sure of that call). "
+        f"{vol_words}; day-to-day price swings near {atrp:.1f}% of price; "
+        f"trading ease grade {tier}."
+    )
+
+    summary_bullets: List[str] = []
+    if conflicts:
+        summary_bullets.append("Heads-up: " + conflicts[0])
+    for note in scoring_notes:
+        if len(summary_bullets) >= 4:
+            break
+        summary_bullets.append(note)
 
     return QuantAnalystVerdict(
         headline=headline,
-        long_term=f"{lt_label} (score {lt:+.0f}) — fair value, insider activity, and headline flow.",
-        short_term=f"{st_label} (score {st:+.0f}) — ML direction vs tactical tape (RVOL/ATR/liquidity).",
+        long_term=long_term,
+        short_term=short_term,
         stance=stance,
         confidence_tier=tier_conf,
-        bullets=bullets[:10],
+        bullets=summary_bullets[:4],
         conflicts=conflicts[:4],
         news_materiality_line=mat,
-        methodology_short="Multi-signal blend; see Methodology for limits.",
+        methodology_short="Blends several signals; see Methodology for limits.",
+        plain_command=plain_command,
+        data_trust_line=data_trust,
     )
 
 
 def format_verdict_for_summary(v: QuantAnalystVerdict) -> str:
     """Plain text block for Analysis Summary."""
+    pc = v.plain_command or plain_command_for_stance(v.stance)
+    dt = v.data_trust_line or data_trust_line_for_tier(v.confidence_tier)
     lines = [
         "=" * 70,
-        "  QUANTITATIVE ANALYST (EDUCATIONAL — NOT ADVICE)",
+        "  SIMPLE QUANT READ (education only — not advice)",
         f"  {v.headline}",
+        f"  {dt}",
+        "",
         f"  Long-term:  {v.long_term}",
         f"  Short-term: {v.short_term}",
-        f"  Stance:     {v.stance}",
-        f"  {v.news_materiality_line}",
+        f"  What to do: {pc}",
+        f"  News: {v.news_materiality_line}",
         "",
     ]
-    for b in v.bullets[:8]:
+    for b in v.bullets[:4]:
         lines.append(f"    • {b}")
-    if v.conflicts:
-        lines.append("  Trade-offs / conflicts:")
-        for c in v.conflicts:
-            lines.append(f"    ⚠ {c}")
+    if len(v.conflicts) > 1:
+        lines.append("  More to reconcile:")
+        for c in v.conflicts[1:4]:
+            lines.append(f"    • {c}")
     lines.append("=" * 70)
     return "\n".join(lines)

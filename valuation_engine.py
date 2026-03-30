@@ -36,6 +36,66 @@ import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
+
+def normalize_dividend_yield_pct(info: Optional[Dict[str, Any]]) -> float:
+    """
+    Annual dividend yield in percentage points (e.g. 1.03 means 1.03%).
+
+    Prefer (annual dividend per share / price) * 100 when both exist — matches Yahoo's
+    own implied yield and avoids bad ``dividendYield`` scalars (e.g. 0.98 shown as 98%).
+
+    Fallback: ``dividend_yield`` or ``dividendYield``; values in (0, 1) are treated as
+    Yahoo-style decimals (0.04 → 4%) unless scaling would exceed ~40%, in which case the
+    raw number is treated as already being percent points (0.98 → 0.98%).
+    """
+    if not info:
+        return 0.0
+
+    def _pos_float(x: Any) -> float:
+        try:
+            v = float(x)
+            if v <= 0 or math.isnan(v) or math.isinf(v):
+                return 0.0
+            return v
+        except (TypeError, ValueError):
+            return 0.0
+
+    price = 0.0
+    for k in (
+        "currentPrice",
+        "regularMarketPrice",
+        "previousClose",
+        "current_price",
+    ):
+        price = _pos_float(info.get(k))
+        if price > 0:
+            break
+
+    annual = max(
+        _pos_float(info.get("dividendRate")),
+        _pos_float(info.get("trailingAnnualDividendRate")),
+    )
+    if price > 0 and annual > 0:
+        pct = 100.0 * annual / price
+        if 0 < pct <= 55.0:
+            return round(pct, 4)
+
+    raw = info.get("dividend_yield")
+    if raw is None or raw == "":
+        raw = info.get("dividendYield")
+    if raw is None or raw == "":
+        return 0.0
+    dy = _pos_float(raw)
+    if dy <= 0:
+        return 0.0
+    if dy < 1.0:
+        scaled = dy * 100.0
+        if scaled > 40.0:
+            return round(dy, 4)
+        return round(scaled, 4)
+    return round(dy, 4)
+
+
 # Yahoo sometimes returns 0 or empty strings for missing fields — don't clobber good caller data.
 _SKIP_YAHOO_ZERO_NUMERIC_KEYS = frozenset({
     "trailingEps", "forwardEps", "epsTrailingTwelveMonths", "bookValue",
@@ -696,6 +756,16 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
             current_price=0.0, composite_verdict="INSUFFICIENT DATA",
         )
 
+    if _coerce_price(info.get("currentPrice")) <= 0 and _coerce_price(
+        info.get("regularMarketPrice")
+    ) <= 0:
+        info["currentPrice"] = current_price
+
+    dy_pct = normalize_dividend_yield_pct(info)
+    if dy_pct > 0:
+        info["dividend_yield"] = dy_pct
+        info["dividendYield"] = dy_pct
+
     result = ValuationResult(
         ticker=ticker,
         company_name=name,
@@ -703,6 +773,7 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         current_price=current_price,
         raw_info=info,
     )
+    result.dividend_yield = dy_pct or None
 
     try:
         shares = (info.get("sharesOutstanding") or info.get("floatShares") or 0.0) or 0.0
@@ -870,7 +941,6 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         result.pe_ratio = info.get("trailingPE") or (current_price / eps if eps > 0 else None)
         result.pb_ratio = info.get("priceToBook")
         result.peg_ratio = info.get("pegRatio")
-        result.dividend_yield = info.get("dividendYield")
         result.debt_to_equity = info.get("debtToEquity")
         result.roe = info.get("returnOnEquity")
         result.revenue_growth = rev_growth
@@ -941,11 +1011,10 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
 # ─────────────────────────────────────────────────────────────────────
 
 def _dividend_yield_to_pct(dy: Optional[float]) -> float:
-    """Convert dividend yield to display percent. Yahoo may return 0.04 (4%) or 4.0 (4%)."""
+    """Valuation result stores yield as percent points (from ``normalize_dividend_yield_pct``)."""
     if dy is None or dy == 0:
         return 0.0
-    dy = float(dy)
-    return dy * 100 if 0 < dy < 1 else dy
+    return float(dy)
 
 
 def generate_valuation_report(result: ValuationResult) -> str:
