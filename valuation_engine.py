@@ -234,36 +234,42 @@ def _statement_line_series(df: Any, candidate_names: tuple) -> Optional[Any]:
     return None
 
 
-# ── Sector average P/E benchmarks (approximate market norms) ─────────
+# ── Sector average P/E benchmarks ────────────────────────────────────
+# Approximate trailing P/E norms calibrated to the 2024-2025 market cycle.
+# These should be reviewed annually; sector multiples shift with the rate
+# environment, earnings cycle, and sector-level growth expectations.
+# Source: S&P 500 sector trailing P/E medians (Bloomberg/FactSet 2024).
 SECTOR_PE_AVERAGES = {
-    "Technology":               28.0,
-    "Communication Services":   22.0,
-    "Consumer Discretionary":   25.0,
-    "Consumer Staples":         20.0,
-    "Health Care":              24.0,
-    "Financials":               14.0,
-    "Industrials":              21.0,
-    "Energy":                   12.0,
-    "Materials":                17.0,
-    "Real Estate":              35.0,
-    "Utilities":                18.0,
-    "N/A":                      20.0,
+    "Technology":               35.0,   # elevated due to AI/software premiums
+    "Communication Services":   20.0,
+    "Consumer Discretionary":   28.0,
+    "Consumer Staples":         22.0,
+    "Health Care":              22.0,
+    "Financials":               15.0,
+    "Industrials":              22.0,
+    "Energy":                   14.0,
+    "Materials":                18.0,
+    "Real Estate":              40.0,   # REITs valued on FFO; P/E appears high
+    "Utilities":                20.0,
+    "N/A":                      22.0,
 }
 
 # ── Sector average P/B benchmarks ─────────────────────────────────────
+# Approximate P/B norms (2024-2025). Asset-light sectors (tech, software)
+# carry very high P/B; capital-intensive sectors (financials, utilities) low.
 SECTOR_PB_AVERAGES = {
-    "Technology":               7.0,
-    "Communication Services":   4.0,
-    "Consumer Discretionary":   5.0,
-    "Consumer Staples":         5.0,
-    "Health Care":              4.5,
-    "Financials":               1.5,
-    "Industrials":              3.5,
-    "Energy":                   2.0,
-    "Materials":                2.5,
-    "Real Estate":              2.0,
-    "Utilities":                1.8,
-    "N/A":                      3.0,
+    "Technology":               9.0,
+    "Communication Services":   4.5,
+    "Consumer Discretionary":   6.0,
+    "Consumer Staples":         5.5,
+    "Health Care":              5.0,
+    "Financials":               1.6,
+    "Industrials":              4.0,
+    "Energy":                   2.2,
+    "Materials":                2.8,
+    "Real Estate":              2.2,
+    "Utilities":                1.9,
+    "N/A":                      3.5,
 }
 
 # Cap PEG growth so fair value = EPS × growth doesn't explode (e.g. 200% growth → $2000/share)
@@ -467,12 +473,34 @@ def _pb_fair_value(
     )
 
 
+def _beta_adjusted_discount_rate(
+    beta: Optional[float],
+    risk_free_rate: float = 0.045,   # ~10-yr Treasury yield (update periodically)
+    equity_risk_premium: float = 0.055,  # long-run US ERP estimate (Damodaran)
+    min_rate: float = 0.07,
+    max_rate: float = 0.18,
+) -> float:
+    """
+    CAPM-based cost of equity: r = Rf + β × ERP.
+
+    A flat 10% for all stocks misprices the discount rate systematically:
+    - Low-beta defensives (β≈0.5) should use ~7%, not 10% → undervalued by DCF
+    - High-beta growth names (β≈2.0) should use ~15.5%, not 10% → overvalued by DCF
+
+    Falls back to 10% when beta is unavailable.
+    """
+    if beta is None or not math.isfinite(beta) or beta <= 0:
+        return 0.10   # conservative default
+    rate = risk_free_rate + float(beta) * equity_risk_premium
+    return round(max(min_rate, min(rate, max_rate)), 4)
+
+
 def _dcf_fair_value(
     current_price: float,
     free_cash_flow: float,         # TTM free cash flow ($)
     shares_outstanding: float,
     revenue_growth: float,         # expected annual growth % (decimal)
-    discount_rate: float = 0.10,   # WACC assumption
+    discount_rate: float = 0.10,   # WACC / cost of equity
     terminal_growth: float = 0.03, # long-run terminal growth
     years: int = 10,
 ) -> ValuationMethod:
@@ -486,6 +514,8 @@ def _dcf_fair_value(
         Step 4: Fair Value = Total PV / shares_outstanding
 
     Conservative: growth tapers from revenue_growth to terminal_growth.
+    Pass a beta-adjusted discount_rate via _beta_adjusted_discount_rate()
+    rather than using the 10% flat default for all stocks.
     """
     if free_cash_flow <= 0 or shares_outstanding <= 0:
         return ValuationMethod(
@@ -534,7 +564,7 @@ def _dcf_fair_value(
         weight=0.25,
         verdict=verdict,
         explanation=(
-            f"10-yr DCF at {discount_rate*100:.0f}% discount rate. "
+            f"10-yr DCF at {discount_rate*100:.1f}% discount rate (CAPM-adjusted). "
             f"FCF/share (TTM): ${fcf_per_share:.2f}. "
             f"Growth assumption: {growth_pct:.1f}% → {terminal_growth*100:.1f}%. "
             f"DCF fair value: ${fair_value:.2f}."
@@ -959,9 +989,16 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
             result.pb_analysis = _pb_fair_value(current_price, book_value, sector)
 
         if fcf > 0 and shares > 0:
+            beta = info.get("beta") or info.get("beta3Year")
+            try:
+                beta_val = float(beta) if beta is not None else None
+            except (TypeError, ValueError):
+                beta_val = None
+            wacc = _beta_adjusted_discount_rate(beta_val)
             result.dcf_analysis = _dcf_fair_value(
                 current_price, fcf, shares,
                 revenue_growth=max(rev_growth, 0.03),
+                discount_rate=wacc,
             )
 
         if eps > 0 and book_value > 0:

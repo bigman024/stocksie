@@ -83,7 +83,8 @@ This module combines multiple independent signals. None guarantee future returns
 2) SHORT-TERM (TACTICAL) VIEW
    • ML classifier direction & probability: pattern in historical features (time-split).
    • Tactical score (RVOL, ATR%, dollar liquidity, range): tradeability vs chop.
-   • Price vs 10-day average: mean-reversion context.
+   • Price vs 10-day average: mean-reversion CONTEXT only — not a fair value measure.
+     A stock above its 10d SMA may simply be trending, not overvalued.
    • Same news stance at reduced weight (noise is high intraday).
 
 3) STANCE (AGGREGATE)
@@ -287,8 +288,11 @@ def compute_quant_verdict(
         stance = "HOLD (mixed — see conflicts)"
 
     # Confidence tier
+    # HIGH requires ml_confidence >= 0.60: sklearn predict_proba is uncalibrated
+    # softmax — 0.52 is barely above random and must not be labeled "HIGH".
+    # 0.60 is a minimal bar; a calibrated Brier score would be more rigorous.
     data_ok = not _val_data_limited(valuation) and methods_used >= 2
-    if data_ok and tac_d.get("tactical_tier") in ("A", "B") and ml_confidence >= 0.52:
+    if data_ok and tac_d.get("tactical_tier") in ("A", "B") and ml_confidence >= 0.60:
         tier_conf = "HIGH"
     elif data_ok or t_score >= 50:
         tier_conf = "MEDIUM"

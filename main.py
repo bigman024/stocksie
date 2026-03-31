@@ -19,6 +19,7 @@ Everything is in this single file — no package imports needed.
 # =====================================================================
 import concurrent.futures
 import datetime as dt
+from io import StringIO
 import json
 import logging
 import os
@@ -2893,7 +2894,7 @@ def _load_index_universe() -> List[str]:
         # Fetch HTML with requests (supports timeout); older pandas read_html() may not support timeout
         resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0 (compatible; StockPredictor/1.0)"})
         resp.raise_for_status()
-        tables = pd.read_html(resp.text)
+        tables = pd.read_html(StringIO(resp.text))
         if tables and not tables[0].empty and "Symbol" in tables[0].columns:
             sp500 = (
                 tables[0]["Symbol"]

@@ -36,6 +36,7 @@ from main import _get_data_fetcher
 from main import MLPipeline, analyze_insider_activity, _empty_insider_df
 from valuation_engine import run_valuation, generate_valuation_report, ValuationResult
 import market_news
+from backtest import run_walk_forward_backtest, format_backtest_report, WalkForwardConfig
 
 logger = logging.getLogger("api")
 
@@ -483,6 +484,97 @@ async def news():
             "avoid": rec.avoid,
             "summary": rec.summary,
         },
+    }
+
+
+@app.get("/api/backtest/{ticker}")
+async def backtest_ticker(
+    ticker: str,
+    period: str = "5y",
+    cost_bps: float = 20.0,
+    target_horizon: int = 5,
+):
+    """
+    Walk-forward backtest for a ticker.
+
+    Returns signal quality metrics (IC, ICIR, hit rate), net-of-cost
+    Sharpe/Sortino/Calmar, regime breakdown, and signal decay curve.
+
+    Parameters
+    ----------
+    ticker         : stock symbol, e.g. AAPL
+    period         : yfinance history period (default 5y; needs ≥3y)
+    cost_bps       : round-trip transaction cost in basis points (default 20)
+    target_horizon : ML prediction horizon in trading days (default 5)
+    """
+    import yfinance as yf
+
+    ticker = ticker.upper().strip()
+    try:
+        stock = yf.Ticker(ticker)
+        price_df = stock.history(period=period)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Price fetch failed: {exc}")
+
+    if price_df is None or price_df.empty:
+        raise HTTPException(status_code=404, detail=f"No price data for {ticker}")
+
+    config = WalkForwardConfig(
+        cost_rt_bps=float(cost_bps),
+        target_horizon=int(target_horizon),
+    )
+
+    result = run_walk_forward_backtest(ticker, price_df, insider_df=None, config=config)
+
+    if result.insufficient_data:
+        raise HTTPException(status_code=422, detail=result.insufficient_reason)
+
+    return {
+        "ticker": result.ticker,
+        "n_windows": len(result.windows),
+        "signal_quality": {
+            "mean_ic":   result.mean_ic,
+            "icir":      result.icir,
+            "hit_rate":  result.hit_rate,
+            "ic_interpretation": (
+                "strong" if result.mean_ic > 0.10
+                else "useful" if result.mean_ic > 0.05
+                else "weak" if result.mean_ic > 0.0
+                else "none"
+            ),
+        },
+        "strategy_performance": {
+            "annualized_return_pct": round(result.annualized_return * 100, 2),
+            "annualized_vol_pct":    round(result.annualized_vol * 100, 2),
+            "sharpe":      result.sharpe,
+            "sortino":     result.sortino,
+            "max_drawdown_pct": round(result.max_drawdown * 100, 2),
+            "calmar":      result.calmar,
+        },
+        "vs_benchmark": {
+            "benchmark_ann_return_pct": round(result.benchmark_ann_return * 100, 2),
+            "benchmark_sharpe": result.benchmark_sharpe,
+            "alpha_pct": round((result.annualized_return - result.benchmark_ann_return) * 100, 2),
+        },
+        "regime_breakdown": {
+            reg: {"ic": ic, "sharpe": result.regime_sharpe.get(reg, 0.0)}
+            for reg, ic in result.regime_ic.items()
+        },
+        "signal_decay_ic": result.decay_ic,
+        "windows": [
+            {
+                "window": w.window_idx,
+                "test_start": w.test_start,
+                "test_end":   w.test_end,
+                "ic":         w.ic,
+                "hit_rate":   w.hit_rate,
+                "net_return_pct":  round(w.net_return * 100, 2),
+                "bm_return_pct":   round(w.benchmark_return * 100, 2),
+                "regime":     w.regime,
+            }
+            for w in result.windows
+        ],
+        "report": format_backtest_report(result),
     }
 
 

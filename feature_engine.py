@@ -22,10 +22,21 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Add a broad set of technical indicators to an OHLCV DataFrame."""
     df = df.copy()
 
-    # ── Moving averages ──────────────────────────────────────────────
+    # ── Moving averages (stored as price ratios for stationarity) ────
+    # Raw SMA/EMA levels are non-stationary; Close/MA ratio is stationary
+    # and captures the same information (distance from trend) without
+    # regime dependency across different price eras.
     for window in (5, 10, 20, 50, 200):
-        df[f"SMA_{window}"] = df["Close"].rolling(window).mean()
-        df[f"EMA_{window}"] = df["Close"].ewm(span=window, adjust=False).mean()
+        sma = df["Close"].rolling(window).mean()
+        ema = df["Close"].ewm(span=window, adjust=False).mean()
+        df[f"SMA_{window}"] = sma          # kept for charting / GUI display
+        df[f"EMA_{window}"] = ema          # kept for charting / GUI display
+        df[f"SMA_{window}_ratio"] = df["Close"] / sma   # ML feature (stationary)
+        df[f"EMA_{window}_ratio"] = df["Close"] / ema   # ML feature (stationary)
+
+    # Cross-MA ratios: short/long MA momentum (stationary, regime-independent)
+    df["SMA_5_20_ratio"]  = df["SMA_5"]  / df["SMA_20"]
+    df["SMA_20_200_ratio"] = df["SMA_20"] / df["SMA_200"]
 
     # ── Bollinger Bands (20-day, 2σ) ─────────────────────────────────
     bb_mid = df["Close"].rolling(20).mean()
@@ -60,9 +71,16 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ATR_14"] = tr.rolling(14).mean()
 
     # ── On-Balance Volume ────────────────────────────────────────────
+    # Raw cumulative OBV is non-stationary (depends on dataset start date).
+    # We keep it for reference but add a rolling z-score which is stationary
+    # and measures whether accumulation/distribution is unusual vs recent norm.
     direction = np.where(df["Close"] > df["Close"].shift(), 1,
                 np.where(df["Close"] < df["Close"].shift(), -1, 0))
-    df["OBV"] = (df["Volume"] * direction).cumsum()
+    raw_obv = (df["Volume"] * direction).cumsum()
+    df["OBV"] = raw_obv   # kept for charting
+    obv_mean = raw_obv.rolling(20).mean()
+    obv_std  = raw_obv.rolling(20).std().replace(0, np.nan)
+    df["OBV_zscore"] = (raw_obv - obv_mean) / obv_std  # ML feature (stationary)
 
     # ── Returns / volatility ─────────────────────────────────────────
     df["Return_1d"]  = df["Close"].pct_change()
@@ -75,8 +93,12 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["Volume_Ratio"]   = df["Volume"] / (df["Volume_SMA_20"] + 1)
 
     # ── Price momentum ───────────────────────────────────────────────
-    df["Momentum_10"] = df["Close"] - df["Close"].shift(10)
-    df["ROC_10"]      = df["Close"].pct_change(10) * 100
+    # Momentum_10 as a raw price difference is non-stationary; ROC_10 (pct
+    # change) carries the same signal stationarily and is preferred for ML.
+    df["ROC_10"] = df["Close"].pct_change(10) * 100
+
+    # ── Documented high-IC momentum factors ──────────────────────────
+    df = _add_momentum_factors(df)
 
     logger.info("Added %d technical-indicator columns", df.shape[1] - 5)
     return df
@@ -88,6 +110,71 @@ def _rsi(series: pd.Series, period: int = 14) -> pd.Series:
     loss  = (-delta.clip(upper=0)).rolling(period).mean()
     rs    = gain / (loss + 1e-9)
     return 100 - (100 / (1 + rs))
+
+
+def _add_momentum_factors(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Add the three highest-IC documented equity momentum factors.
+
+    All three are absent from standard OHLCV indicator libraries but have
+    Spearman IC of 0.04-0.08 at monthly horizons (academic literature):
+
+    1. 12-1 Month Momentum (Jegadeesh & Titman 1993)
+       Formula: Close[t-21] / Close[t-252] - 1
+       The last month (t to t-21) is deliberately excluded because the 1-month
+       horizon exhibits short-term REVERSAL (opposite sign), which contaminates
+       the 12-month momentum signal. Including it reduces IC by ~0.2-0.3 Sharpe.
+
+    2. 52-Week High Proximity (George & Hwang 2004)
+       Formula: Close[t] / max(Close[t-252 : t])
+       Investors anchor to the 52-week high as a psychological reference.
+       Stocks near their high tend to underreact to positive news → outperform.
+       IC comparable to 12-1 momentum; not explained by industry momentum.
+
+    3. Volatility-Normalized Momentum (Blitz, Pang & van Vliet 2011 /
+       Barroso & Santa-Clara 2015)
+       Formula: MOM_12_1 / realized_vol_126d_annualized
+       Converts raw momentum to risk-adjusted momentum (Sharpe of look-back).
+       15-20% higher IC than raw 12-1; more stable through vol spikes.
+
+    Additional derived factors:
+    4. 6-1 Month Momentum — shorter-term trend (complement to 12-1)
+    5. Momentum Acceleration — 12m minus 6m (is the trend strengthening?)
+    6. Volume-Price Momentum Oscillator — ROC weighted by relative volume
+    7. RSI Rate-of-Change — captures RSI trend, not just level
+    """
+    closes = df["Close"]
+    daily_ret = closes.pct_change()
+
+    # ── 1. 12-1 Month Momentum ────────────────────────────────────────
+    # Requires 252 trading days of history; NaN rows dropped by build_feature_matrix
+    df["Mom_12_1"] = closes.shift(21) / closes.shift(252) - 1
+
+    # ── 2. 6-1 Month Momentum ────────────────────────────────────────
+    df["Mom_6_1"]  = closes.shift(21) / closes.shift(126) - 1
+
+    # ── 3. Momentum Acceleration (is the trend speeding up or fading?) ─
+    df["Mom_Accel"] = df["Mom_12_1"] - df["Mom_6_1"]
+
+    # ── 4. 52-Week High Proximity ─────────────────────────────────────
+    high_52w = closes.rolling(252, min_periods=126).max()
+    df["Prox_52W_High"] = closes / (high_52w + 1e-9)
+
+    # ── 5. Volatility-Normalized Momentum ────────────────────────────
+    # 126-day realized vol (annualized) — 6 months, Blitz et al. standard
+    vol_126 = daily_ret.rolling(126, min_periods=63).std() * np.sqrt(252)
+    df["Vol_Norm_Mom"] = df["Mom_12_1"] / (vol_126 + 1e-9)
+
+    # ── 6. Volume-Price Momentum Oscillator ───────────────────────────
+    # Price momentum weighted by relative volume — conviction signal.
+    # A strong price move on above-average volume carries more information.
+    df["VPMO"] = df["ROC_10"] * df["Volume_Ratio"]
+
+    # ── 7. RSI Rate-of-Change ─────────────────────────────────────────
+    # Captures whether RSI is rising or falling — trend of trend.
+    df["RSI_ROC_5"] = df["RSI_14"].diff(5)
+
+    return df
 
 
 # =====================================================================
@@ -134,7 +221,11 @@ def add_insider_signals(
 
     def _classify(row):
         txt = str(row.get("transaction_type", "")).lower()
-        if any(k in txt for k in ("purchase", "buy", "acquisition", "award")):
+        # Exclude awards/grants — RSU/option grants are mandatory disclosures
+        # with no discretionary information content for price prediction.
+        if any(k in txt for k in ("award", "grant", "option exercise", "conv")):
+            return "OTHER"
+        if any(k in txt for k in ("purchase", "buy", "acquisition")):
             return "BUY"
         elif any(k in txt for k in ("sale", "sell", "dispos")):
             return "SELL"
@@ -190,6 +281,7 @@ def build_feature_matrix(
     price_df: pd.DataFrame,
     insider_df: Optional[pd.DataFrame] = None,
     target_horizon: int = 5,
+    min_move_pct: float = 0.3,
 ) -> pd.DataFrame:
     """
     End-to-end pipeline: tech indicators ➜ insider signals ➜ target column.
@@ -198,19 +290,41 @@ def build_feature_matrix(
     ----------
     target_horizon : int
         Number of trading days ahead for the binary target.
-        Target = 1 if Close[t + horizon] > Close[t] else 0.
+    min_move_pct : float
+        Minimum absolute return (in %) required to label a row as 1 or 0.
+        Rows where abs(future_return) < min_move_pct are dropped to avoid
+        training on noise — a 0.01% up-day is not a meaningful bullish signal.
+        Default 0.3% (~1 ATR-day for a typical mid-cap stock).
     """
     df = add_technical_indicators(price_df)
     df = add_insider_signals(df, insider_df)
 
-    # Binary classification target
+    # Drop raw price-level SMA/EMA columns from the ML feature set.
+    # The ratio versions (SMA_N_ratio, EMA_N_ratio) added in
+    # add_technical_indicators are stationary; the raw levels are not.
+    price_level_cols = (
+        [f"SMA_{w}" for w in (5, 10, 20, 50, 200)]
+        + [f"EMA_{w}" for w in (5, 10, 20, 50, 200)]
+        + ["BB_upper", "BB_lower", "OBV"]
+    )
+    df.drop(columns=[c for c in price_level_cols if c in df.columns], inplace=True)
+
+    # Magnitude-filtered binary target.
+    # Requiring a minimum move removes ambiguous near-flat days whose labels
+    # are dominated by bid-ask noise, not genuine directional information.
     future_return = df["Close"].shift(-target_horizon) / df["Close"] - 1
-    df["Target"] = (future_return > 0).astype(int)
-
-    # Price change magnitude (for regression models if desired)
     df["Target_Return"] = future_return
+    min_move = min_move_pct / 100.0
+    df["Target"] = np.where(
+        future_return >  min_move, 1,
+        np.where(future_return < -min_move, 0, np.nan),
+    )
 
-    # Drop rows with NaN from rolling windows / look-ahead
+    # Drop rows with NaN from rolling windows, look-ahead, or flat-return filter
     df.dropna(inplace=True)
-    logger.info("Final feature matrix: %d rows × %d cols", *df.shape)
+    df["Target"] = df["Target"].astype(int)
+    logger.info(
+        "Final feature matrix: %d rows × %d cols (min_move=%.2f%%)",
+        *df.shape, min_move_pct,
+    )
     return df

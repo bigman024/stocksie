@@ -116,7 +116,12 @@ def _detect_cluster_trades(
     window_days: int = 7,
     min_cluster: int = 3,
 ) -> List[SuspiciousFlag]:
-    """Flag dates where ≥ min_cluster distinct insiders traded within a window."""
+    """Flag dates where ≥ min_cluster distinct insiders traded within a window.
+
+    Uses a greedy non-overlapping selection to avoid raising duplicate alerts
+    for the same cluster: once a date range is flagged, subsequent dates that
+    fall within the already-flagged window are skipped.
+    """
     flags = []
     if "insider_name" not in insider_df.columns:
         return flags
@@ -124,6 +129,8 @@ def _detect_cluster_trades(
     df = insider_df.sort_values("date")
     dates = df["date"].dt.date.unique()
 
+    # Collect all qualifying windows first, then deduplicate
+    candidates = []
     for d in dates:
         window_start = pd.Timestamp(d) - pd.Timedelta(days=window_days)
         window_end = pd.Timestamp(d) + pd.Timedelta(days=1)
@@ -132,24 +139,39 @@ def _detect_cluster_trades(
 
         names = window_trades["insider_name"].dropna().unique()
         if len(names) >= min_cluster:
-            # Weighted by highest-ranking insider
             max_w = max(
                 _title_weight(row.get("title"))
                 for _, row in window_trades.iterrows()
             )
             score = min(100, 40 + len(names) * 8 + max_w * 20)
-            flags.append(SuspiciousFlag(
-                date=str(d),
-                insider_name=", ".join(names[:5]),
-                title="Multiple Insiders",
-                reason="CLUSTER TRADE",
-                severity=_severity_label(score),
-                score=round(score, 1),
-                details=(
-                    f"{len(names)} insiders traded within {window_days}-day window "
-                    f"around {d}."
-                ),
-            ))
+            candidates.append((d, names, score, window_days))
+
+    # Greedy dedup: keep highest-scoring flag; skip any date already covered
+    # by a previously selected window.
+    candidates.sort(key=lambda x: -x[2])
+    covered_ranges: List[tuple] = []
+
+    for d, names, score, win in candidates:
+        d_ts = pd.Timestamp(d)
+        already_covered = any(
+            abs((d_ts - pd.Timestamp(prev_d)).days) <= win
+            for prev_d in covered_ranges
+        )
+        if already_covered:
+            continue
+        covered_ranges.append(d)
+        flags.append(SuspiciousFlag(
+            date=str(d),
+            insider_name=", ".join(list(names)[:5]),
+            title="Multiple Insiders",
+            reason="CLUSTER TRADE",
+            severity=_severity_label(score),
+            score=round(score, 1),
+            details=(
+                f"{len(names)} insiders traded within {win}-day window "
+                f"around {d}."
+            ),
+        ))
     return flags
 
 
@@ -218,6 +240,9 @@ def _detect_pre_move_trades(
         trade_date = row["date"]
         if pd.isna(trade_date):
             continue
+        # 10b5-1 pre-scheduled trades have no predictive information
+        if _is_10b5_plan(row):
+            continue
 
         # Find future price window
         future = closes[closes.index >= trade_date]
@@ -272,6 +297,9 @@ def _detect_contrarian_trades(
             continue
         trade_date = row["date"]
         if pd.isna(trade_date):
+            continue
+        # 10b5-1 pre-scheduled buys carry no contrarian signal
+        if _is_10b5_plan(row):
             continue
 
         past = closes[closes.index <= trade_date]
@@ -343,5 +371,29 @@ def generate_insider_report(flags: List[SuspiciousFlag]) -> str:
 # ── helpers ──────────────────────────────────────────────────────────
 
 def _is_buy(row) -> bool:
+    """True only for discretionary open-market purchases.
+
+    Awards, grants, and option exercises are mandatory/scheduled disclosures
+    with no information content for future price direction and must not be
+    counted as bullish signals.
+    """
     txt = str(row.get("transaction_type", "")).lower()
-    return any(k in txt for k in ("purchase", "buy", "acqui", "award"))
+    # Exclude non-discretionary transactions first
+    if any(k in txt for k in ("award", "grant", "exercise", "conv")):
+        return False
+    return any(k in txt for k in ("purchase", "buy", "acqui"))
+
+
+def _is_10b5_plan(row) -> bool:
+    """True if the transaction appears to be part of a pre-scheduled 10b5-1 plan.
+
+    10b5-1 plan trades are pre-scheduled months in advance and carry no
+    information about the insider's current view of the stock.  They should
+    be down-weighted or excluded from directional signals.
+    SEC Form 4 footnotes often reference '10b5-1' or 'Rule 10b5-1'.
+    """
+    for field in ("transaction_type", "footnotes", "notes", "plan_type"):
+        txt = str(row.get(field, "") or "").lower()
+        if "10b5" in txt or "10b-5" in txt or "rule 10b5" in txt:
+            return True
+    return False
