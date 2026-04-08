@@ -775,7 +775,7 @@ def compose_prediction_summary_text(
     lines.append("")
     lines.append("── How to read the two “confidence” ideas in this app ──")
     lines.append(
-        "• Recommendation confidence (Overview headline after analysis): blends ML certainty with whether news, "
+        "• Investment confidence (Overview headline after analysis): blends ML certainty with whether news, "
         "valuation, and insider flow agree with the model — higher = fewer internal contradictions, "
         "not a promise of profit."
     )
@@ -790,7 +790,7 @@ def compose_prediction_summary_text(
     if recommendation_confidence is not None:
         rc = recommendation_confidence
         lines.append(
-            f"• This run: recommendation confidence ≈ {rc.pct:.0f}% ({rc.tier})  |  "
+            f"• This run: investment confidence ≈ {rc.pct:.0f}% ({rc.tier})  |  "
             f"ML model certainty ≈ {rc.ml_certainty_pct:.0f}%."
         )
         lines.append(f"  ({rc.summary_line})")
@@ -914,7 +914,7 @@ def compose_prediction_summary_text(
         lines.append(
             f"ML direction (educational classifier): {ml_w}; "
             f"ML model certainty {float(ml_confidence)*100:.1f}% (probability on the chosen bull/bear class — "
-            f"not the same as recommendation confidence above). "
+            f"not the same as investment confidence above). "
             f"Horizon: features target ~{ph} trading days ahead. "
             f"Statistical pattern on historical features — not a guarantee."
         )
@@ -1709,6 +1709,20 @@ SECTOR_ETFS = [
 ]
 
 
+def _safe_pct_change(hist) -> Optional[float]:
+    """Return 1-day % change from a price history DataFrame, or None if data is missing/NaN."""
+    try:
+        close = hist["Close"].dropna()
+        if len(close) < 2:
+            return None
+        prev, last = float(close.iloc[-2]), float(close.iloc[-1])
+        if prev <= 0 or last != last or prev != prev:  # NaN check
+            return None
+        return round((last / prev - 1) * 100, 2)
+    except Exception:
+        return None
+
+
 def fetch_market_sentiment(ticker: Optional[str] = None) -> Tuple[str, float]:
     """Stock market sentiment for given ticker. Returns (sentiment, pct_change). Default SPY."""
     sym = ticker or MARKET_INDEX
@@ -1718,9 +1732,10 @@ def fetch_market_sentiment(ticker: Optional[str] = None) -> Tuple[str, float]:
         if hist is None or len(hist) < 2:
             return "—", 0.0
         hist.index = pd.to_datetime(hist.index).tz_localize(None)
-        close = hist["Close"]
-        pct = (close.iloc[-1] / close.iloc[-2] - 1) * 100
-        return ("Bullish" if pct >= 0 else "Bearish"), round(pct, 2)
+        pct = _safe_pct_change(hist)
+        if pct is None:
+            return "—", 0.0
+        return ("Bullish" if pct >= 0 else "Bearish"), pct
     except Exception:
         return "—", 0.0
 
@@ -1734,9 +1749,10 @@ def fetch_bond_market_sentiment(ticker: Optional[str] = None) -> Tuple[str, floa
         if hist is None or len(hist) < 2:
             return "—", 0.0
         hist.index = pd.to_datetime(hist.index).tz_localize(None)
-        close = hist["Close"]
-        pct = (close.iloc[-1] / close.iloc[-2] - 1) * 100
-        return ("Bullish" if pct >= 0 else "Bearish"), round(pct, 2)
+        pct = _safe_pct_change(hist)
+        if pct is None:
+            return "—", 0.0
+        return ("Bullish" if pct >= 0 else "Bearish"), pct
     except Exception:
         return "—", 0.0
 
@@ -2226,9 +2242,26 @@ def add_insider_signals(price_df: pd.DataFrame, insider_df: pd.DataFrame) -> pd.
 
 
 def build_feature_matrix(price_df, insider_df=None, target_horizon=5):
-    """Full pipeline: tech indicators -> insider signals -> binary target."""
+    """Full pipeline: tech indicators -> insider signals -> macro features -> binary target."""
     df = add_technical_indicators(price_df)
     df = add_insider_signals(df, insider_df)
+
+    # Macro time-series features: FRED, CoinGecko, Frankfurter, BLS
+    try:
+        from api_integrations import build_macro_time_series
+        from feature_engine import add_macro_time_series_features
+        start = price_df.index.min().strftime("%Y-%m-%d")
+        end = price_df.index.max().strftime("%Y-%m-%d")
+        macro_df = build_macro_time_series(start, end)
+        df = add_macro_time_series_features(df, macro_df)
+    except Exception as _macro_exc:
+        logger.debug("Macro features skipped: %s", _macro_exc)
+        try:
+            from feature_engine import add_macro_time_series_features
+            df = add_macro_time_series_features(df, None)
+        except Exception:
+            pass
+
     future_return = df["Close"].shift(-target_horizon) / df["Close"] - 1
     df["Target"] = (future_return > 0).astype(int)
     df["Target_Return"] = future_return
@@ -3244,6 +3277,10 @@ class ScreenerResult:
     atr_pct: float = 0.0                  # ATR(14) as % of price
     rvol: float = 1.0                   # last vol / 20d avg
     dollar_adv_millions: float = 0.0    # avg dollar volume (millions/day)
+    # Quality signals from valuation engine (populated when val_result is available)
+    piotroski_score: Optional[int] = None   # 0–8 quality score
+    altman_zone: str = "N/A"                # "Safe" / "Grey" / "Distress" / "N/A"
+    ev_ebitda: Optional[float] = None       # EV/EBITDA ratio
 
 
 def _score_insider_activity(insider_df: pd.DataFrame, price_df: pd.DataFrame) -> dict:
@@ -3535,6 +3572,15 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
                     else:
                         valuation_verdict = "Fair"
 
+        # Extract quality signals from val_result for ranking
+        piotroski_score: Optional[int] = None
+        altman_zone: str = "N/A"
+        ev_ebitda_ratio: Optional[float] = None
+        if val_result is not None:
+            piotroski_score = getattr(val_result, "piotroski_score", None)
+            altman_zone = getattr(val_result, "altman_zone", None) or "N/A"
+            ev_ebitda_ratio = getattr(val_result, "ev_ebitda", None)
+
         # Short-term fair value (10-day average) for screener column + filter
         short_term_fv: Optional[float] = None
         short_term_verdict = "N/A"
@@ -3594,6 +3640,9 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             atr_pct=tac.get("atr_pct", 0.0),
             rvol=tac.get("rvol", 1.0),
             dollar_adv_millions=tac.get("dollar_adv_millions", 0.0),
+            piotroski_score=piotroski_score,
+            altman_zone=altman_zone,
+            ev_ebitda=ev_ebitda_ratio,
         )
     except Exception as exc:
         logger.warning("Screener failed for %s: %s", ticker, exc)
@@ -3610,17 +3659,33 @@ WATCHLIST_METRICS_FIRST_DELAY_MS = 8_000
 
 
 def _launch_pick_score(r: ScreenerResult) -> float:
-    """Higher = better for ranking launch recommendations (blended model)."""
+    """
+    Higher = better for ranking launch recommendations (blended model).
+
+    Scoring components:
+      base       — combined ML + insider score (0-100)
+      tac        — tactical momentum bonus (0-100, weight 0.12)
+      val bonus  — valuation discount/premium adjustment
+      sig bonus  — analyst signal adjustment
+      ml bonus   — ML bullish probability above/below neutral
+      ins bonus  — insider activity above/below neutral
+      quality    — Piotroski F-Score adjustment (quality filter)
+      safety     — Altman Z-Score penalty (distress filter)
+    """
     tac = float(getattr(r, "tactical_score", 0) or 0)
     base = float(r.combined_score or 0)
-    val = (r.valuation_verdict or "").strip()
     bonus = 0.0
+
+    # ── Valuation adjustment ──────────────────────────────────────────────
+    val = (r.valuation_verdict or "").strip()
     if val == "Undervalued":
         bonus += 8.0
     elif val == "Fair":
         bonus += 2.0
     elif val == "Overvalued":
         bonus -= 6.0
+
+    # ── Signal adjustment ─────────────────────────────────────────────────
     sig = (r.signal or "").strip()
     if "STRONG BUY" in sig:
         bonus += 6.0
@@ -3630,6 +3695,26 @@ def _launch_pick_score(r: ScreenerResult) -> float:
         bonus -= 8.0
     elif "SELL" in sig:
         bonus -= 4.0
+
+    # ── Piotroski quality adjustment (Piotroski 2000) ─────────────────────
+    piotroski = getattr(r, "piotroski_score", None)
+    if piotroski is not None:
+        if piotroski >= 7:
+            bonus += 6.0    # high quality — strong signal
+        elif piotroski >= 5:
+            bonus += 2.0    # decent quality
+        elif piotroski <= 2:
+            bonus -= 8.0    # poor quality — penalise hard
+        elif piotroski <= 3:
+            bonus -= 4.0    # below average
+
+    # ── Altman Z-Score distress penalty (Altman 1968) ─────────────────────
+    altman = (getattr(r, "altman_zone", None) or "").strip()
+    if altman == "Distress":
+        bonus -= 15.0   # hard penalty — potential bankruptcy
+    elif altman == "Grey":
+        bonus -= 5.0    # elevated risk
+
     ml = float(getattr(r, "ml_bullish_pct", 50) or 50)
     ins = float(getattr(r, "insider_score", 50) or 50)
     return base + tac * 0.12 + bonus + (ml - 50.0) * 0.08 + (ins - 50.0) * 0.06
@@ -4435,7 +4520,7 @@ def compute_recommendation_confidence(
 
 OVERVIEW_SIGNALS_LEGEND = (
     "How to read signals: "
-    "Recommendation confidence = how much ML, news stance, valuation, and insiders agree with each other "
+    "Investment confidence = how much ML, news stance, valuation, and insiders agree with each other "
     "(not odds of profit). "
     "ML model certainty = probability the price model put on its chosen bull/bear class only. "
     "Tactical (TAC) = liquidity + volatility + volume activity — tradeability, not up vs down. "
@@ -4817,7 +4902,7 @@ def generate_analysis_narrative(
     if recommendation_confidence is not None:
         rc = recommendation_confidence
         lines.append(
-            f"  Recommendation confidence: {rc.pct:.1f}% ({rc.tier})  |  "
+            f"  Investment confidence: {rc.pct:.1f}% ({rc.tier})  |  "
             f"ML model certainty: {rc.ml_certainty_pct:.1f}% (predicted class probability)"
         )
     else:
@@ -5393,7 +5478,7 @@ def generate_analysis_narrative(
                  f"({len(bull_factors)} bull vs {len(bear_factors)} bear factors)")
     lines.append(
         f"  ML model certainty: {confidence*100:.1f}%  |  "
-        f"Recommendation confidence: {recommendation_confidence.pct:.1f}% ({recommendation_confidence.tier})"
+        f"Investment confidence: {recommendation_confidence.pct:.1f}% ({recommendation_confidence.tier})"
         if recommendation_confidence is not None
         else f"  ML model certainty: {confidence*100:.1f}%"
     )
@@ -5919,7 +6004,7 @@ def _format_extended_company_overview(
         verdict = getattr(valuation, "composite_verdict", "")
         mu = getattr(valuation, "methods_used", 0)
         if cfv and cfv > 0:
-            lines.append(f"Composite fair value (5-method blend): ${cfv:,.2f}")
+            lines.append(f"Composite fair value (7-method blend): ${cfv:,.2f}")
             if cp:
                 lines.append(f"Price used in model: ${float(cp):,.2f}")
             try:
@@ -5929,9 +6014,9 @@ def _format_extended_company_overview(
             if ud is not None:
                 sign = "+" if ud >= 0 else ""
                 lines.append(f"Implied move vs composite fair value: {sign}{ud:.1f}%")
-            lines.append(f"Verdict: {verdict}  |  Methods contributing: {int(mu)}/5")
+            lines.append(f"Verdict: {verdict}  |  Methods contributing: {int(mu)}/7")
         lines.append(
-            "Composite uses P/E, PEG, P/B, simplified DCF, and Graham-style inputs — not a forecast of future returns."
+            "Composite uses P/E (15%), DCF (25%), EV/EBITDA (20%), PEG (12%), P/FCF (10%), P/B (10%), Graham (8%) — not a forecast of future returns."
         )
     else:
         lines.append("Fair-value composite unavailable this run — see Fair Value Tracker and Detailed Valuation below.")
@@ -6799,7 +6884,7 @@ class StockPredictorApp(tk.Tk):
         self._pred_label.pack(anchor="w")
         self._pred_conf_sub = tk.Label(
             pred_card,
-            text="After analysis: recommendation confidence (whole-app agreement) vs ML model certainty (class probability).",
+            text="After analysis: investment confidence (whole-app agreement) vs ML model certainty (class probability).",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=920, justify="left")
         self._pred_conf_sub.pack(anchor="w", pady=(6, 0))
 
@@ -7068,7 +7153,7 @@ class StockPredictorApp(tk.Tk):
         self._action_holding_label.pack(anchor="w", pady=(2, 0))
         self._app_rec_confidence_label = tk.Label(
             verdict_card,
-            text="Recommendation confidence appears after analysis (ML + news + valuation + insiders − conflicts).",
+            text="Investment confidence appears after analysis (ML + news + valuation + insiders − conflicts).",
             font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=DIM, wraplength=880, justify="left")
         self._app_rec_confidence_label.pack(anchor="w", pady=(8, 0))
         # Hold period + source set in _update_ui
@@ -8810,8 +8895,16 @@ class StockPredictorApp(tk.Tk):
         """Update status bar (Stocks + Bonds) and Market & Sectors tab (side-by-side comparison)."""
         self._sector_sentiment_list = sector_list
         # Status bar: Stocks and Bonds side by side for comparison
-        stock_str = f"Stocks: {'Bullish ▲' if market_sentiment == 'Bullish' else 'Bearish ▼' if market_sentiment == 'Bearish' else '—'} {market_pct:+.2f}%" if market_sentiment != "—" else "Stocks: —"
-        bond_str = f"Bonds: {'Bullish ▲' if bond_sentiment == 'Bullish' else 'Bearish ▼' if bond_sentiment == 'Bearish' else '—'} {bond_pct:+.2f}%" if bond_sentiment != "—" else "Bonds: —"
+        def _fmt_pct(p: float) -> str:
+            try:
+                v = float(p)
+                if v != v:  # NaN guard
+                    return "—"
+                return f"{v:+.2f}%"
+            except (TypeError, ValueError):
+                return "—"
+        stock_str = f"Stocks: {'Bullish ▲' if market_sentiment == 'Bullish' else 'Bearish ▼' if market_sentiment == 'Bearish' else '—'} {_fmt_pct(market_pct)}" if market_sentiment != "—" else "Stocks: —"
+        bond_str = f"Bonds: {'Bullish ▲' if bond_sentiment == 'Bullish' else 'Bearish ▼' if bond_sentiment == 'Bearish' else '—'} {_fmt_pct(bond_pct)}" if bond_sentiment != "—" else "Bonds: —"
         self._market_sentiment_var.set(f"  {stock_str}   |   {bond_str}")
         if market_sentiment == "Bullish":
             self._market_sentiment_label.config(fg=GREEN_C)
@@ -10546,7 +10639,7 @@ class StockPredictorApp(tk.Tk):
                 self._fair_value_detail.config(
                     text=(f"Current: ${v.current_price:,.2f}   "
                           f"Premium: {prem_sign}{prem:.1f}%   "
-                          f"({v.composite_confidence} confidence, {v.methods_used}/5 methods)"),
+                          f"({v.composite_confidence} confidence, {v.methods_used}/7 methods)"),
                     fg=FG)
             else:
                 fv_verdict = "FAIRLY VALUED — near estimated fair value"
@@ -10561,7 +10654,7 @@ class StockPredictorApp(tk.Tk):
                 self._fair_value_detail.config(
                     text=(f"Current: ${v.current_price:,.2f}   "
                           f"Premium: {prem_sign}{prem:.1f}%   "
-                          f"({v.composite_confidence} confidence, {v.methods_used}/5 methods)"),
+                          f"({v.composite_confidence} confidence, {v.methods_used}/7 methods)"),
                     fg=FG)
         elif screener_fv:
             _, fv, last_p, verdict = screener_fv
@@ -10650,7 +10743,7 @@ class StockPredictorApp(tk.Tk):
                 fg=ACCENT if tac_d["tactical_score"] >= 58 else DIM)
             self._tactical_dash_detail.config(
                 text="Tactical score = liquidity + volatility + volume vs average (how ‘active’ the tape is). "
-                     "It does not predict up vs down — use ML direction & recommendation confidence for bias.",
+                     "It does not predict up vs down — use ML direction & investment confidence for bias.",
                 fg=DIM)
             self._tactical_dash_frame.pack(anchor="w", pady=(10, 0))
         elif getattr(self, "_tactical_dash_frame", None):
@@ -10810,7 +10903,7 @@ class StockPredictorApp(tk.Tk):
         self._pred_label.config(text=f"{ticker}  →  {arrow}", fg=color)
         if getattr(self, "_pred_conf_sub", None):
             self._pred_conf_sub.config(
-                text="Recommendation confidence fills in after cross-checking news, valuation & insiders…",
+                text="Investment confidence fills in after cross-checking news, valuation & insiders…",
                 fg=DIM,
             )
         last_price = price_df["Close"].iloc[-1]
@@ -10882,10 +10975,26 @@ class StockPredictorApp(tk.Tk):
 
         # Trade frequency trend uses larger font so ▲▲/▼▼/── are more obvious
         VOL_TREND_FONT = ("Segoe UI", 16, "bold")
+        # Piotroski F-Score + Altman Z from valuation result
+        _val_for_stats = valuation
+        _p_score = getattr(_val_for_stats, "piotroski_score", None)
+        _a_zone = getattr(_val_for_stats, "altman_zone", None) or "N/A"
+        _a_score = getattr(_val_for_stats, "altman_z_score", None)
+        _p_display = f"{_p_score}/8" if _p_score is not None else "N/A"
+        _p_color = (GREEN_C if _p_score and _p_score >= 7 else
+                    ORANGE_C if _p_score and _p_score >= 5 else
+                    RED_C if _p_score is not None else DIM)
+        _a_display = f"{_a_score:.1f} ({_a_zone})" if _a_score else _a_zone
+        _a_color = (GREEN_C if _a_zone == "Safe" else
+                    ORANGE_C if _a_zone == "Grey" else
+                    RED_C if _a_zone == "Distress" else DIM)
+
         stats = [
             (f"${last_price:,.2f}", "Last Close", FG, None),
             (f"{ret_1d:+.2f}%", "1-Day Return", GREEN_C if ret_1d >= 0 else RED_C, None),
             (div_display, "Div Yield", div_color, None),
+            (_p_display, "Piotroski F-Score", _p_color, None),
+            (_a_display, "Altman Z-Score", _a_color, None),
             (trade_freq_val, "Trade Freq", ACCENT, None),
             (vol_trend_val, "Trade Freq Trend", vol_trend_color, VOL_TREND_FONT),
             (news_label, "News Sentiment", news_color, None),
@@ -10993,6 +11102,28 @@ class StockPredictorApp(tk.Tk):
             (bull_factors if direction == 1 else bear_factors).append(
                 f"Strong ML model certainty ({confidence*100:.1f}% on predicted class)")
 
+        # Piotroski F-Score quality signal
+        _pf = getattr(valuation, "piotroski_score", None)
+        if _pf is not None:
+            if _pf >= 7:
+                bull_factors.append(f"Piotroski F-Score {_pf}/8 — strong fundamentals (8-signal quality test)")
+            elif _pf >= 5:
+                bull_factors.append(f"Piotroski F-Score {_pf}/8 — decent quality")
+            elif _pf <= 2:
+                bear_factors.append(f"Piotroski F-Score {_pf}/8 — fundamentals failing on most signals")
+            elif _pf <= 3:
+                bear_factors.append(f"Piotroski F-Score {_pf}/8 — below-average quality")
+
+        # Altman Z-Score distress check
+        _az = getattr(valuation, "altman_zone", None)
+        _azs = getattr(valuation, "altman_z_score", None)
+        if _az == "Distress":
+            bear_factors.append(f"Altman Z-Score {_azs:.2f} — Distress zone (bankruptcy risk elevated)")
+        elif _az == "Grey":
+            bear_factors.append(f"Altman Z-Score {_azs:.2f} — Grey zone (moderate financial stress)")
+        elif _az == "Safe":
+            bull_factors.append(f"Altman Z-Score {_azs:.2f} — Safe zone (low distress risk)")
+
         strength = len(bull_factors) - len(bear_factors)
         # Broader conviction bands: more analyses get HIGH so BUY/SHORT is more common
         if abs(strength) >= 3:
@@ -11060,7 +11191,7 @@ class StockPredictorApp(tk.Tk):
         if getattr(self, "_pred_conf_sub", None):
             self._pred_conf_sub.config(
                 text=(
-                    f"Recommendation confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — "
+                    f"Investment confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — "
                     f"agreement across ML, news, valuation & insiders  |  "
                     f"ML model certainty: {rec_conf.ml_certainty_pct:.0f}% (class probability only)"
                 ),
@@ -11069,7 +11200,7 @@ class StockPredictorApp(tk.Tk):
         if getattr(self, "_app_rec_confidence_label", None):
             self._app_rec_confidence_label.config(
                 text=(
-                    f"Recommendation confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — {rec_conf.summary_line}"
+                    f"Investment confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — {rec_conf.summary_line}"
                 ),
                 fg=GREEN_C if rec_conf.tier == "HIGH" else (ACCENT if rec_conf.tier == "MEDIUM" else DIM),
             )
@@ -11151,7 +11282,7 @@ class StockPredictorApp(tk.Tk):
             self._qa_stance_label.config(
                 text=(
                     f"What to do: {_qpc}  |  {_qdt}  |  "
-                    f"App recommendation confidence: {rec_conf.pct:.0f}% ({rec_conf.tier})"
+                    f"Investment confidence: {rec_conf.pct:.0f}% ({rec_conf.tier})"
                 ),
                 fg=_st_fg)
             self._qa_materiality.config(text=qv.news_materiality_line, fg=DIM)
@@ -11185,7 +11316,7 @@ class StockPredictorApp(tk.Tk):
             "",
             f"  WHY {ticker} IS PREDICTED {'BULLISH (UP)' if direction == 1 else 'BEARISH (DOWN)'}",
             f"  {info.get('name', ticker)}  |  ${last_price:,.2f}  |  "
-            f"Recommendation confidence: {rec_conf.pct:.1f}% ({rec_conf.tier})  |  "
+            f"Investment confidence: {rec_conf.pct:.1f}% ({rec_conf.tier})  |  "
             f"ML model certainty: {rec_conf.ml_certainty_pct:.1f}%  |  Horizon: {horizon} days",
             f"  Signal Strength: {conviction} "
             f"({len(bull_factors)} bull vs {len(bear_factors)} bear factors)",
@@ -11841,7 +11972,7 @@ class StockPredictorApp(tk.Tk):
                     f"Premium: {prem_sign}{prem:.1f}%   "
                     f"Upside/downside: {ud_sign}{updown:.1f}%   "
                     f"Confidence: {v.composite_confidence}"
-                    f"  ({v.methods_used}/5 methods)"
+                    f"  ({v.methods_used}/7 methods)"
                 ), fg=FG)
         elif v.composite_fair_value and getattr(v, "composite_verdict", "") == "DATA LIMITED":
             self._val_price_label.config(
@@ -11870,26 +12001,45 @@ class StockPredictorApp(tk.Tk):
             stat_items.append((f"{v.pe_ratio:.1f}x", "P/E Ratio", FG))
         if v.peg_ratio:
             stat_items.append((f"{v.peg_ratio:.2f}x", "PEG Ratio", FG))
+        if getattr(v, "ev_ebitda", None):
+            stat_items.append((f"{v.ev_ebitda:.1f}x", "EV/EBITDA", ACCENT))
+        if getattr(v, "pfcf", None):
+            stat_items.append((f"{v.pfcf:.1f}x", "P/FCF", ACCENT))
         if v.pb_ratio:
             stat_items.append((f"{v.pb_ratio:.1f}x", "Price/Book", FG))
         if v.eps:
             stat_items.append((f"${v.eps:.2f}", "EPS (TTM)", FG))
+        # Piotroski F-Score quality signal
+        p_score = getattr(v, "piotroski_score", None)
+        if p_score is not None:
+            p_color = GREEN_C if p_score >= 7 else (ORANGE_C if p_score >= 5 else RED_C)
+            p_label = "Strong" if p_score >= 7 else ("OK" if p_score >= 5 else "Weak")
+            stat_items.append((f"{p_score}/8 ({p_label})", "Piotroski F-Score", p_color))
+        # Altman Z-Score distress signal
+        a_zone = getattr(v, "altman_zone", None)
+        a_score = getattr(v, "altman_z_score", None)
+        if a_zone and a_zone != "N/A":
+            a_color = GREEN_C if a_zone == "Safe" else (ORANGE_C if a_zone == "Grey" else RED_C)
+            a_text = f"{a_score:.2f} ({a_zone})" if a_score else a_zone
+            stat_items.append((a_text, "Altman Z-Score", a_color))
         dy = getattr(v, "dividend_yield", None)
         if dy is not None and float(dy) > 0:
             stat_items.append((f"{float(dy):.2f}%", "Dividend Yield", FG))
-        for val, label, clr in stat_items[:7]:
+        for val, label, clr in stat_items[:9]:
             _make_stat_box(self._val_stats_frame, val, label, color=clr,
                            bg=BG_CARD_ALT, border_color="#2d1f4a")
 
-        # Five-method breakdown cards
+        # Seven-method breakdown cards
         for w in self._val_methods_frame.winfo_children():
             w.destroy()
         methods = [
-            ("P/E (25%)",    v.pe_analysis),
-            ("DCF (25%)",    v.dcf_analysis),
-            ("PEG (20%)",    v.peg_analysis),
-            ("P/B (15%)",    v.pb_analysis),
-            ("Graham (15%)", v.graham_analysis),
+            ("P/E (15%)",        v.pe_analysis),
+            ("DCF (25%)",        v.dcf_analysis),
+            ("EV/EBITDA (20%)",  getattr(v, "ev_ebitda_analysis", None)),
+            ("PEG (12%)",        v.peg_analysis),
+            ("P/FCF (10%)",      getattr(v, "pfcf_analysis", None)),
+            ("P/B (10%)",        v.pb_analysis),
+            ("Graham (8%)",      v.graham_analysis),
         ]
         for label, m in methods:
             mb_outer = tk.Frame(self._val_methods_frame, bg="#2d1f4a")
@@ -11946,7 +12096,7 @@ class StockPredictorApp(tk.Tk):
         self._val_title_label.config(
             text=f"{v.ticker} — {v.composite_verdict}  "
                  f"({v.composite_confidence} confidence,"
-                 f" {v.methods_used}/5 methods)",
+                 f" {v.methods_used}/7 methods)",
             fg=verdict_color)
 
     def _refresh_valuation(self):

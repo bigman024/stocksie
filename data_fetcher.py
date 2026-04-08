@@ -208,3 +208,30 @@ def _empty_insider_df() -> pd.DataFrame:
         "date", "insider_name", "title", "transaction_type",
         "shares", "price", "value",
     ])
+
+
+# =====================================================================
+#  Enhanced macro context (multi-API)
+# =====================================================================
+
+def fetch_current_macro_context(ticker: str = "", company_name: str = "") -> dict:
+    """
+    Fetch current-state macro and social signals for a ticker from multiple
+    free public APIs.  Returns a flat dict suitable for UI display or
+    injection into the inference pipeline as constant features.
+
+    Sources (all fail-safe):
+        - Blockchain.com  — BTC network stats
+        - Stocktwits      — social bullish/bearish % for the ticker
+        - Reddit          — WSB/stocks mention count
+        - Alpha Vantage   — FinBERT news sentiment (requires ALPHA_VANTAGE_KEY)
+        - Alpha Vantage   — earnings surprise history (requires ALPHA_VANTAGE_KEY)
+        - USPTO PatentsView — patent pipeline for tech/pharma stocks
+        - Open-Meteo      — weather context (energy demand proxy)
+    """
+    try:
+        from api_integrations import fetch_current_macro_context as _fetch
+        return _fetch(ticker=ticker, company_name=company_name)
+    except Exception as exc:
+        logger.warning("fetch_current_macro_context failed: %s", exc)
+        return {}

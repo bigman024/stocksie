@@ -274,6 +274,219 @@ def add_insider_signals(
 
 
 # =====================================================================
+#  Fundamental quality signals  (Piotroski, Novy-Marx, Accruals, etc.)
+# =====================================================================
+
+def add_fundamental_quality_signals(
+    df: pd.DataFrame,
+    info_dict: Optional[dict] = None,
+) -> pd.DataFrame:
+    """
+    Broadcast fundamental quality signals across the price time series.
+
+    Fundamentals are quarterly point-in-time values; broadcasting them as
+    constants is standard quant practice for incorporating them into a
+    daily ML feature matrix (they update each earnings cycle).
+
+    Signals computed (all added as constant columns):
+
+    Piotroski F-Score proxy (0–8):
+        Simplified from Piotroski (2000).  Full 9-point score needs two
+        consecutive years of financial statements; here we use 8 signals
+        derivable from Yahoo Finance's `info` dict:
+        1. ROA > 0                   (profitability signal)
+        2. Operating CF > 0          (cash generation)
+        3. Accruals quality          (CFO > Net Income → real earnings)
+        4. Low leverage              (D/E < 1.0 → financial health)
+        5. Good liquidity            (Current Ratio > 1.5)
+        6. Positive gross margin     (> 15% → pricing power)
+        7. Positive ROE              (> 8% → capital efficiency)
+        8. Positive revenue growth   (> 0 → business momentum)
+
+    Gross Profitability (Novy-Marx 2013):
+        (Gross Profit) / Total Assets ≈ grossMargins × totalRevenue / estAssets
+        IC 0.04–0.08 at monthly horizons — strongest documented quality signal.
+
+    Accruals Ratio (Sloan 1996):
+        (Net Income - Operating CF) / Revenue
+        Low / negative accruals = high-quality earnings driven by cash, not
+        accounting adjustments.  Strong negative accruals = bullish.
+
+    Quality Composite (0–1):
+        Normalised blend of Piotroski proxy + gross profitability rank.
+    """
+    df = df.copy()
+
+    if not info_dict:
+        # No fundamentals available — fill zeros so feature matrix stays consistent
+        for col in (
+            "piotroski_score", "gross_profitability", "accruals_ratio",
+            "quality_composite", "roa_signal", "roe_signal",
+            "leverage_inv", "current_ratio_signal",
+        ):
+            df[col] = 0.0
+        return df
+
+    def _f(key: str, default: float = 0.0) -> float:
+        v = info_dict.get(key)
+        try:
+            x = float(v)
+            return x if (x == x and abs(x) < 1e12) else default  # nan / inf guard
+        except (TypeError, ValueError):
+            return default
+
+    roa          = _f("returnOnAssets")
+    roe          = _f("returnOnEquity")
+    ocf          = _f("operatingCashflow")
+    fcf          = _f("freeCashflow")
+    net_margin   = _f("profitMargins")
+    gross_margin = _f("grossMargins")
+    revenue      = _f("totalRevenue")
+    de_ratio     = _f("debtToEquity")
+    cur_ratio    = _f("currentRatio")
+    rev_growth   = _f("revenueGrowth")
+    total_debt   = _f("totalDebt")
+    book_ps      = _f("bookValue")         # book value per share
+    shares       = _f("sharesOutstanding")
+    market_cap   = _f("marketCap")
+    ebitda       = _f("ebitda")
+
+    # Estimated total assets = book equity + total debt (rough but directionally correct)
+    book_equity = book_ps * shares if book_ps > 0 and shares > 0 else 0.0
+    est_assets  = max(book_equity + total_debt, revenue * 0.5, 1.0)
+
+    # ── 1. Piotroski F-Score proxy (8-signal version) ──────────────────
+    p1 = 1 if roa > 0 else 0
+    p2 = 1 if ocf > 0 else 0
+    # Accruals quality: operating CF > net income (Sloan accruals check)
+    net_income = net_margin * revenue if revenue > 0 else 0.0
+    p3 = 1 if (ocf > net_income and net_income != 0) or (ocf > 0 and net_income <= 0) else 0
+    # Leverage: D/E < 1.0 (or no debt info → give benefit of doubt = 1)
+    p4 = 1 if (de_ratio > 0 and de_ratio < 1.0) or de_ratio == 0.0 else 0
+    # Liquidity: current ratio > 1.5
+    p5 = 1 if cur_ratio >= 1.5 else 0
+    # Gross margin: decent pricing power threshold
+    p6 = 1 if gross_margin > 0.15 else 0
+    # ROE: capital efficiency
+    p7 = 1 if roe > 0.08 else 0
+    # Revenue growth positive
+    p8 = 1 if rev_growth > 0 else 0
+
+    piotroski = p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8
+
+    # ── 2. Gross Profitability (Novy-Marx 2013) ────────────────────────
+    gross_profit   = gross_margin * revenue if revenue > 0 else 0.0
+    gross_prof_roa = gross_profit / est_assets if est_assets > 0 else 0.0
+
+    # ── 3. Accruals Ratio (Sloan 1996) ────────────────────────────────
+    # Negative = earnings are backed by cash (bullish quality signal)
+    if revenue > 0:
+        accruals_ratio = (net_income - ocf) / revenue
+    else:
+        accruals_ratio = 0.0
+    # Clip extreme outliers
+    accruals_ratio = float(np.clip(accruals_ratio, -2.0, 2.0))
+
+    # ── 4. Quality composite (0–1) ─────────────────────────────────────
+    piotroski_norm = piotroski / 8.0
+    # Gross profitability: typical range 0–0.5; clip/normalise to 0–1
+    gp_norm = float(np.clip(gross_prof_roa / 0.5, 0.0, 1.0))
+    # Accruals: lower is better; convert to 0–1 where 1 = best
+    accruals_norm = float(np.clip(1.0 - (accruals_ratio + 2.0) / 4.0, 0.0, 1.0))
+    quality_composite = 0.45 * piotroski_norm + 0.35 * gp_norm + 0.20 * accruals_norm
+
+    # ── 5. Individual factor signals for ML features ───────────────────
+    # Clamp to reasonable ranges; these become ML features directly.
+    roa_signal     = float(np.clip(roa, -0.5, 0.5))
+    roe_signal     = float(np.clip(roe, -1.0, 1.0))
+    leverage_inv   = float(np.clip(1.0 / (de_ratio + 1.0), 0.0, 1.0))  # high = low leverage
+    cr_signal      = float(np.clip(cur_ratio / 5.0, 0.0, 1.0))         # normalised 0–1
+
+    # Broadcast all as constants across the time series
+    df["piotroski_score"]      = float(piotroski)
+    df["gross_profitability"]  = float(gross_prof_roa)
+    df["accruals_ratio"]       = float(accruals_ratio)
+    df["quality_composite"]    = float(quality_composite)
+    df["roa_signal"]           = roa_signal
+    df["roe_signal"]           = roe_signal
+    df["leverage_inv"]         = leverage_inv
+    df["current_ratio_signal"] = cr_signal
+
+    logger.info(
+        "Fundamental signals added: Piotroski=%d/8  GrossProfRoA=%.3f  Accruals=%.3f  QualityComposite=%.2f",
+        piotroski, gross_prof_roa, accruals_ratio, quality_composite,
+    )
+    return df
+
+
+# =====================================================================
+#  Macro time-series features  (FRED, CoinGecko, Frankfurter, BLS)
+# =====================================================================
+
+# Default zero-fill columns so the feature matrix shape stays consistent
+# when the macro APIs are unreachable or API keys are not configured.
+_MACRO_DEFAULT_COLS = (
+    "fed_funds_rate", "yield_spread_10y2y", "vix", "cpi_yoy", "unemployment_rate",
+    "btc_return_1d", "btc_return_7d",
+    "usd_strength", "fx_jpy", "fx_gbp",
+    "bls_nonfarm_payrolls", "bls_avg_hourly_earnings",
+    "yield_curve_inverted", "vix_high", "vix_extreme", "crypto_risk_on",
+)
+
+
+def add_macro_time_series_features(
+    df: pd.DataFrame,
+    macro_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """
+    Merge macro time-series features onto the price DataFrame by date.
+
+    When macro_df is provided (built via api_integrations.build_macro_time_series),
+    each column is aligned to the price index via forward-fill so every trading day
+    carries the most recently published macro value.
+
+    Derived binary regime flags are also added:
+        yield_curve_inverted  — 1 when 10Y-2Y spread < 0 (recession warning)
+        vix_high              — 1 when VIX > 25 (elevated fear)
+        vix_extreme           — 1 when VIX > 35 (panic / crisis)
+        crypto_risk_on        — 1 when BTC 7-day return > 5% (risk appetite on)
+
+    All columns are zero-filled when macro_df is empty or None.
+    """
+    df = df.copy()
+
+    if macro_df is None or macro_df.empty:
+        for col in _MACRO_DEFAULT_COLS:
+            df[col] = 0.0
+        return df
+
+    # Align macro series to the price DatetimeIndex via ffill
+    macro_aligned = macro_df.reindex(df.index, method="ffill").bfill()
+
+    for col in macro_aligned.columns:
+        df[col] = macro_aligned[col].to_numpy()
+
+    # Zero-fill any columns that were not returned by the API
+    for col in _MACRO_DEFAULT_COLS:
+        if col not in df.columns:
+            df[col] = 0.0
+
+    df[list(_MACRO_DEFAULT_COLS)] = df[list(_MACRO_DEFAULT_COLS)].fillna(0.0)
+
+    # Derived regime flags
+    if "yield_spread_10y2y" in df.columns:
+        df["yield_curve_inverted"] = (df["yield_spread_10y2y"] < 0).astype(float)
+    if "vix" in df.columns:
+        df["vix_high"] = (df["vix"] > 25).astype(float)
+        df["vix_extreme"] = (df["vix"] > 35).astype(float)
+    if "btc_return_7d" in df.columns:
+        df["crypto_risk_on"] = (df["btc_return_7d"] > 0.05).astype(float)
+
+    logger.info("Macro time-series features merged: %d columns", len(macro_aligned.columns))
+    return df
+
+
+# =====================================================================
 #  Public helper — build the full feature matrix
 # =====================================================================
 
@@ -282,9 +495,11 @@ def build_feature_matrix(
     insider_df: Optional[pd.DataFrame] = None,
     target_horizon: int = 5,
     min_move_pct: float = 0.3,
+    fundamentals_dict: Optional[dict] = None,
+    include_macro: bool = True,
 ) -> pd.DataFrame:
     """
-    End-to-end pipeline: tech indicators ➜ insider signals ➜ target column.
+    End-to-end pipeline: tech indicators ➜ insider signals ➜ macro features ➜ target.
 
     Parameters
     ----------
@@ -295,9 +510,28 @@ def build_feature_matrix(
         Rows where abs(future_return) < min_move_pct are dropped to avoid
         training on noise — a 0.01% up-day is not a meaningful bullish signal.
         Default 0.3% (~1 ATR-day for a typical mid-cap stock).
+    include_macro : bool
+        When True (default), fetch and merge macro time-series features from
+        FRED, CoinGecko, Frankfurter, and BLS.  Set False to skip external
+        API calls (e.g. for fast backtests or offline use).
     """
     df = add_technical_indicators(price_df)
     df = add_insider_signals(df, insider_df)
+    df = add_fundamental_quality_signals(df, fundamentals_dict)
+
+    # ── Macro time-series features (multi-API) ────────────────────────
+    if include_macro:
+        try:
+            from api_integrations import build_macro_time_series
+            start = price_df.index.min().strftime("%Y-%m-%d")
+            end = price_df.index.max().strftime("%Y-%m-%d")
+            macro_df = build_macro_time_series(start, end)
+            df = add_macro_time_series_features(df, macro_df)
+        except Exception as exc:
+            logger.warning("Macro features skipped (API unavailable): %s", exc)
+            df = add_macro_time_series_features(df, None)
+    else:
+        df = add_macro_time_series_features(df, None)
 
     # Drop raw price-level SMA/EMA columns from the ML feature set.
     # The ratio versions (SMA_N_ratio, EMA_N_ratio) added in
