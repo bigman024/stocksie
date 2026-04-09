@@ -100,3 +100,7 @@ export async function getModelResults(ticker) {
 export async function getNews() {
   return apiGet('/api/news')
 }
+
+export async function industrySearch(q) {
+  return apiGet(`/api/industry-search?q=${encodeURIComponent(q || '')}`)
+}

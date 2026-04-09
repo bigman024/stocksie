@@ -581,3 +581,213 @@ async def backtest_ticker(
 @app.get("/")
 async def root():
     return {"service": "Stock Predictor API", "docs": "/docs"}
+
+
+# ─── Industry Search ──────────────────────────────────────────────────
+
+_THEMES: Dict[str, dict] = {
+    "quantum_computing": {
+        "name": "Quantum Computing",
+        "description": "Companies developing quantum processors, algorithms, and quantum-classical hybrid systems.",
+        "keywords": ["quantum", "quantum computing", "quantum computer"],
+        "proxy_ticker": "IONQ",
+        "tickers": ["IBM", "GOOGL", "MSFT", "IONQ", "RGTI", "QUBT", "NVDA"],
+    },
+    "artificial_intelligence": {
+        "name": "Artificial Intelligence",
+        "description": "AI infrastructure, foundation models, chips, and AI-powered applications.",
+        "keywords": ["ai", "artificial intelligence", "machine learning", "llm", "generative", "deep learning", "chatgpt"],
+        "proxy_ticker": "NVDA",
+        "tickers": ["NVDA", "MSFT", "GOOGL", "META", "AMZN", "AMD", "PLTR", "AI", "SOUN"],
+    },
+    "electric_vehicles": {
+        "name": "Electric Vehicles",
+        "description": "EV manufacturers, battery technology, and EV charging infrastructure.",
+        "keywords": ["ev", "electric vehicle", "electric car", "battery", "charging", "tesla"],
+        "proxy_ticker": "TSLA",
+        "tickers": ["TSLA", "RIVN", "LCID", "NIO", "GM", "F", "CHPT", "EVGO", "BLNK"],
+    },
+    "cybersecurity": {
+        "name": "Cybersecurity",
+        "description": "Network security, endpoint protection, identity management, and threat intelligence.",
+        "keywords": ["cyber", "cybersecurity", "security", "hacking", "firewall", "endpoint", "zero trust"],
+        "proxy_ticker": "CRWD",
+        "tickers": ["CRWD", "PANW", "ZS", "FTNT", "NET", "OKTA", "S", "CYBR", "TENB"],
+    },
+    "semiconductors": {
+        "name": "Semiconductors",
+        "description": "Chip design, fabrication, and semiconductor equipment manufacturers.",
+        "keywords": ["semiconductor", "chip", "chips", "wafer", "integrated circuit", "cpu", "gpu", "fab"],
+        "proxy_ticker": "NVDA",
+        "tickers": ["NVDA", "AMD", "INTC", "QCOM", "AVGO", "MU", "AMAT", "LRCX", "KLAC", "TXN", "MRVL"],
+    },
+    "cloud_computing": {
+        "name": "Cloud Computing",
+        "description": "Cloud infrastructure, platform services, and SaaS providers.",
+        "keywords": ["cloud", "saas", "paas", "iaas", "cloud computing", "aws", "azure"],
+        "proxy_ticker": "AMZN",
+        "tickers": ["AMZN", "MSFT", "GOOGL", "CRM", "NOW", "SNOW", "NET", "DDOG", "TEAM"],
+    },
+    "biotech": {
+        "name": "Biotechnology",
+        "description": "Drug discovery, gene therapy, mRNA, and next-generation biopharmaceuticals.",
+        "keywords": ["biotech", "biotechnology", "gene therapy", "mrna", "crispr", "genomics", "drug discovery"],
+        "proxy_ticker": "AMGN",
+        "tickers": ["AMGN", "GILD", "BIIB", "MRNA", "REGN", "VRTX", "BNTX", "BEAM", "CRSP"],
+    },
+    "renewable_energy": {
+        "name": "Renewable Energy",
+        "description": "Solar, wind, hydrogen, and clean energy infrastructure companies.",
+        "keywords": ["renewable", "solar", "wind", "clean energy", "green energy", "hydrogen", "esg"],
+        "proxy_ticker": "NEE",
+        "tickers": ["NEE", "ENPH", "SEDG", "FSLR", "PLUG", "BE", "RUN", "CSIQ"],
+    },
+    "space_aerospace": {
+        "name": "Space & Aerospace",
+        "description": "Satellite operators, launch vehicle makers, and aerospace defense.",
+        "keywords": ["space", "satellite", "rocket", "aerospace", "launch", "orbit", "nasa"],
+        "proxy_ticker": "RKLB",
+        "tickers": ["BA", "LMT", "NOC", "RKLB", "ASTS", "LUNR", "SPCE"],
+    },
+    "fintech": {
+        "name": "Fintech & Digital Payments",
+        "description": "Digital payments, neobanks, buy-now-pay-later, and embedded finance.",
+        "keywords": ["fintech", "payments", "digital payments", "neobank", "bnpl", "buy now pay later"],
+        "proxy_ticker": "SQ",
+        "tickers": ["SQ", "PYPL", "SOFI", "AFRM", "UPST", "NU", "HOOD"],
+    },
+    "crypto_blockchain": {
+        "name": "Crypto & Blockchain",
+        "description": "Cryptocurrency exchanges, Bitcoin miners, and blockchain infrastructure.",
+        "keywords": ["crypto", "bitcoin", "blockchain", "cryptocurrency", "defi", "web3", "btc", "mining"],
+        "proxy_ticker": "COIN",
+        "tickers": ["COIN", "MSTR", "RIOT", "MARA", "HUT", "CLSK", "IREN"],
+    },
+    "defense": {
+        "name": "Defense & Military",
+        "description": "Defense contractors, weapons systems, drones, and military technology.",
+        "keywords": ["defense", "military", "weapons", "pentagon", "nato", "missile", "drone"],
+        "proxy_ticker": "LMT",
+        "tickers": ["LMT", "RTX", "NOC", "GD", "BA", "TDG", "HEI", "LDOS", "CACI"],
+    },
+    "nuclear_energy": {
+        "name": "Nuclear Energy",
+        "description": "Nuclear power generation, uranium mining, and small modular reactors.",
+        "keywords": ["nuclear", "uranium", "smr", "small modular reactor", "nuclear power", "fission"],
+        "proxy_ticker": "CEG",
+        "tickers": ["CEG", "VST", "ETR", "CCJ", "UEC", "BWXT", "LEU"],
+    },
+    "streaming_media": {
+        "name": "Streaming & Media",
+        "description": "Video streaming services, content studios, and digital media platforms.",
+        "keywords": ["streaming", "netflix", "video", "content", "media", "ott", "entertainment"],
+        "proxy_ticker": "NFLX",
+        "tickers": ["NFLX", "DIS", "WBD", "PARA", "AMZN", "SPOT"],
+    },
+    "gaming": {
+        "name": "Gaming & Esports",
+        "description": "Video game publishers, esports platforms, gaming hardware, and virtual worlds.",
+        "keywords": ["gaming", "esports", "video games", "game", "roblox", "metaverse"],
+        "proxy_ticker": "MSFT",
+        "tickers": ["MSFT", "EA", "TTWO", "RBLX", "U", "ATVI"],
+    },
+    "robotics_automation": {
+        "name": "Robotics & Automation",
+        "description": "Industrial robots, autonomous systems, and AI-driven factory automation.",
+        "keywords": ["robotics", "robot", "automation", "autonomous", "self-driving", "industrial"],
+        "proxy_ticker": "ROK",
+        "tickers": ["ROK", "ISRG", "TER", "IRBT", "PATH", "AZPN"],
+    },
+    "5g_telecom": {
+        "name": "5G & Telecom",
+        "description": "5G network buildout, wireless carriers, and telecom tower infrastructure.",
+        "keywords": ["5g", "telecom", "telecommunications", "wireless", "spectrum", "tower"],
+        "proxy_ticker": "QCOM",
+        "tickers": ["QCOM", "T", "VZ", "TMUS", "ERIC", "NOK", "AVGO", "AMT", "CCI"],
+    },
+}
+
+
+def _fetch_stock_price_info(ticker: str) -> dict:
+    """Fetch price and basic info for one ticker. Lightweight — uses 5-day history only."""
+    import yfinance as yf
+    try:
+        t = yf.Ticker(ticker)
+        hist = t.history(period="5d")
+        if hist is None or hist.empty:
+            return {"ticker": ticker, "name": ticker, "price": None, "change_pct": None}
+        price = round(float(hist["Close"].iloc[-1]), 2)
+        change_pct = None
+        if len(hist) >= 2:
+            prev = float(hist["Close"].iloc[-2])
+            if prev > 0:
+                change_pct = round((price - prev) / prev * 100, 2)
+        name = ticker
+        try:
+            fi = t.fast_info
+            name = getattr(fi, "name", None) or ticker
+        except Exception:
+            pass
+        return {"ticker": ticker, "name": name, "price": price, "change_pct": change_pct}
+    except Exception:
+        return {"ticker": ticker, "name": ticker, "price": None, "change_pct": None}
+
+
+def _enrich_theme(theme_key: str, theme: dict) -> dict:
+    """Fetch live price data for all tickers in a theme concurrently."""
+    import concurrent.futures
+    tickers = theme["tickers"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(tickers))) as ex:
+        stock_data = list(ex.map(_fetch_stock_price_info, tickers))
+
+    # Compute theme-level week change from proxy ticker
+    proxy_change = None
+    for s in stock_data:
+        if s["ticker"] == theme["proxy_ticker"]:
+            proxy_change = s.get("change_pct")
+            break
+
+    return {
+        "id": theme_key,
+        "name": theme["name"],
+        "description": theme["description"],
+        "proxy_ticker": theme["proxy_ticker"],
+        "week_change_pct": proxy_change,
+        "stocks": stock_data,
+    }
+
+
+@app.get("/api/industry-search")
+async def industry_search(q: str = ""):
+    """
+    Search for stocks by industry theme.
+    - q='trending industries'  → returns all themes ranked by proxy-ticker 1-day performance
+    - q='quantum computing'    → returns matching theme(s) with their stocks
+    """
+    q_norm = (q or "").strip().lower()
+
+    # Determine which themes to return
+    if not q_norm or "trending" in q_norm:
+        matched_keys = list(_THEMES.keys())
+        is_trending = True
+    else:
+        matched_keys = []
+        for key, theme in _THEMES.items():
+            if any(kw in q_norm for kw in theme["keywords"]) or key.replace("_", " ") in q_norm:
+                matched_keys.append(key)
+        is_trending = False
+
+    if not matched_keys:
+        return {"query": q, "is_trending": False, "themes": []}
+
+    # Enrich themes concurrently
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(matched_keys))) as ex:
+        futures = {ex.submit(_enrich_theme, k, _THEMES[k]): k for k in matched_keys}
+        enriched = [f.result() for f in concurrent.futures.as_completed(futures)]
+
+    # For trending: sort by proxy 1-day change descending
+    if is_trending:
+        enriched.sort(key=lambda t: (t["week_change_pct"] is None, -(t["week_change_pct"] or 0)))
+
+    return {"query": q, "is_trending": is_trending, "themes": enriched}

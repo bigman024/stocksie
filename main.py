@@ -6733,13 +6733,15 @@ class StockPredictorApp(tk.Tk):
 
         self._tab_dash = tk.Frame(self._nb, bg=BG)
         self._tab_screener = tk.Frame(self._nb, bg=BG)
-        # Two tabs only: Overview (search + full stock read) and Screener.
+        self._tab_industry = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
+        self._nb.add(self._tab_industry, text="  Industry Search  ")
 
         self._build_screener()
         self._build_market_sectors()  # inits index vars only (Market tab removed)
         self._build_dashboard()
+        self._build_industry_search()
         # Insider report + detailed valuation live on Overview (scroll below summary).
         self._build_insider(self._dash_inner)
         self._build_valuation(self._dash_inner)
@@ -8936,6 +8938,465 @@ class StockPredictorApp(tk.Tk):
             for name, ticker, pct, sent in sector_list:
                 tag = "bull" if sent == "Bullish" else "bear"
                 st.insert("", "end", values=(name, ticker, f"{pct:+.2f}%", sent), tags=(tag,))
+
+    # ── Industry Search tab ──────────────────────────────────────────
+    _INDUSTRY_THEMES = {
+        "quantum_computing":    ("Quantum Computing",        ["quantum", "quantum computing"],               ["IBM", "GOOGL", "MSFT", "IONQ", "RGTI", "QUBT", "NVDA"]),
+        "artificial_intelligence": ("Artificial Intelligence", ["ai", "artificial intelligence", "machine learning", "llm", "generative", "deep learning"], ["NVDA", "MSFT", "GOOGL", "META", "AMZN", "AMD", "PLTR", "AI"]),
+        "electric_vehicles":    ("Electric Vehicles",        ["ev", "electric vehicle", "electric car", "battery", "charging", "tesla"], ["TSLA", "RIVN", "LCID", "NIO", "GM", "F", "CHPT", "EVGO", "BLNK"]),
+        "cybersecurity":        ("Cybersecurity",            ["cyber", "cybersecurity", "security", "hacking", "firewall", "zero trust"], ["CRWD", "PANW", "ZS", "FTNT", "NET", "OKTA", "S", "CYBR"]),
+        "semiconductors":       ("Semiconductors",           ["semiconductor", "chip", "chips", "gpu", "cpu", "wafer", "fab"], ["NVDA", "AMD", "INTC", "QCOM", "AVGO", "MU", "AMAT", "LRCX", "KLAC", "TXN"]),
+        "cloud_computing":      ("Cloud Computing",          ["cloud", "saas", "paas", "iaas", "aws", "azure"], ["AMZN", "MSFT", "GOOGL", "CRM", "NOW", "SNOW", "NET", "DDOG"]),
+        "biotech":              ("Biotechnology",            ["biotech", "biotechnology", "gene therapy", "mrna", "crispr", "genomics"], ["AMGN", "GILD", "BIIB", "MRNA", "REGN", "VRTX", "BNTX", "CRSP"]),
+        "renewable_energy":     ("Renewable Energy",         ["renewable", "solar", "wind", "clean energy", "green energy", "hydrogen"], ["NEE", "ENPH", "SEDG", "FSLR", "PLUG", "BE", "RUN", "CSIQ"]),
+        "space_aerospace":      ("Space & Aerospace",        ["space", "satellite", "rocket", "aerospace", "launch", "orbit"], ["BA", "LMT", "NOC", "RKLB", "ASTS", "LUNR", "SPCE"]),
+        "fintech":              ("Fintech & Payments",       ["fintech", "payments", "digital payments", "neobank", "bnpl"], ["SQ", "PYPL", "SOFI", "AFRM", "UPST", "NU", "HOOD"]),
+        "crypto_blockchain":    ("Crypto & Blockchain",      ["crypto", "bitcoin", "blockchain", "cryptocurrency", "btc", "mining", "web3"], ["COIN", "MSTR", "RIOT", "MARA", "HUT", "CLSK"]),
+        "defense":              ("Defense & Military",       ["defense", "military", "weapons", "pentagon", "nato", "drone"], ["LMT", "RTX", "NOC", "GD", "BA", "TDG", "HEI", "LDOS"]),
+        "nuclear_energy":       ("Nuclear Energy",           ["nuclear", "uranium", "smr", "small modular reactor", "fission"], ["CEG", "VST", "ETR", "CCJ", "UEC", "BWXT"]),
+        "streaming_media":      ("Streaming & Media",        ["streaming", "netflix", "video", "content", "media", "entertainment"], ["NFLX", "DIS", "WBD", "PARA", "AMZN", "SPOT"]),
+        "gaming":               ("Gaming & Esports",         ["gaming", "esports", "video games", "game", "roblox", "metaverse"], ["MSFT", "EA", "TTWO", "RBLX", "U"]),
+        "robotics_automation":  ("Robotics & Automation",    ["robotics", "robot", "automation", "autonomous", "self-driving"], ["ROK", "ISRG", "TER", "IRBT", "PATH"]),
+        "5g_telecom":           ("5G & Telecom",             ["5g", "telecom", "telecommunications", "wireless", "spectrum"], ["QCOM", "T", "VZ", "TMUS", "ERIC", "NOK", "AMT", "CCI"]),
+    }
+
+    _INDUSTRY_SUGGESTIONS = [
+        "Trending Industries", "AI Stocks", "Quantum Computing", "Cybersecurity",
+        "Electric Vehicles", "Semiconductors", "Renewable Energy", "Biotech",
+        "Defense", "Crypto & Blockchain", "Cloud Computing", "Nuclear Energy",
+        "5G & Telecom", "Space & Aerospace", "Fintech & Payments",
+    ]
+
+    def _build_industry_search(self):
+        """Build the Industry Search tab."""
+        ind_canvas = tk.Canvas(self._tab_industry, bg=BG, highlightthickness=0)
+        ind_scroll = ttk.Scrollbar(self._tab_industry, orient="vertical", command=ind_canvas.yview)
+        self._industry_inner = tk.Frame(ind_canvas, bg=BG)
+        self._industry_inner.bind(
+            "<Configure>",
+            lambda e: ind_canvas.configure(scrollregion=ind_canvas.bbox("all")),
+        )
+        ind_canvas.create_window((0, 0), window=self._industry_inner, anchor="nw", tags="inner")
+        ind_canvas.configure(yscrollcommand=ind_scroll.set)
+        ind_canvas.pack(side="left", fill="both", expand=True)
+        ind_scroll.pack(side="right", fill="y")
+        ind_canvas.bind("<Configure>", lambda e: ind_canvas.itemconfig("inner", width=e.width))
+
+        f = self._industry_inner
+
+        # ── Header ───────────────────────────────────────────────────
+        hdr_frame = tk.Frame(f, bg=BG)
+        hdr_frame.pack(fill="x", padx=12, pady=(12, 0))
+        tk.Label(hdr_frame, text="Industry Search", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+
+        # ── Search bar ───────────────────────────────────────────────
+        _, search_card = _make_card(f, title=None, padx=14, pady=10, margin_x=12, margin_y=(8, 4))
+
+        search_row = tk.Frame(search_card, bg=BG_CARD)
+        search_row.pack(fill="x")
+        tk.Label(search_row, text="Search:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 6))
+        self._industry_query_var = tk.StringVar()
+        entry = tk.Entry(
+            search_row, textvariable=self._industry_query_var,
+            font=FONT, bg=BG_SECTION, fg=FG, insertbackground=FG,
+            relief="flat", bd=4, width=42,
+        )
+        entry.pack(side="left", padx=(0, 8))
+        entry.bind("<Return>", lambda e: self._run_industry_search())
+        self._industry_search_btn = tk.Button(
+            search_row, text="Search", font=("Segoe UI", 10, "bold"),
+            bg=ACCENT, fg="#000", activebackground="#00b894",
+            relief="flat", padx=14, pady=3, cursor="hand2",
+            command=self._run_industry_search,
+        )
+        self._industry_search_btn.pack(side="left")
+        self._industry_status_lbl = tk.Label(
+            search_row, text='Try: "quantum computing stocks" or "trending industries"',
+            font=FONT_SM, bg=BG_CARD, fg=DIM,
+        )
+        self._industry_status_lbl.pack(side="left", padx=(14, 0))
+
+        # ── Quick suggestion chips ───────────────────────────────────
+        chip_frame = tk.Frame(search_card, bg=BG_CARD)
+        chip_frame.pack(fill="x", pady=(8, 0))
+        for label in self._INDUSTRY_SUGGESTIONS:
+            btn = tk.Button(
+                chip_frame, text=label, font=FONT_XS,
+                bg=BG_SECTION, fg=DIM, activebackground=BG_CARD_BORDER,
+                relief="flat", padx=8, pady=2, cursor="hand2",
+                command=lambda q=label: self._industry_quick_search(q),
+            )
+            btn.pack(side="left", padx=(0, 4), pady=2)
+
+        # ── Results area ─────────────────────────────────────────────
+        self._industry_results_frame = tk.Frame(f, bg=BG)
+        self._industry_results_frame.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+
+    def _industry_quick_search(self, query: str):
+        self._industry_query_var.set(query)
+        self._run_industry_search()
+
+    def _run_industry_search(self):
+        query = (self._industry_query_var.get() or "").strip().lower()
+        if not query:
+            return
+        self._industry_search_btn.config(state="disabled")
+        self._industry_status_lbl.config(text="Fetching live prices...", fg=ORANGE_C)
+        # Clear old results
+        for w in self._industry_results_frame.winfo_children():
+            w.destroy()
+        threading.Thread(
+            target=self._industry_search_worker,
+            args=(query,),
+            daemon=True,
+        ).start()
+
+    # Sector ETFs used for "Trending Industries"
+    _SECTOR_ETFS_FOR_TRENDING = [
+        ("Technology",        "XLK"),
+        ("Financials",        "XLF"),
+        ("Healthcare",        "XLV"),
+        ("Energy",            "XLE"),
+        ("Consumer Discret.", "XLY"),
+        ("Industrials",       "XLI"),
+        ("Materials",         "XLB"),
+        ("Real Estate",       "XLRE"),
+        ("Utilities",         "XLU"),
+        ("Consumer Staples",  "XLP"),
+        ("Communication",     "XLC"),
+        ("Semiconductors",    "SOXX"),
+        ("Cybersecurity",     "CIBR"),
+        ("AI & Robotics",     "BOTZ"),
+        ("Clean Energy",      "ICLN"),
+        ("Biotech",           "XBI"),
+        ("Defense",           "ITA"),
+        ("Cloud Computing",   "SKYY"),
+        ("Fintech",           "FINX"),
+        ("E-Commerce",        "IBUY"),
+    ]
+
+    # Maps colloquial/slang terms to short Yahoo Finance-friendly search queries
+    _QUERY_ALIASES = {
+        # Cannabis / marijuana
+        "weed":         "cannabis ETF",
+        "marijuana":    "cannabis ETF",
+        "cannabis":     "cannabis ETF",
+        "pot":          "cannabis ETF",
+        "420":          "cannabis ETF",
+        "hemp":         "cannabis ETF",
+        # Defense / military
+        "war":          "defense ETF",
+        "military":     "defense ETF",
+        "weapons":      "defense ETF",
+        "army":         "defense ETF",
+        "navy":         "defense ETF",
+        "guns":         "firearms ETF",
+        "firearms":     "firearms ETF",
+        "ammo":         "firearms ETF",
+        # Space
+        "moon":         "space ETF",
+        "rockets":      "space ETF",
+        "nasa":         "space ETF",
+        # Crypto / bitcoin
+        "bitcoin":      "cryptocurrency ETF",
+        "crypto":       "cryptocurrency ETF",
+        "btc":          "cryptocurrency ETF",
+        "ethereum":     "cryptocurrency ETF",
+        "web3":         "blockchain ETF",
+        "nft":          "blockchain ETF",
+        # AI / tech
+        "robots":       "robotics ETF",
+        "ai":           "artificial intelligence ETF",
+        "chatgpt":      "artificial intelligence ETF",
+        "self driving": "autonomous vehicles ETF",
+        "self-driving": "autonomous vehicles ETF",
+        "drones":       "drone ETF",
+        # Energy
+        "solar":        "solar energy ETF",
+        "wind":         "wind energy ETF",
+        "oil":          "oil gas ETF",
+        "gas":          "oil gas ETF",
+        "fossil":       "oil gas ETF",
+        "nuclear":      "nuclear energy ETF",
+        "hydrogen":     "hydrogen ETF",
+        "green":        "clean energy ETF",
+        "clean energy": "clean energy ETF",
+        # Finance
+        "banks":        "banking ETF",
+        "banking":      "banking ETF",
+        "insurance":    "insurance ETF",
+        "payments":     "fintech ETF",
+        # Health / pharma
+        "drugs":        "pharmaceutical ETF",
+        "pharma":       "pharmaceutical ETF",
+        "medicine":     "healthcare ETF",
+        "cancer":       "oncology ETF",
+        "weight loss":  "obesity pharmaceutical ETF",
+        "ozempic":      "obesity pharmaceutical ETF",
+        # Consumer
+        "food":         "food beverage ETF",
+        "drinks":       "beverage ETF",
+        "alcohol":      "alcohol beverage ETF",
+        "beer":         "alcohol beverage ETF",
+        "coffee":       "beverage ETF",
+        "retail":       "retail ETF",
+        "shopping":     "retail ETF",
+        "gaming":       "video games ETF",
+        "games":        "video games ETF",
+        "movies":       "entertainment ETF",
+        "streaming":    "streaming ETF",
+        "music":        "music ETF",
+        # Materials / commodities
+        "gold":         "gold ETF",
+        "silver":       "silver ETF",
+        "mining":       "mining ETF",
+        "copper":       "copper ETF",
+        "steel":        "steel ETF",
+        "lithium":      "lithium ETF",
+        "water":        "water ETF",
+        "housing":      "real estate ETF",
+        "construction": "infrastructure ETF",
+        # Tech
+        "chips":        "semiconductor ETF",
+        "5g":           "5G ETF",
+        "internet":     "internet ETF",
+        "cloud":        "cloud computing ETF",
+        "cybersecurity":"cybersecurity ETF",
+        "hacking":      "cybersecurity ETF",
+        "space":        "space ETF",
+    }
+
+    def _resolve_query(self, query: str) -> str:
+        """Translate slang/colloquial terms to proper Yahoo Finance search queries."""
+        q = query.strip().lower()
+        # Remove filler words
+        for filler in (" stocks", " shares", " industry", " sector", " companies"):
+            q = q.replace(filler, "")
+        q = q.strip()
+        # Check for exact alias match
+        if q in self._QUERY_ALIASES:
+            return self._QUERY_ALIASES[q]
+        # Check for partial alias match
+        for alias, replacement in self._QUERY_ALIASES.items():
+            if alias in q:
+                return replacement
+        # No alias — append "ETF" so Yahoo Finance returns funds for this theme
+        cleaned = query.strip()
+        for filler in (" stocks", " shares", " industry", " sector", " companies"):
+            cleaned = cleaned.replace(filler, "")
+        return cleaned.strip() + " ETF"
+
+    def _yf_search_etfs(self, query: str) -> list:
+        """Search Yahoo Finance for ETFs matching query. Returns list of (symbol, name)."""
+        import requests
+
+        us_exchanges = {
+            "NMS", "NYQ", "NGM", "NCM", "PCX", "ASE", "BTS",
+            "NAS", "NASDAQ", "NYSE", "ARCA", "OQX", "OQB", "PNK",
+        }
+
+        def _search(q):
+            try:
+                r = requests.get(
+                    "https://query2.finance.yahoo.com/v1/finance/search",
+                    params={"q": q, "quotesCount": 10, "newsCount": 0, "listsCount": 0},
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=8,
+                )
+                quotes = r.json().get("quotes", [])
+                results = [
+                    (qt["symbol"], qt.get("shortname") or qt.get("longname") or qt["symbol"], qt.get("quoteType"))
+                    for qt in quotes
+                    if qt.get("quoteType") in ("ETF", "EQUITY")
+                    and qt.get("exchange") in us_exchanges
+                    and "." not in qt.get("symbol", ".")
+                ]
+                # Prefer ETFs first
+                results.sort(key=lambda x: 0 if x[2] == "ETF" else 1)
+                return [(sym, name) for sym, name, _ in results[:6]]
+            except Exception:
+                return []
+
+        results = _search(query)
+        # If nothing found and query ends with "ETF", retry without it
+        if not results and query.lower().endswith(" etf"):
+            results = _search(query[:-4].strip())
+        return results
+
+    def _get_etf_holdings(self, symbol: str) -> list:
+        """Return list of ticker strings from ETF top holdings. Falls back to empty list."""
+        import yfinance as yf
+        try:
+            t = yf.Ticker(symbol)
+            df = t.funds_data.top_holdings
+            if df is not None and not df.empty:
+                return list(df.index[:15])
+        except Exception:
+            pass
+        return []
+
+    def _fetch_ticker_price(self, ticker: str) -> dict:
+        import yfinance as yf
+        try:
+            hist = yf.Ticker(ticker).history(period="5d")
+            if hist is None or hist.empty:
+                return {"ticker": ticker, "price": None, "change_pct": None}
+            price = round(float(hist["Close"].iloc[-1]), 2)
+            change_pct = None
+            if len(hist) >= 2:
+                prev = float(hist["Close"].iloc[-2])
+                if prev > 0:
+                    change_pct = round((price - prev) / prev * 100, 2)
+            return {"ticker": ticker, "price": price, "change_pct": change_pct}
+        except Exception:
+            return {"ticker": ticker, "price": None, "change_pct": None}
+
+    def _industry_search_worker(self, query: str):
+        import concurrent.futures
+
+        q = query.strip().lower()
+        is_trending = not q or "trending" in q
+        # Translate slang/colloquial terms before searching
+        resolved = self._resolve_query(q) if not is_trending else q
+
+        themes = []  # list of {"name": str, "tickers": [{"ticker", "price", "change_pct"}]}
+
+        if is_trending:
+            # Fetch ETF price performance for all sector ETFs concurrently
+            etf_symbols = [sym for _, sym in self._SECTOR_ETFS_FOR_TRENDING]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                etf_prices = {sym: r for sym, r in zip(etf_symbols, ex.map(self._fetch_ticker_price, etf_symbols))}
+
+            # Sort sectors by 1-day change descending
+            sorted_sectors = sorted(
+                self._SECTOR_ETFS_FOR_TRENDING,
+                key=lambda x: -(etf_prices[x[1]].get("change_pct") or -999),
+            )
+
+            # For each sector ETF get its top holdings concurrently
+            def fetch_sector(item):
+                name, sym = item
+                holdings = self._get_etf_holdings(sym)
+                return name, sym, holdings
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                sector_holdings = list(ex.map(fetch_sector, sorted_sectors))
+
+            # Fetch prices for all holding tickers
+            all_tickers = list({t for _, _, h in sector_holdings for t in h})
+            if all_tickers:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(15, len(all_tickers))) as ex:
+                    price_map = {r["ticker"]: r for r in ex.map(self._fetch_ticker_price, all_tickers)}
+            else:
+                price_map = {}
+
+            for name, sym, holdings in sector_holdings:
+                etf_info = etf_prices[sym]
+                chg = etf_info.get("change_pct")
+                chg_str = (f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%") if chg is not None else ""
+                display_name = f"{name}  ({sym} {chg_str})" if chg_str else f"{name}  ({sym})"
+                stocks = [price_map.get(t, {"ticker": t, "price": None, "change_pct": None}) for t in holdings]
+                themes.append({"name": display_name, "tickers": stocks})
+
+        else:
+            # Dynamic search: find ETFs for this query, extract their holdings
+            etfs = self._yf_search_etfs(resolved)
+
+            if not etfs:
+                self.after(0, lambda: self._industry_show_no_results(query))
+                return
+
+            # Get holdings for each ETF concurrently
+            def fetch_etf_group(item):
+                sym, label = item
+                holdings = self._get_etf_holdings(sym)
+                # If it's an equity (not ETF), just return the single stock
+                if not holdings:
+                    holdings = [sym]
+                return label, holdings
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(etfs))) as ex:
+                etf_groups = list(ex.map(fetch_etf_group, etfs))
+
+            # Collect all unique stock tickers
+            all_tickers = list({t for _, holdings in etf_groups for t in holdings})
+            if all_tickers:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(15, len(all_tickers))) as ex:
+                    price_map = {r["ticker"]: r for r in ex.map(self._fetch_ticker_price, all_tickers)}
+            else:
+                price_map = {}
+
+            for label, holdings in etf_groups:
+                stocks = [price_map.get(t, {"ticker": t, "price": None, "change_pct": None}) for t in holdings]
+                themes.append({"name": label, "tickers": stocks})
+
+        self.after(0, lambda: self._industry_show_results(themes, is_trending))
+
+    def _industry_show_no_results(self, query: str):
+        self._industry_search_btn.config(state="normal")
+        self._industry_status_lbl.config(
+            text=f'No results for "{query}". Try different keywords.',
+            fg=RED_C,
+        )
+
+    def _industry_show_results(self, themes: list, is_trending: bool):
+        self._industry_search_btn.config(state="normal")
+        label = (
+            "Trending industries ranked by today's performance — click any stock to analyze."
+            if is_trending
+            else f"{len(themes)} fund(s) found — showing top holdings."
+        )
+        self._industry_status_lbl.config(text=label, fg=DIM)
+
+        frame = self._industry_results_frame
+        for w in frame.winfo_children():
+            w.destroy()
+
+        for theme in themes:
+            name = theme["name"]
+            stocks = theme["tickers"]
+            if not stocks:
+                continue
+
+            _, card = _make_card(frame, title=name, title_fg=ACCENT,
+                                 padx=12, pady=8, margin_x=0, margin_y=(0, 8))
+
+            cols = ("ticker", "price", "change")
+            tree = ttk.Treeview(card, columns=cols, show="headings", height=min(len(stocks), 10))
+            tree.heading("ticker", text="Ticker")
+            tree.heading("price",  text="Price")
+            tree.heading("change", text="1d Change")
+            tree.column("ticker", width=90,  anchor="w")
+            tree.column("price",  width=110, anchor="e")
+            tree.column("change", width=110, anchor="e")
+            tree.tag_configure("bull", foreground=GREEN_C)
+            tree.tag_configure("bear", foreground=RED_C)
+            tree.tag_configure("flat", foreground=FG)
+
+            for s in stocks:
+                ticker = s["ticker"]
+                price  = s.get("price")
+                chg    = s.get("change_pct")
+                price_str = f"${price:.2f}" if price is not None else "—"
+                chg_str   = (f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%") if chg is not None else "—"
+                tag = "bull" if chg and chg > 0 else "bear" if chg and chg < 0 else "flat"
+                tree.insert("", "end", values=(ticker, price_str, chg_str), tags=(tag,))
+
+            tree.pack(fill="x")
+
+            def _on_double(event, t=tree):
+                sel = t.selection()
+                if not sel:
+                    return
+                ticker = t.item(sel[0])["values"][0]
+                self._nb.select(self._tab_dash)
+                self._ticker_var.set(ticker)
+                self._run_analysis()
+
+            tree.bind("<Double-1>", _on_double)
+
+            tk.Label(card, text="Double-click a row to open full analysis on the Overview tab.",
+                     font=FONT_XS, bg=BG_CARD, fg=DIM).pack(anchor="w", pady=(4, 0))
 
     def _build_alerts_dialog(self):
         """Market-moving headlines — separate window (not a main tab)."""

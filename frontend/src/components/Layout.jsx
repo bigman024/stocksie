@@ -3,6 +3,7 @@ import { NavLink, Outlet } from 'react-router-dom'
 const nav = [
   { to: '/', label: 'Screener' },
   { to: '/dashboard', label: 'Dashboard' },
+  { to: '/industries', label: 'Industry Search' },
   { to: '/market', label: 'Market & Sectors' },
   { to: '/alerts', label: 'Alerts' },
   { to: '/news', label: 'News' },

@@ -8,6 +8,7 @@ import InsiderIntel from './pages/InsiderIntel'
 import ModelResults from './pages/ModelResults'
 import Valuation from './pages/Valuation'
 import News from './pages/News'
+import IndustrySearch from './pages/IndustrySearch'
 
 export default function App() {
   return (
@@ -21,6 +22,7 @@ export default function App() {
         <Route path="insider" element={<InsiderIntel />} />
         <Route path="model" element={<ModelResults />} />
         <Route path="valuation" element={<Valuation />} />
+        <Route path="industries" element={<IndustrySearch />} />
       </Route>
     </Routes>
   )
