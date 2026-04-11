@@ -6,11 +6,29 @@ matplotlib>=3.7.0
 requests>=2.31.0
 joblib>=1.3.0
 python-dotenv>=1.0.0
+xgboost>=1.7.0
+lightgbm>=4.0.0
 # API (web app backend)
 fastapi>=0.109.0
 uvicorn[standard]>=0.27.0
 sse-starlette>=1.8.0
 python-multipart>=0.0.6
+
+# ── Multi-agent LLM analysis (from TradingAgents) ──────────────────────
+# BM25-based agent memory (no external API needed)
+rank-bm25>=0.2.2
+# LLM providers — install one or more:
+openai>=1.30.0
+anthropic>=0.30.0
+google-generativeai>=0.8.0
+
+# ── Kronos Foundation Model (from Kronos) — optional, large dependencies ──
+# Uncomment to enable Kronos OHLCV forecasting (requires ~3 GB for PyTorch):
+# torch>=2.0.0
+# einops>=0.7.0
+# huggingface_hub>=0.20.0
+# safetensors>=0.4.0
+
 # Optional: richer web snippets for Overview Prediction/Niche Summary when Google News RSS is thin
 # duckduckgo-search>=6.0.0
 # Optional: embed Yahoo Finance chart in Charts tab (else "Open in Browser" is used)

@@ -6734,14 +6734,17 @@ class StockPredictorApp(tk.Tk):
         self._tab_dash = tk.Frame(self._nb, bg=BG)
         self._tab_screener = tk.Frame(self._nb, bg=BG)
         self._tab_industry = tk.Frame(self._nb, bg=BG)
+        self._tab_ai = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_industry, text="  Industry Search  ")
+        self._nb.add(self._tab_ai, text="  AI Analyst  ")
 
         self._build_screener()
         self._build_market_sectors()  # inits index vars only (Market tab removed)
         self._build_dashboard()
         self._build_industry_search()
+        self._build_ai_analyst()
         # Insider report + detailed valuation live on Overview (scroll below summary).
         self._build_insider(self._dash_inner)
         self._build_valuation(self._dash_inner)
@@ -8967,6 +8970,289 @@ class StockPredictorApp(tk.Tk):
         "5G & Telecom", "Space & Aerospace", "Fintech & Payments",
     ]
 
+    # ══════════════════════════════════════════════════════════════════
+    #  AI ANALYST TAB  (multi-agent LLM analysis + Kronos forecasting)
+    # ══════════════════════════════════════════════════════════════════
+
+    def _build_ai_analyst(self):
+        """Build the AI Analyst tab with LLM multi-agent analysis and Kronos forecasting."""
+        # Scrollable container
+        canvas = tk.Canvas(self._tab_ai, bg=BG, highlightthickness=0)
+        scroll = ttk.Scrollbar(self._tab_ai, orient="vertical", command=canvas.yview)
+        self._ai_inner = tk.Frame(canvas, bg=BG)
+        self._ai_inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=self._ai_inner, anchor="nw", tags="inner")
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig("inner", width=e.width))
+
+        f = self._ai_inner
+
+        # ── Header ───────────────────────────────────────────────────
+        hdr = tk.Frame(f, bg=BG)
+        hdr.pack(fill="x", padx=12, pady=(12, 0))
+        tk.Label(hdr, text="AI Analyst", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+        tk.Label(hdr, text="  Multi-agent LLM analysis · Bull/Bear debate · Risk assessment · Kronos forecast",
+                 font=FONT_SM, bg=BG, fg=DIM).pack(side="left", padx=8)
+
+        # ── Controls card ────────────────────────────────────────────
+        _, ctrl = _make_card(f, title=None, padx=14, pady=12, margin_x=12, margin_y=(8, 4))
+
+        row1 = tk.Frame(ctrl, bg=BG_CARD)
+        row1.pack(fill="x", pady=(0, 8))
+
+        tk.Label(row1, text="Ticker:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
+        self._ai_ticker_var = tk.StringVar()
+        tk.Entry(row1, textvariable=self._ai_ticker_var, font=FONT, bg=BG_SECTION,
+                 fg=FG, insertbackground=FG, relief="flat", width=10).pack(side="left", padx=(4, 16))
+
+        tk.Label(row1, text="Provider:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
+        self._ai_provider_var = tk.StringVar(value="openai")
+        ttk.Combobox(row1, textvariable=self._ai_provider_var,
+                     values=["openai", "anthropic", "google"],
+                     state="readonly", width=12).pack(side="left", padx=(4, 16))
+
+        tk.Label(row1, text="Depth:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
+        self._ai_thinking_var = tk.StringVar(value="quick")
+        ttk.Combobox(row1, textvariable=self._ai_thinking_var,
+                     values=["quick", "deep"],
+                     state="readonly", width=8).pack(side="left", padx=(4, 16))
+
+        row2 = tk.Frame(ctrl, bg=BG_CARD)
+        row2.pack(fill="x", pady=(0, 6))
+
+        tk.Label(row2, text="Analysts:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 8))
+        self._ai_market_var = tk.BooleanVar(value=True)
+        self._ai_news_var = tk.BooleanVar(value=True)
+        self._ai_fund_var = tk.BooleanVar(value=True)
+        self._ai_social_var = tk.BooleanVar(value=True)
+        for label, var in [("Market", self._ai_market_var), ("News", self._ai_news_var),
+                            ("Fundamentals", self._ai_fund_var), ("Social", self._ai_social_var)]:
+            tk.Checkbutton(row2, text=label, variable=var, font=FONT_SM,
+                           bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+                           activebackground=BG_CARD, activeforeground=ACCENT).pack(side="left", padx=6)
+
+        btn_row = tk.Frame(ctrl, bg=BG_CARD)
+        btn_row.pack(fill="x", pady=(6, 0))
+
+        self._ai_run_btn = tk.Button(
+            btn_row, text="▶  Run AI Analysis", font=FONT_H3,
+            bg=ACCENT, fg="#000", activebackground=GREEN_C, relief="flat",
+            padx=20, pady=6, cursor="hand2",
+            command=self._run_ai_analysis,
+        )
+        self._ai_run_btn.pack(side="left", padx=(0, 12))
+
+        self._kronos_btn = tk.Button(
+            btn_row, text="◈  Kronos Forecast", font=FONT_H3,
+            bg=BLUE_C, fg=FG, activebackground="#5c7cff", relief="flat",
+            padx=20, pady=6, cursor="hand2",
+            command=self._run_kronos_forecast,
+        )
+        self._kronos_btn.pack(side="left", padx=(0, 12))
+
+        self._ai_status_lbl = tk.Label(btn_row, text="Enter a ticker and click Run AI Analysis",
+                                       font=FONT_SM, bg=BG_CARD, fg=DIM)
+        self._ai_status_lbl.pack(side="left", padx=12)
+
+        # ── Final Decision card ──────────────────────────────────────
+        _, dec_card = _make_card(f, title="Final Decision", border_color=ACCENT,
+                                 padx=14, pady=12, margin_x=12, margin_y=(4, 4))
+        self._ai_rating_lbl = tk.Label(dec_card, text="—", font=FONT_H1,
+                                       bg=BG_CARD, fg=ACCENT)
+        self._ai_rating_lbl.pack(anchor="w")
+        self._ai_summary_lbl = tk.Label(dec_card, text="No analysis run yet.",
+                                        font=FONT_SM, bg=BG_CARD, fg=DIM,
+                                        wraplength=900, justify="left")
+        self._ai_summary_lbl.pack(anchor="w", pady=(4, 0))
+
+        # ── Sub-tabs for report sections ─────────────────────────────
+        _, report_card = _make_card(f, title="Detailed Reports", border_color=BLUE_C,
+                                    padx=8, pady=8, margin_x=12, margin_y=(4, 4),
+                                    fill="both", expand=True)
+        self._ai_sub_nb = ttk.Notebook(report_card)
+        self._ai_sub_nb.pack(fill="both", expand=True)
+
+        def _make_report_tab(label):
+            frm = tk.Frame(self._ai_sub_nb, bg=BG_CARD)
+            self._ai_sub_nb.add(frm, text=f"  {label}  ")
+            txt = scrolledtext.ScrolledText(frm, wrap="word", font=FONT_MONO_SM,
+                                            bg=BG_SECTION, fg=FG, relief="flat",
+                                            insertbackground=FG, height=18)
+            txt.pack(fill="both", expand=True, padx=4, pady=4)
+            txt.insert("1.0", f"Run analysis to see {label.lower()} report.")
+            txt.configure(state="disabled")
+            return txt
+
+        self._ai_txt_market     = _make_report_tab("Market")
+        self._ai_txt_news       = _make_report_tab("News")
+        self._ai_txt_fund       = _make_report_tab("Fundamentals")
+        self._ai_txt_social     = _make_report_tab("Social")
+        self._ai_txt_debate     = _make_report_tab("Bull vs Bear")
+        self._ai_txt_risk       = _make_report_tab("Risk Debate")
+        self._ai_txt_full       = _make_report_tab("Full Decision")
+        self._ai_txt_kronos     = _make_report_tab("Kronos Forecast")
+
+    def _ai_set_text(self, widget, text: str):
+        """Thread-safe update of a read-only ScrolledText widget."""
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+
+    def _run_ai_analysis(self):
+        """Start multi-agent LLM analysis in background thread."""
+        ticker = self._ai_ticker_var.get().strip().upper()
+        if not ticker:
+            messagebox.showwarning("AI Analyst", "Please enter a ticker symbol.")
+            return
+
+        provider = self._ai_provider_var.get()
+        thinking = self._ai_thinking_var.get()
+        analysts = []
+        if self._ai_market_var.get(): analysts.append("market")
+        if self._ai_news_var.get():   analysts.append("news")
+        if self._ai_fund_var.get():   analysts.append("fundamentals")
+        if self._ai_social_var.get(): analysts.append("social")
+
+        self._ai_run_btn.configure(state="disabled", text="⏳  Analyzing…")
+        self._ai_status_lbl.configure(text=f"Running {thinking} analysis for {ticker} via {provider}…", fg=DIM)
+        self._ai_rating_lbl.configure(text="—", fg=ACCENT)
+        self._ai_summary_lbl.configure(text="Analysis in progress…")
+
+        def _worker():
+            try:
+                from llm_clients import create_llm_client, default_provider_from_env
+                from trading_agents import TradingAgentSystem
+
+                resolved = provider if provider else default_provider_from_env()
+                quick = create_llm_client(resolved, thinking="quick")
+                deep  = create_llm_client(resolved, thinking="deep" if thinking == "deep" else "quick")
+                system = TradingAgentSystem(quick_llm=quick, deep_llm=deep)
+
+                fetcher = _get_data_fetcher()
+                price_df = fetcher.fetch_stock_data(ticker, period="2y")
+                info     = fetcher.fetch_company_info(ticker)
+                insider_df = fetcher.fetch_all_insider_data(ticker)
+                news_items = []
+                try:
+                    news_items = fetcher.fetch_news(ticker, info.get("name", ticker))
+                except Exception:
+                    pass
+
+                valuation_text = ""
+                try:
+                    val = run_valuation(ticker, info)
+                    if val:
+                        valuation_text = generate_valuation_report(val)
+                except Exception:
+                    pass
+
+                result = system.analyze(
+                    ticker=ticker, price_df=price_df, info=info,
+                    insider_df=insider_df, news_items=news_items,
+                    valuation_text=valuation_text, analysts=analysts,
+                )
+
+                def _update():
+                    rating = result.final_rating or "HOLD"
+                    color = GREEN_C if "BUY" in rating else RED_C if "SELL" in rating else ACCENT
+                    self._ai_rating_lbl.configure(text=rating, fg=color)
+                    self._ai_summary_lbl.configure(
+                        text=result.executive_summary or result.final_decision[:400] or "See Full Decision tab.",
+                        fg=FG,
+                    )
+                    self._ai_set_text(self._ai_txt_market, result.market_report or "(not run)")
+                    self._ai_set_text(self._ai_txt_news,   result.news_report   or "(not run)")
+                    self._ai_set_text(self._ai_txt_fund,   result.fundamentals_report or "(not run)")
+                    self._ai_set_text(self._ai_txt_social, result.social_report or "(not run)")
+                    debate = f"BULL CASE:\n{result.bull_argument}\n\n{'─'*60}\n\nBEAR CASE:\n{result.bear_argument}\n\n{'─'*60}\n\nRESEARCH RECOMMENDATION:\n{result.research_recommendation}"
+                    self._ai_set_text(self._ai_txt_debate, debate)
+                    risk_text = "\n\n".join(
+                        f"{k.upper()} VIEW:\n{v}" for k, v in (result.risk_debate or {}).items()
+                    ) or "(not run)"
+                    self._ai_set_text(self._ai_txt_risk, risk_text)
+                    self._ai_set_text(self._ai_txt_full, result.final_decision or "(no decision)")
+                    if result.error:
+                        self._ai_status_lbl.configure(text=f"Error: {result.error}", fg=RED_C)
+                    else:
+                        self._ai_status_lbl.configure(text=f"✓ Analysis complete for {ticker}", fg=GREEN_C)
+                    self._ai_run_btn.configure(state="normal", text="▶  Run AI Analysis")
+
+                self.after(0, _update)
+
+            except Exception as exc:
+                def _err():
+                    self._ai_status_lbl.configure(text=f"Error: {exc}", fg=RED_C)
+                    self._ai_run_btn.configure(state="normal", text="▶  Run AI Analysis")
+                self.after(0, _err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_kronos_forecast(self):
+        """Run Kronos OHLCV forecast and display results in the Kronos tab."""
+        ticker = self._ai_ticker_var.get().strip().upper()
+        if not ticker:
+            messagebox.showwarning("Kronos Forecast", "Please enter a ticker symbol.")
+            return
+
+        from kronos_integration import is_kronos_available, kronos_status
+        if not is_kronos_available():
+            status = kronos_status()
+            missing = [k for k, v in status.items() if v == "missing"]
+            messagebox.showerror(
+                "Kronos Not Available",
+                f"Missing dependencies: {', '.join(missing)}\n\n"
+                "Install with:\n  pip install torch einops huggingface_hub safetensors\n\n"
+                "Note: PyTorch is ~3 GB.",
+            )
+            return
+
+        self._kronos_btn.configure(state="disabled", text="⏳  Forecasting…")
+        self._ai_status_lbl.configure(text=f"Running Kronos forecast for {ticker}…", fg=DIM)
+        self._ai_set_text(self._ai_txt_kronos, "Forecasting… (first run downloads model weights ~500 MB)")
+        self._ai_sub_nb.select(7)  # switch to Kronos tab
+
+        def _worker():
+            try:
+                from kronos_integration import KronosForecaster
+                fetcher = _get_data_fetcher()
+                price_df = fetcher.fetch_stock_data(ticker, period="2y")
+                forecaster = KronosForecaster(model_size="mini", sample_count=5)
+                result = forecaster.predict_with_uncertainty(price_df, pred_len=10, n_paths=5)
+
+                lines = [f"Kronos Foundation Model Forecast — {ticker}", "=" * 50, ""]
+                lines.append(f"{'Date':<14} {'Mean Close':>12} {'Low (10%)':>12} {'High (90%)':>12}")
+                lines.append("-" * 54)
+                mean = result["mean"]
+                lower = result["lower"]
+                upper = result["upper"]
+                for i in range(len(mean)):
+                    date = str(mean.index[i].date())
+                    mc = f"${mean['Close'].iloc[i]:.2f}"
+                    lc = f"${lower['Close'].iloc[i]:.2f}"
+                    uc = f"${upper['Close'].iloc[i]:.2f}"
+                    lines.append(f"{date:<14} {mc:>12} {lc:>12} {uc:>12}")
+                lines += ["", f"Model: Kronos-mini  |  Paths: {result['n_paths']}  |  Horizon: 10 days"]
+                lines.append("Note: probabilistic forecast — not financial advice.")
+                text = "\n".join(lines)
+
+                def _update():
+                    self._ai_set_text(self._ai_txt_kronos, text)
+                    self._ai_status_lbl.configure(text=f"✓ Kronos forecast complete for {ticker}", fg=GREEN_C)
+                    self._kronos_btn.configure(state="normal", text="◈  Kronos Forecast")
+                self.after(0, _update)
+
+            except Exception as exc:
+                def _err():
+                    self._ai_set_text(self._ai_txt_kronos, f"Kronos forecast failed:\n{exc}")
+                    self._ai_status_lbl.configure(text=f"Kronos error: {exc}", fg=RED_C)
+                    self._kronos_btn.configure(state="normal", text="◈  Kronos Forecast")
+                self.after(0, _err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _build_industry_search(self):
         """Build the Industry Search tab."""
         ind_canvas = tk.Canvas(self._tab_industry, bg=BG, highlightthickness=0)
@@ -9105,12 +9391,25 @@ class StockPredictorApp(tk.Tk):
         "web3":         "blockchain ETF",
         "nft":          "blockchain ETF",
         # AI / tech
-        "robots":       "robotics ETF",
-        "ai":           "artificial intelligence ETF",
-        "chatgpt":      "artificial intelligence ETF",
-        "self driving": "autonomous vehicles ETF",
-        "self-driving": "autonomous vehicles ETF",
-        "drones":       "drone ETF",
+        "robots":           "robotics ETF",
+        "ai":               "artificial intelligence ETF",
+        "chatgpt":          "artificial intelligence ETF",
+        "llm":              "artificial intelligence ETF",
+        "genai":            "artificial intelligence ETF",
+        "machine learning": "artificial intelligence ETF",
+        "deep learning":    "artificial intelligence ETF",
+        "self driving":     "autonomous vehicles ETF",
+        "self-driving":     "autonomous vehicles ETF",
+        "drones":           "drone ETF",
+        # Quantum computing
+        "quantum":          "quantum computing ETF",
+        "quantum computers":"quantum computing ETF",
+        "quantum computer": "quantum computing ETF",
+        "quantum computing":"quantum computing ETF",
+        "qubit":            "quantum computing ETF",
+        "qubits":           "quantum computing ETF",
+        "quantum tech":     "quantum computing ETF",
+        "quantum hardware": "quantum computing ETF",
         # Energy
         "solar":        "solar energy ETF",
         "wind":         "wind energy ETF",
@@ -9170,19 +9469,23 @@ class StockPredictorApp(tk.Tk):
         """Translate slang/colloquial terms to proper Yahoo Finance search queries."""
         q = query.strip().lower()
         # Remove filler words
-        for filler in (" stocks", " shares", " industry", " sector", " companies"):
+        for filler in (" stocks", " shares", " industry", " sector", " companies",
+                       " etf", " fund", " funds", " investing", " investment"):
             q = q.replace(filler, "")
         q = q.strip()
-        # Check for exact alias match
+        # Check for exact alias match first
         if q in self._QUERY_ALIASES:
             return self._QUERY_ALIASES[q]
-        # Check for partial alias match
+        # Check every alias key — if ANY word in the query matches any word in an alias key, use it
+        q_words = set(q.split())
         for alias, replacement in self._QUERY_ALIASES.items():
-            if alias in q:
+            alias_words = set(alias.split())
+            if alias_words & q_words:   # word-level intersection
                 return replacement
         # No alias — append "ETF" so Yahoo Finance returns funds for this theme
         cleaned = query.strip()
-        for filler in (" stocks", " shares", " industry", " sector", " companies"):
+        for filler in (" stocks", " shares", " industry", " sector", " companies",
+                       " etf", " fund", " funds", " investing", " investment"):
             cleaned = cleaned.replace(filler, "")
         return cleaned.strip() + " ETF"
 

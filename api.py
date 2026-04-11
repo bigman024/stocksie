@@ -583,127 +583,400 @@ async def root():
     return {"service": "Stock Predictor API", "docs": "/docs"}
 
 
+# ─── LLM Multi-Agent Analysis ─────────────────────────────────────────────
+
+_llm_analysis_tasks: Dict[str, Dict[str, Any]] = {}
+_llm_tasks_lock = threading.Lock()
+
+
+class LLMAnalysisRequest:
+    def __init__(self, ticker: str, provider: str, thinking: str, analysts: List[str]):
+        self.ticker = ticker
+        self.provider = provider
+        self.thinking = thinking
+        self.analysts = analysts
+
+
+def _run_llm_analysis(task_id: str, ticker: str, provider: str, thinking: str, analysts: List[str]) -> None:
+    """Background thread: run multi-agent LLM analysis."""
+    try:
+        from llm_clients import create_llm_client, default_provider_from_env
+        from trading_agents import TradingAgentSystem
+
+        resolved_provider = provider or default_provider_from_env()
+        quick = create_llm_client(resolved_provider, thinking="quick")
+        deep = create_llm_client(resolved_provider, thinking="deep" if thinking == "deep" else "quick")
+        system = TradingAgentSystem(quick_llm=quick, deep_llm=deep)
+
+        fetcher = _get_data_fetcher()
+        price_df = fetcher.fetch_stock_data(ticker, period="2y")
+        info = fetcher.fetch_company_info(ticker)
+        insider_df = fetcher.fetch_all_insider_data(ticker)
+        news_items = []
+        try:
+            news_items = fetcher.fetch_news(ticker, info.get("name", ticker))
+        except Exception:
+            pass
+
+        valuation_text = ""
+        try:
+            from valuation_engine import run_valuation, generate_valuation_report
+            val = run_valuation(ticker, info)
+            if val:
+                valuation_text = generate_valuation_report(val)
+        except Exception:
+            pass
+
+        macro_ctx = {}
+        try:
+            from data_fetcher import fetch_current_macro_context
+            macro_ctx = fetch_current_macro_context(ticker, info.get("name", ticker))
+        except Exception:
+            pass
+
+        result = system.analyze(
+            ticker=ticker,
+            price_df=price_df,
+            info=info,
+            insider_df=insider_df,
+            news_items=news_items,
+            valuation_text=valuation_text,
+            macro_context=macro_ctx,
+            analysts=analysts or ["market", "news", "fundamentals", "social"],
+        )
+
+        with _llm_tasks_lock:
+            _llm_analysis_tasks[task_id] = {
+                "status": "done",
+                "ticker": ticker,
+                "final_rating": result.final_rating,
+                "final_decision": result.final_decision,
+                "executive_summary": result.executive_summary,
+                "market_report": result.market_report,
+                "news_report": result.news_report,
+                "fundamentals_report": result.fundamentals_report,
+                "social_report": result.social_report,
+                "bull_argument": result.bull_argument,
+                "bear_argument": result.bear_argument,
+                "research_recommendation": result.research_recommendation,
+                "trader_recommendation": result.trader_recommendation,
+                "risk_debate": result.risk_debate,
+                "error": result.error,
+            }
+    except Exception as exc:
+        logger.exception("LLM analysis failed for %s", ticker)
+        with _llm_tasks_lock:
+            _llm_analysis_tasks[task_id] = {"status": "error", "error": str(exc)}
+
+
+@app.post("/api/llm-analysis/{ticker}")
+async def llm_analysis_start(
+    ticker: str,
+    provider: str = "openai",
+    thinking: str = "quick",
+    analysts: str = "market,news,fundamentals,social",
+):
+    """
+    Start an LLM multi-agent analysis for a ticker.
+
+    Parameters
+    ----------
+    ticker   : stock symbol (e.g. AAPL)
+    provider : "openai" | "anthropic" | "google"
+    thinking : "quick" (fast) | "deep" (more thorough)
+    analysts : comma-separated analyst types to run
+
+    Returns a task_id — poll GET /api/llm-analysis/status/{task_id} for results.
+    """
+    ticker = ticker.upper().strip()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="ticker required")
+
+    analyst_list = [a.strip() for a in analysts.split(",") if a.strip()]
+    task_id = str(uuid.uuid4())
+
+    with _llm_tasks_lock:
+        _llm_analysis_tasks[task_id] = {"status": "running", "ticker": ticker}
+
+    threading.Thread(
+        target=_run_llm_analysis,
+        args=(task_id, ticker, provider, thinking, analyst_list),
+        daemon=True,
+    ).start()
+
+    return {"task_id": task_id, "ticker": ticker, "status": "running"}
+
+
+@app.get("/api/llm-analysis/status/{task_id}")
+async def llm_analysis_status(task_id: str):
+    """Poll for LLM analysis results."""
+    with _llm_tasks_lock:
+        state = _llm_analysis_tasks.get(task_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="Unknown task_id")
+    return state
+
+
+@app.get("/api/llm-analysis/stream/{task_id}")
+async def llm_analysis_stream(task_id: str):
+    """SSE stream for LLM analysis progress."""
+    async def event_gen():
+        while True:
+            with _llm_tasks_lock:
+                state = dict(_llm_analysis_tasks.get(task_id, {"status": "unknown"}))
+            yield {"data": json.dumps(state)}
+            if state.get("status") in ("done", "error"):
+                break
+            await asyncio.sleep(2)
+    return EventSourceResponse(event_gen())
+
+
+@app.get("/api/agent-memory/{agent_type}")
+async def agent_memory_get(agent_type: str, limit: int = 20):
+    """Retrieve recent agent memory entries for inspection."""
+    try:
+        from agent_memory import get_memory, AGENT_TYPES
+        if agent_type not in AGENT_TYPES:
+            raise HTTPException(status_code=400, detail=f"agent_type must be one of {AGENT_TYPES}")
+        mem = get_memory(agent_type)
+        entries = mem._entries[-limit:]
+        return {
+            "agent_type": agent_type,
+            "total_entries": len(mem),
+            "entries": [
+                {"situation": e.situation[:200], "recommendation": e.recommendation[:200],
+                 "ticker": e.ticker, "outcome": e.outcome}
+                for e in reversed(entries)
+            ],
+        }
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+# ─── Kronos Foundation Model Forecasting ──────────────────────────────────
+
+@app.get("/api/kronos-forecast/{ticker}")
+async def kronos_forecast(
+    ticker: str,
+    pred_len: int = 10,
+    model_size: str = "mini",
+    sample_count: int = 3,
+):
+    """
+    Forecast the next pred_len trading bars using the Kronos foundation model.
+
+    The Kronos model is a pre-trained transformer trained on 45+ global
+    exchanges (AAAI 2026). First call downloads ~500 MB model weights.
+
+    Parameters
+    ----------
+    ticker      : stock symbol
+    pred_len    : number of future bars to forecast (default 10)
+    model_size  : "mini" | "small" | "base" (mini is fastest)
+    sample_count: Monte Carlo paths for uncertainty estimation (default 3)
+
+    Returns mean forecast + uncertainty bounds (10th/90th percentile).
+    """
+    from kronos_integration import KronosForecaster, is_kronos_available, kronos_status
+
+    if not is_kronos_available():
+        status = kronos_status()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Kronos dependencies not installed.",
+                "install": "pip install torch>=2.0.0 einops huggingface_hub safetensors",
+                "status": status,
+            },
+        )
+
+    ticker = ticker.upper().strip()
+    fetcher = _get_data_fetcher()
+    try:
+        price_df = fetcher.fetch_stock_data(ticker, period="2y")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Price fetch failed: {exc}")
+
+    if len(price_df) < 60:
+        raise HTTPException(status_code=422, detail="Need at least 60 bars for Kronos forecast.")
+
+    try:
+        forecaster = KronosForecaster(
+            model_size=model_size,
+            sample_count=sample_count,
+        )
+        uncertainty = forecaster.predict_with_uncertainty(price_df, pred_len=pred_len, n_paths=sample_count)
+    except Exception as exc:
+        logger.exception("Kronos forecast failed for %s", ticker)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    def df_to_records(df):
+        return [
+            {"date": str(idx.date()), **{c: round(float(v), 4) for c, v in zip(df.columns, row)}}
+            for idx, row in zip(df.index, df.values)
+        ]
+
+    return {
+        "ticker": ticker,
+        "model_size": model_size,
+        "pred_len": pred_len,
+        "sample_count": uncertainty["n_paths"],
+        "forecast_mean": df_to_records(uncertainty["mean"]),
+        "forecast_lower_10pct": df_to_records(uncertainty["lower"]),
+        "forecast_upper_90pct": df_to_records(uncertainty["upper"]),
+        "forecast_std": df_to_records(uncertainty["std"]),
+    }
+
+
+@app.get("/api/kronos-status")
+async def kronos_status_endpoint():
+    """Check whether Kronos foundation model dependencies are installed."""
+    from kronos_integration import kronos_status
+    return kronos_status()
+
+
 # ─── Industry Search ──────────────────────────────────────────────────
 
 _THEMES: Dict[str, dict] = {
     "quantum_computing": {
         "name": "Quantum Computing",
-        "description": "Companies developing quantum processors, algorithms, and quantum-classical hybrid systems.",
-        "keywords": ["quantum", "quantum computing", "quantum computer"],
+        "description": "Companies developing quantum processors, algorithms, error correction, and quantum-classical hybrid systems.",
+        "keywords": ["quantum", "quantum computing", "quantum computer", "quantum computers", "qubit", "qubits", "quantum processor", "quantum hardware", "quantum software", "quantum algorithm", "quantum tech"],
         "proxy_ticker": "IONQ",
-        "tickers": ["IBM", "GOOGL", "MSFT", "IONQ", "RGTI", "QUBT", "NVDA"],
+        "tickers": ["IBM", "GOOGL", "MSFT", "IONQ", "RGTI", "QUBT", "NVDA", "QBTS", "QTUM", "ARQQ", "QMCO", "HON", "INTC"],
     },
     "artificial_intelligence": {
         "name": "Artificial Intelligence",
         "description": "AI infrastructure, foundation models, chips, and AI-powered applications.",
-        "keywords": ["ai", "artificial intelligence", "machine learning", "llm", "generative", "deep learning", "chatgpt"],
+        "keywords": ["ai", "artificial intelligence", "machine learning", "llm", "generative", "deep learning", "chatgpt", "neural network", "large language model", "gpt", "genai", "gen ai"],
         "proxy_ticker": "NVDA",
-        "tickers": ["NVDA", "MSFT", "GOOGL", "META", "AMZN", "AMD", "PLTR", "AI", "SOUN"],
+        "tickers": ["NVDA", "MSFT", "GOOGL", "META", "AMZN", "AMD", "PLTR", "AI", "SOUN", "BBAI", "TSLA", "ORCL", "IBM", "SNOW", "DDOG"],
     },
     "electric_vehicles": {
         "name": "Electric Vehicles",
         "description": "EV manufacturers, battery technology, and EV charging infrastructure.",
-        "keywords": ["ev", "electric vehicle", "electric car", "battery", "charging", "tesla"],
+        "keywords": ["ev", "electric vehicle", "electric vehicles", "electric car", "electric cars", "battery", "charging", "tesla", "evs"],
         "proxy_ticker": "TSLA",
-        "tickers": ["TSLA", "RIVN", "LCID", "NIO", "GM", "F", "CHPT", "EVGO", "BLNK"],
+        "tickers": ["TSLA", "RIVN", "LCID", "NIO", "GM", "F", "CHPT", "EVGO", "BLNK", "XPEV", "LI", "NKLA", "FSR", "QS"],
     },
     "cybersecurity": {
         "name": "Cybersecurity",
         "description": "Network security, endpoint protection, identity management, and threat intelligence.",
-        "keywords": ["cyber", "cybersecurity", "security", "hacking", "firewall", "endpoint", "zero trust"],
+        "keywords": ["cyber", "cybersecurity", "security", "hacking", "firewall", "endpoint", "zero trust", "ransomware", "threat", "infosec", "data protection"],
         "proxy_ticker": "CRWD",
-        "tickers": ["CRWD", "PANW", "ZS", "FTNT", "NET", "OKTA", "S", "CYBR", "TENB"],
+        "tickers": ["CRWD", "PANW", "ZS", "FTNT", "NET", "OKTA", "S", "CYBR", "TENB", "QLYS", "RPD", "VRNS", "SAIL", "HACK"],
     },
     "semiconductors": {
         "name": "Semiconductors",
         "description": "Chip design, fabrication, and semiconductor equipment manufacturers.",
-        "keywords": ["semiconductor", "chip", "chips", "wafer", "integrated circuit", "cpu", "gpu", "fab"],
+        "keywords": ["semiconductor", "semiconductors", "chip", "chips", "wafer", "integrated circuit", "cpu", "gpu", "fab", "foundry", "silicon", "transistor"],
         "proxy_ticker": "NVDA",
-        "tickers": ["NVDA", "AMD", "INTC", "QCOM", "AVGO", "MU", "AMAT", "LRCX", "KLAC", "TXN", "MRVL"],
+        "tickers": ["NVDA", "AMD", "INTC", "QCOM", "AVGO", "MU", "AMAT", "LRCX", "KLAC", "TXN", "MRVL", "WOLF", "ON", "NXPI", "TSM", "ASML", "SOXX"],
     },
     "cloud_computing": {
         "name": "Cloud Computing",
         "description": "Cloud infrastructure, platform services, and SaaS providers.",
-        "keywords": ["cloud", "saas", "paas", "iaas", "cloud computing", "aws", "azure"],
+        "keywords": ["cloud", "saas", "paas", "iaas", "cloud computing", "aws", "azure", "cloud services", "cloud storage", "serverless"],
         "proxy_ticker": "AMZN",
-        "tickers": ["AMZN", "MSFT", "GOOGL", "CRM", "NOW", "SNOW", "NET", "DDOG", "TEAM"],
+        "tickers": ["AMZN", "MSFT", "GOOGL", "CRM", "NOW", "SNOW", "NET", "DDOG", "TEAM", "ZM", "BOX", "WDAY", "VEEV", "MDB"],
     },
     "biotech": {
         "name": "Biotechnology",
         "description": "Drug discovery, gene therapy, mRNA, and next-generation biopharmaceuticals.",
-        "keywords": ["biotech", "biotechnology", "gene therapy", "mrna", "crispr", "genomics", "drug discovery"],
+        "keywords": ["biotech", "biotechnology", "gene therapy", "mrna", "crispr", "genomics", "drug discovery", "biopharma", "gene editing", "clinical trial", "fda"],
         "proxy_ticker": "AMGN",
-        "tickers": ["AMGN", "GILD", "BIIB", "MRNA", "REGN", "VRTX", "BNTX", "BEAM", "CRSP"],
+        "tickers": ["AMGN", "GILD", "BIIB", "MRNA", "REGN", "VRTX", "BNTX", "BEAM", "CRSP", "EDIT", "NTLA", "RXRX", "SANA", "FATE", "BLUE"],
     },
     "renewable_energy": {
         "name": "Renewable Energy",
         "description": "Solar, wind, hydrogen, and clean energy infrastructure companies.",
-        "keywords": ["renewable", "solar", "wind", "clean energy", "green energy", "hydrogen", "esg"],
+        "keywords": ["renewable", "renewable energy", "solar", "wind", "clean energy", "green energy", "hydrogen", "esg", "sustainable", "solar panel", "wind turbine", "clean power"],
         "proxy_ticker": "NEE",
-        "tickers": ["NEE", "ENPH", "SEDG", "FSLR", "PLUG", "BE", "RUN", "CSIQ"],
+        "tickers": ["NEE", "ENPH", "SEDG", "FSLR", "PLUG", "BE", "RUN", "CSIQ", "ARRY", "MAXN", "SPWR", "NOVA", "AY", "ICLN"],
     },
     "space_aerospace": {
         "name": "Space & Aerospace",
         "description": "Satellite operators, launch vehicle makers, and aerospace defense.",
-        "keywords": ["space", "satellite", "rocket", "aerospace", "launch", "orbit", "nasa"],
+        "keywords": ["space", "satellite", "satellites", "rocket", "rockets", "aerospace", "launch", "orbit", "nasa", "spacex", "moon", "mars", "spacecraft"],
         "proxy_ticker": "RKLB",
-        "tickers": ["BA", "LMT", "NOC", "RKLB", "ASTS", "LUNR", "SPCE"],
+        "tickers": ["BA", "LMT", "NOC", "RKLB", "ASTS", "LUNR", "SPCE", "ASTR", "KTOS", "HEI", "TDG", "RHM", "MAXR", "GILT"],
     },
     "fintech": {
         "name": "Fintech & Digital Payments",
         "description": "Digital payments, neobanks, buy-now-pay-later, and embedded finance.",
-        "keywords": ["fintech", "payments", "digital payments", "neobank", "bnpl", "buy now pay later"],
+        "keywords": ["fintech", "payments", "digital payments", "neobank", "bnpl", "buy now pay later", "digital banking", "payment processing", "money transfer", "wallet"],
         "proxy_ticker": "SQ",
-        "tickers": ["SQ", "PYPL", "SOFI", "AFRM", "UPST", "NU", "HOOD"],
+        "tickers": ["SQ", "PYPL", "SOFI", "AFRM", "UPST", "NU", "HOOD", "V", "MA", "FI", "FIS", "ADYEN", "PAYO", "FLYW"],
     },
     "crypto_blockchain": {
         "name": "Crypto & Blockchain",
         "description": "Cryptocurrency exchanges, Bitcoin miners, and blockchain infrastructure.",
-        "keywords": ["crypto", "bitcoin", "blockchain", "cryptocurrency", "defi", "web3", "btc", "mining"],
+        "keywords": ["crypto", "cryptocurrency", "bitcoin", "blockchain", "defi", "web3", "btc", "mining", "ethereum", "digital currency", "nft", "coinbase"],
         "proxy_ticker": "COIN",
-        "tickers": ["COIN", "MSTR", "RIOT", "MARA", "HUT", "CLSK", "IREN"],
+        "tickers": ["COIN", "MSTR", "RIOT", "MARA", "HUT", "CLSK", "IREN", "BTBT", "BITF", "CIFR", "WGMI", "BITO"],
     },
     "defense": {
         "name": "Defense & Military",
         "description": "Defense contractors, weapons systems, drones, and military technology.",
-        "keywords": ["defense", "military", "weapons", "pentagon", "nato", "missile", "drone"],
+        "keywords": ["defense", "military", "weapons", "pentagon", "nato", "missile", "drone", "drones", "army", "navy", "air force", "defense contractor", "combat"],
         "proxy_ticker": "LMT",
-        "tickers": ["LMT", "RTX", "NOC", "GD", "BA", "TDG", "HEI", "LDOS", "CACI"],
+        "tickers": ["LMT", "RTX", "NOC", "GD", "BA", "TDG", "HEI", "LDOS", "CACI", "KTOS", "AVAV", "PLTR", "AXON", "MSFT"],
     },
     "nuclear_energy": {
         "name": "Nuclear Energy",
         "description": "Nuclear power generation, uranium mining, and small modular reactors.",
-        "keywords": ["nuclear", "uranium", "smr", "small modular reactor", "nuclear power", "fission"],
+        "keywords": ["nuclear", "uranium", "smr", "small modular reactor", "nuclear power", "fission", "nuclear energy", "nuclear plant", "atomic"],
         "proxy_ticker": "CEG",
-        "tickers": ["CEG", "VST", "ETR", "CCJ", "UEC", "BWXT", "LEU"],
+        "tickers": ["CEG", "VST", "ETR", "CCJ", "UEC", "BWXT", "LEU", "NNE", "OKLO", "SMR", "URG", "DNN", "UUUU"],
     },
     "streaming_media": {
         "name": "Streaming & Media",
         "description": "Video streaming services, content studios, and digital media platforms.",
-        "keywords": ["streaming", "netflix", "video", "content", "media", "ott", "entertainment"],
+        "keywords": ["streaming", "netflix", "video", "content", "media", "ott", "entertainment", "movies", "tv", "television", "music streaming", "podcast"],
         "proxy_ticker": "NFLX",
-        "tickers": ["NFLX", "DIS", "WBD", "PARA", "AMZN", "SPOT"],
+        "tickers": ["NFLX", "DIS", "WBD", "PARA", "AMZN", "SPOT", "ROKU", "FUBO", "SIRI", "LGF.A", "IMAX"],
     },
     "gaming": {
         "name": "Gaming & Esports",
         "description": "Video game publishers, esports platforms, gaming hardware, and virtual worlds.",
-        "keywords": ["gaming", "esports", "video games", "game", "roblox", "metaverse"],
+        "keywords": ["gaming", "esports", "video games", "video game", "game", "games", "roblox", "metaverse", "console", "playstation", "xbox", "nintendo"],
         "proxy_ticker": "MSFT",
-        "tickers": ["MSFT", "EA", "TTWO", "RBLX", "U", "ATVI"],
+        "tickers": ["MSFT", "EA", "TTWO", "RBLX", "U", "ATVI", "SNY", "NTDOY", "PLTK", "MGAM", "GLBE", "NERD"],
     },
     "robotics_automation": {
         "name": "Robotics & Automation",
         "description": "Industrial robots, autonomous systems, and AI-driven factory automation.",
-        "keywords": ["robotics", "robot", "automation", "autonomous", "self-driving", "industrial"],
+        "keywords": ["robotics", "robot", "robots", "automation", "autonomous", "self-driving", "industrial", "factory", "warehouse", "autonomous vehicles", "drones"],
         "proxy_ticker": "ROK",
-        "tickers": ["ROK", "ISRG", "TER", "IRBT", "PATH", "AZPN"],
+        "tickers": ["ROK", "ISRG", "TER", "IRBT", "PATH", "AZPN", "FANUY", "ABB", "BRKS", "NVDA", "ACMR", "ONTO"],
     },
     "5g_telecom": {
         "name": "5G & Telecom",
         "description": "5G network buildout, wireless carriers, and telecom tower infrastructure.",
-        "keywords": ["5g", "telecom", "telecommunications", "wireless", "spectrum", "tower"],
+        "keywords": ["5g", "telecom", "telecommunications", "wireless", "spectrum", "tower", "network", "broadband", "fiber", "connectivity"],
         "proxy_ticker": "QCOM",
-        "tickers": ["QCOM", "T", "VZ", "TMUS", "ERIC", "NOK", "AVGO", "AMT", "CCI"],
+        "tickers": ["QCOM", "T", "VZ", "TMUS", "ERIC", "NOK", "AVGO", "AMT", "CCI", "SBAC", "LUMN", "DISH", "CHTR"],
+    },
+    "healthcare": {
+        "name": "Healthcare & Pharma",
+        "description": "Hospitals, pharma companies, medical devices, and healthcare services.",
+        "keywords": ["healthcare", "health", "pharma", "pharmaceutical", "drug", "drugs", "medicine", "medical", "hospital", "insurance", "health insurance", "clinic"],
+        "proxy_ticker": "JNJ",
+        "tickers": ["JNJ", "UNH", "PFE", "ABBV", "MRK", "LLY", "TMO", "ABT", "MDT", "SYK", "ISRG", "HCA", "CVS", "CI"],
+    },
+    "real_estate": {
+        "name": "Real Estate & REITs",
+        "description": "Real estate investment trusts, homebuilders, and property platforms.",
+        "keywords": ["real estate", "reit", "reits", "property", "housing", "mortgage", "homebuilder", "commercial real estate", "apartments", "landlord"],
+        "proxy_ticker": "VNQ",
+        "tickers": ["VNQ", "AMT", "PLD", "EQIX", "CCI", "SPG", "O", "WELL", "AVB", "EQR", "DHI", "LEN", "PHM", "TOL"],
+    },
+    "energy_oil_gas": {
+        "name": "Energy, Oil & Gas",
+        "description": "Oil producers, refiners, natural gas companies, and energy infrastructure.",
+        "keywords": ["oil", "gas", "energy", "petroleum", "crude", "natural gas", "lng", "pipeline", "refinery", "offshore drilling", "fossil fuel"],
+        "proxy_ticker": "XOM",
+        "tickers": ["XOM", "CVX", "COP", "SLB", "EOG", "PXD", "MPC", "PSX", "VLO", "OXY", "HAL", "DVN", "FANG", "BKR"],
     },
 }
 
@@ -757,6 +1030,42 @@ def _enrich_theme(theme_key: str, theme: dict) -> dict:
     }
 
 
+def _theme_matches(q_norm: str, key: str, theme: dict) -> bool:
+    """
+    Return True if the query matches this theme.
+
+    Matching strategy (any one is sufficient):
+    1. Any keyword is a substring of the query  ("quantum" in "quantum computers")
+    2. Any query word appears in any keyword     ("computers" → matches "quantum computer")
+    3. Any query word appears in the theme name  ("quantum" in "Quantum Computing")
+    4. The theme key matches the query           ("quantum_computing" ↔ "quantum computing")
+    """
+    q_words = set(q_norm.split())
+
+    # 1. keyword substring in query
+    for kw in theme["keywords"]:
+        if kw in q_norm:
+            return True
+
+    # 2. query word appears in any keyword (handles plurals, word order variants)
+    all_kw_words = set()
+    for kw in theme["keywords"]:
+        all_kw_words.update(kw.split())
+    if q_words & all_kw_words:
+        return True
+
+    # 3. query word appears in theme name
+    name_words = set(theme["name"].lower().split())
+    if q_words & name_words:
+        return True
+
+    # 4. theme key normalised
+    if key.replace("_", " ") in q_norm or q_norm in key.replace("_", " "):
+        return True
+
+    return False
+
+
 @app.get("/api/industry-search")
 async def industry_search(q: str = ""):
     """
@@ -771,10 +1080,10 @@ async def industry_search(q: str = ""):
         matched_keys = list(_THEMES.keys())
         is_trending = True
     else:
-        matched_keys = []
-        for key, theme in _THEMES.items():
-            if any(kw in q_norm for kw in theme["keywords"]) or key.replace("_", " ") in q_norm:
-                matched_keys.append(key)
+        matched_keys = [
+            key for key, theme in _THEMES.items()
+            if _theme_matches(q_norm, key, theme)
+        ]
         is_trending = False
 
     if not matched_keys:

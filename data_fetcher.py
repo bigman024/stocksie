@@ -3,14 +3,21 @@ data_fetcher.py — Retrieves historical stock prices and insider-trading filing
 
 Sources
 -------
-* Stock prices : Yahoo Finance via the `yfinance` library.
+* Stock prices : Yahoo Finance via the `yfinance` library (primary).
+* Stock prices : Alpha Vantage (fallback; requires ALPHA_VANTAGE_KEY env var).
 * Insider trades: SEC EDGAR full-text search (EFTS) for Form-4 filings,
   which every officer / director / 10 %+ owner must file within two
   business days of a trade.
+
+Vendor routing
+--------------
+Set DATA_VENDOR env var to "alpha_vantage" to prefer Alpha Vantage for OHLCV.
+Default is "yfinance".  On rate-limit or error, the system auto-falls back.
 """
 
 import datetime as dt
 import logging
+import os
 import time
 from typing import Optional
 
@@ -20,6 +27,10 @@ import requests
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
+
+# ── Vendor configuration ────────────────────────────────────────────────
+_DEFAULT_VENDOR = os.environ.get("DATA_VENDOR", "yfinance").lower()
+_AV_BASE = "https://www.alphavantage.co/query"
 
 # ── SEC EDGAR configuration ─────────────────────────────────────────
 SEC_EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
@@ -35,12 +46,111 @@ SEC_HEADERS = {
 # =====================================================================
 #  Stock price helpers
 # =====================================================================
+
+
+def _fetch_stock_data_alpha_vantage(
+    ticker: str,
+    period: str = "2y",
+) -> pd.DataFrame:
+    """
+    Fetch daily OHLCV from Alpha Vantage (fallback vendor).
+
+    Requires ALPHA_VANTAGE_KEY environment variable.
+    Free tier: 25 requests/day, 5 req/min.
+    """
+    api_key = os.environ.get("ALPHA_VANTAGE_KEY", "")
+    if not api_key:
+        raise ValueError("ALPHA_VANTAGE_KEY not set — cannot use Alpha Vantage.")
+
+    logger.info("Fetching OHLCV from Alpha Vantage for %s", ticker)
+    params = {
+        "function": "TIME_SERIES_DAILY_ADJUSTED",
+        "symbol": ticker,
+        "outputsize": "full",
+        "apikey": api_key,
+        "datatype": "json",
+    }
+    resp = requests.get(_AV_BASE, params=params, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+
+    if "Note" in data or "Information" in data:
+        raise RuntimeError(
+            f"Alpha Vantage rate limit hit: {data.get('Note') or data.get('Information')}"
+        )
+    if "Time Series (Daily)" not in data:
+        raise ValueError(f"Unexpected Alpha Vantage response for {ticker}: {list(data.keys())}")
+
+    ts = data["Time Series (Daily)"]
+    rows = []
+    for date_str, vals in ts.items():
+        rows.append({
+            "Date": pd.to_datetime(date_str),
+            "Open":   float(vals.get("1. open", 0)),
+            "High":   float(vals.get("2. high", 0)),
+            "Low":    float(vals.get("3. low", 0)),
+            "Close":  float(vals.get("5. adjusted close", vals.get("4. close", 0))),
+            "Volume": float(vals.get("6. volume", 0)),
+        })
+
+    df = pd.DataFrame(rows).set_index("Date").sort_index()
+
+    # Apply period filter (approximate)
+    period_days = {"1y": 365, "2y": 730, "3y": 1095, "5y": 1825}
+    days = period_days.get(period.lower(), 730)
+    cutoff = pd.Timestamp.now() - pd.Timedelta(days=days)
+    df = df[df.index >= cutoff]
+
+    df.index = pd.to_datetime(df.index).tz_localize(None)
+    df.dropna(inplace=True)
+    logger.info("Alpha Vantage: fetched %d rows for %s", len(df), ticker)
+    return df
+
+
 def fetch_stock_data(
     ticker: str,
     period: str = "2y",
     interval: str = "1d",
+    vendor: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Return OHLCV DataFrame for *ticker* from Yahoo Finance."""
+    """Return OHLCV DataFrame for *ticker*.
+
+    Tries the preferred vendor first; auto-falls back to the other on error.
+
+    Parameters
+    ----------
+    ticker  : stock symbol
+    period  : data period ("1y", "2y", "5y" etc.)
+    interval: bar interval ("1d" daily; Alpha Vantage only supports daily)
+    vendor  : "yfinance" | "alpha_vantage" | None (uses DATA_VENDOR env var)
+    """
+    preferred = (vendor or _DEFAULT_VENDOR).lower()
+    vendors = (
+        ["yfinance", "alpha_vantage"]
+        if preferred == "yfinance"
+        else ["alpha_vantage", "yfinance"]
+    )
+
+    last_exc: Exception = RuntimeError("No vendor succeeded.")
+    for v in vendors:
+        try:
+            if v == "alpha_vantage":
+                return _fetch_stock_data_alpha_vantage(ticker, period=period)
+            else:
+                return _fetch_stock_data_yfinance(ticker, period=period, interval=interval)
+        except Exception as exc:
+            logger.warning("Vendor '%s' failed for %s: %s — trying fallback.", v, ticker, exc)
+            last_exc = exc
+
+    raise last_exc
+
+
+def _fetch_stock_data_yfinance(
+    ticker: str,
+    period: str = "2y",
+    interval: str = "1d",
+) -> pd.DataFrame:
+    """Original Yahoo Finance implementation (internal)."""
     logger.info("Fetching stock data for %s  period=%s  interval=%s", ticker, period, interval)
     stock = yf.Ticker(ticker)
     df = stock.history(period=period, interval=interval)
