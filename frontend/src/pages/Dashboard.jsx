@@ -12,29 +12,29 @@ function ChangeTag({ value }) {
   )
 }
 
-function StockMiniCard({ stock }) {
+function StockListRow({ stock }) {
   return (
-    <div className="flex items-center justify-between bg-slate-700/50 rounded px-3 py-2 gap-3">
-      <div className="min-w-0">
-        <div className="flex items-center gap-2">
-          <span className="font-mono font-semibold text-accent text-sm">{stock.ticker}</span>
-          {stock.industry && (
-            <span className="text-xs text-slate-500 truncate max-w-[140px]">{stock.industry}</span>
-          )}
+    <li className="flex items-center justify-between py-3 px-4 hover:bg-slate-700/40 transition gap-4">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="font-mono font-bold text-accent">{stock.ticker}</span>
+          <span className="text-white text-sm truncate">{(stock.name || stock.ticker).slice(0, 45)}</span>
         </div>
-        <p className="text-slate-300 text-xs truncate">{(stock.name || stock.ticker).slice(0, 40)}</p>
+        {stock.industry && (
+          <p className="text-slate-500 text-xs mt-0.5">{stock.industry}</p>
+        )}
       </div>
       <div className="text-right shrink-0">
-        <p className="text-slate-200 text-sm">{stock.price != null ? `$${stock.price.toFixed(2)}` : '—'}</p>
+        <p className="text-slate-100 font-medium">{stock.price != null ? `$${stock.price.toFixed(2)}` : '—'}</p>
         <ChangeTag value={stock.change_pct} />
       </div>
       <Link
         to={`/dashboard?ticker=${encodeURIComponent(stock.ticker)}`}
-        className="text-xs px-2 py-1 bg-slate-600 hover:bg-accent rounded text-slate-300 hover:text-white transition shrink-0"
+        className="text-xs px-3 py-1.5 bg-slate-600 hover:bg-accent rounded text-slate-300 hover:text-white transition shrink-0 font-medium"
       >
         Analyze →
       </Link>
-    </div>
+    </li>
   )
 }
 
@@ -54,50 +54,52 @@ function RelationshipsSection({ ticker }) {
       .finally(() => setLoading(false))
   }, [ticker])
 
-  if (loading) return (
-    <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
-      <h4 className="text-slate-300 font-medium mb-2">Business Relationships</h4>
-      <p className="text-slate-400 text-sm">Loading competitors &amp; partners...</p>
-    </div>
-  )
-
-  if (error) return (
-    <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
-      <h4 className="text-slate-300 font-medium mb-2">Business Relationships</h4>
-      <p className="text-red-400 text-sm">{error}</p>
-    </div>
-  )
-
-  if (!data) return null
-
   return (
-    <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
-      <h4 className="text-slate-300 font-medium mb-4">Business Relationships</h4>
-
-      {data.peers && data.peers.length > 0 && (
-        <div className="mb-5">
-          <p className="text-slate-400 text-xs font-medium uppercase tracking-wide mb-2">
-            Competitors &amp; Industry Peers — {data.industry}
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {data.peers.map((s) => <StockMiniCard key={s.ticker} stock={s} />)}
-          </div>
-        </div>
-      )}
-
-      {data.partners && data.partners.length > 0 && (
+    <div className="rounded-lg border-2 border-accent/40 bg-slate-800/70 overflow-hidden">
+      <div className="px-5 py-4 border-b border-slate-700 bg-slate-800 flex items-center gap-3">
+        <span className="text-accent text-xl">🔗</span>
         <div>
-          <p className="text-slate-400 text-xs font-medium uppercase tracking-wide mb-2">
-            Related Companies &amp; Business Partners
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {data.partners.map((s) => <StockMiniCard key={s.ticker} stock={s} />)}
-          </div>
+          <h3 className="text-white font-bold text-lg">Business Relationships</h3>
+          <p className="text-slate-400 text-xs">Competitors, industry peers, and related companies</p>
         </div>
+      </div>
+
+      {loading && (
+        <p className="px-5 py-4 text-slate-400 text-sm">Loading competitors &amp; partners…</p>
       )}
 
-      {(!data.peers || data.peers.length === 0) && (!data.partners || data.partners.length === 0) && (
-        <p className="text-slate-500 text-sm">No relationship data found for {ticker}.</p>
+      {error && (
+        <p className="px-5 py-4 text-red-400 text-sm">{error}</p>
+      )}
+
+      {data && (
+        <>
+          {[
+            { key: 'suppliers', label: 'Sells To — Companies That Buy From Them', sub: 'Source: SEC 10-K filings where they are listed as a customer' },
+            { key: 'customers', label: 'Buys From — Companies That Sell To Them', sub: 'Source: SEC 10-K filings where they are listed as a supplier' },
+            { key: 'peers', label: 'Competitors & Industry Peers', sub: data.industry || null },
+            { key: 'partners', label: 'Related Companies & Co-Investors', sub: 'Co-investment similarity via Yahoo Finance' },
+          ].map(({ key, label, sub }, idx, arr) => {
+            const list = data[key]
+            if (!list || list.length === 0) return null
+            const prevHasData = arr.slice(0, idx).some(({ key: k }) => data[k] && data[k].length > 0)
+            return (
+              <div key={key} className={prevHasData ? 'border-t-2 border-slate-600' : ''}>
+                <div className="px-5 py-2.5 bg-slate-700/30 border-b border-slate-700">
+                  <span className="text-xs font-semibold uppercase tracking-widest text-slate-300">{label}</span>
+                  {sub && <p className="text-slate-500 text-xs mt-0.5 normal-case">{sub}</p>}
+                </div>
+                <ul className="divide-y divide-slate-700/60">
+                  {list.map((s) => <StockListRow key={s.ticker} stock={s} />)}
+                </ul>
+              </div>
+            )
+          })}
+
+          {['suppliers', 'customers', 'peers', 'partners'].every(k => !data[k] || data[k].length === 0) && (
+            <p className="px-5 py-4 text-slate-500 text-sm">No relationship data found for {ticker}.</p>
+          )}
+        </>
       )}
     </div>
   )

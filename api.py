@@ -439,21 +439,103 @@ async def relationships(ticker: str):
         for sym in list(peer_meta.keys()):
             related_meta.pop(sym, None)
 
-        # ── Step 4: fetch live prices for all candidates concurrently ─────
+        # ── Step 4: SEC EDGAR supply chain — companies that file 10-Ks ──────
+        # mentioning this company as their customer (= our suppliers) or
+        # mentioning this company as their supplier (= our customers).
+        _EDGAR_HEADERS = {"User-Agent": "stock-predictor-app contact@example.com"}
+        # Normalise: strip legal suffixes that hurt exact-match queries
+        _clean_name = re.sub(
+            r",?\s+(Inc\.?|Corp\.?|LLC\.?|Ltd\.?|Co\.?|PLC\.?|N\.V\.?|S\.A\.?)$",
+            "", company_name, flags=re.IGNORECASE).strip()
+
+        def _edgar_search(query: str, limit: int = 50) -> list[dict]:
+            """Return [{ticker, name, file_date}] from an EDGAR full-text search."""
+            try:
+                resp = _requests.get(
+                    "https://efts.sec.gov/LATEST/search-index",
+                    params={
+                        "q": query,
+                        "forms": "10-K",
+                        "dateRange": "custom",
+                        "startdt": "2022-01-01",
+                    },
+                    headers=_EDGAR_HEADERS,
+                    timeout=12,
+                )
+                if not resp.ok:
+                    return []
+                hits = resp.json().get("hits", {}).get("hits", [])
+                out, seen = [], set()
+                for h in sorted(hits, key=lambda x: x.get("_source", {}).get("file_date", ""),
+                                 reverse=True):
+                    src = h.get("_source", {})
+                    for n in src.get("display_names", []):
+                        m = re.search(r"^(.+?)\s{2,}\(([A-Z]{1,5})\)\s+\(CIK", n)
+                        if m:
+                            t_sym, t_name = m.group(2), m.group(1).strip()
+                            if t_sym not in seen and t_sym != ticker:
+                                seen.add(t_sym)
+                                out.append({"ticker": t_sym, "name": t_name,
+                                            "file_date": src.get("file_date", "")})
+                    if len(out) >= limit:
+                        break
+                return out
+            except Exception:
+                return []
+
+        # Suppliers: other companies that say "[us]" is their customer
+        supplier_queries = [
+            f'"{_clean_name}" "accounted for" "of our" "revenue"',
+            f'"{_clean_name}" "largest customer"',
+            f'"{_clean_name}" "significant customer"',
+        ]
+        supplier_meta: dict = {}
+        for q in supplier_queries:
+            for row in _edgar_search(q, limit=30):
+                sym = row["ticker"]
+                if sym not in supplier_meta and sym not in peer_meta and sym not in related_meta:
+                    supplier_meta[sym] = {"name": row["name"], "industry": "",
+                                          "file_date": row["file_date"]}
+            if len(supplier_meta) >= 12:
+                break
+
+        # Customers: other companies that say "[us]" is their supplier/vendor
+        customer_queries = [
+            f'"{_clean_name}" "our supplier"',
+            f'"{_clean_name}" "key supplier"',
+            f'"{_clean_name}" "primary supplier"',
+            f'"{_clean_name}" "sole supplier"',
+        ]
+        customer_meta: dict = {}
+        for q in customer_queries:
+            for row in _edgar_search(q, limit=30):
+                sym = row["ticker"]
+                if (sym not in customer_meta and sym not in supplier_meta
+                        and sym not in peer_meta and sym not in related_meta):
+                    customer_meta[sym] = {"name": row["name"], "industry": "",
+                                          "file_date": row["file_date"]}
+
+        # ── Step 5: fetch live prices for all candidates concurrently ─────
         all_candidates = (
             [(sym, meta["name"], meta["industry"], "competitor")
              for sym, meta in peer_meta.items()] +
             [(sym, meta["name"], meta["industry"], "related")
-             for sym, meta in related_meta.items()]
+             for sym, meta in related_meta.items()] +
+            [(sym, meta["name"], meta["industry"], "supplier")
+             for sym, meta in supplier_meta.items()] +
+            [(sym, meta["name"], meta["industry"], "customer")
+             for sym, meta in customer_meta.items()]
         )
 
         with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(12, len(all_candidates))) as ex:
+                max_workers=min(16, max(1, len(all_candidates)))) as ex:
             cards = list(ex.map(
                 lambda t4: _fetch_price_card(*t4), all_candidates))
 
         peers = [c for c in cards if c["rel_type"] == "competitor"]
         related = [c for c in cards if c["rel_type"] == "related"]
+        suppliers = [c for c in cards if c["rel_type"] == "supplier"]
+        customers = [c for c in cards if c["rel_type"] == "customer"]
 
         return {
             "ticker": ticker,
@@ -462,6 +544,8 @@ async def relationships(ticker: str):
             "sector": sector,
             "peers": peers[:12],
             "partners": related[:10],
+            "suppliers": suppliers[:12],
+            "customers": customers[:10],
         }
 
     loop = asyncio.get_event_loop()
