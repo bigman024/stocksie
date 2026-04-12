@@ -9992,6 +9992,15 @@ class StockPredictorApp(tk.Tk):
                      values=["quick", "deep"],
                      state="readonly", width=8).pack(side="left", padx=(4, 16))
 
+        # ── API Key row ───────────────────────────────────────────────
+        row_key = tk.Frame(ctrl, bg=BG_CARD)
+        row_key.pack(fill="x", pady=(0, 6))
+        tk.Label(row_key, text="API Key:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
+        self._ai_apikey_var = tk.StringVar()
+        tk.Entry(row_key, textvariable=self._ai_apikey_var, font=FONT, bg=BG_SECTION,
+                 fg=FG, insertbackground=FG, relief="flat", width=48, show="*").pack(side="left", padx=(4, 8))
+        tk.Label(row_key, text="(leave blank to use env var)", font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left")
+
         row2 = tk.Frame(ctrl, bg=BG_CARD)
         row2.pack(fill="x", pady=(0, 6))
 
@@ -10089,19 +10098,21 @@ class StockPredictorApp(tk.Tk):
         if self._ai_fund_var.get():   analysts.append("fundamentals")
         if self._ai_social_var.get(): analysts.append("social")
 
-        # Check for API key before attempting analysis
+        # Resolve API key: inline field takes priority, then env var
         _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY"}
         _env_var = _env_vars.get(provider, "")
-        if _env_var and not os.environ.get(_env_var):
+        inline_key = self._ai_apikey_var.get().strip()
+        resolved_key = inline_key or os.environ.get(_env_var, "")
+        if not resolved_key:
             self._ai_status_lbl.configure(
-                text=f"No API key — set {_env_var} in your environment and restart.", fg=RED_C)
+                text=f"No API key — enter it above or set {_env_var} in your environment.", fg=RED_C)
             messagebox.showwarning(
                 "AI Analyst — API Key Required",
                 f"No API key found for provider '{provider}'.\n\n"
-                f"Set the environment variable before launching:\n\n"
+                f"Either paste your key into the API Key field above, or set the\n"
+                f"environment variable before launching:\n\n"
                 f"  Windows (PowerShell):  $env:{_env_var}=\"your-key\"\n"
-                f"  Linux/macOS:           export {_env_var}=your-key\n\n"
-                "Then restart the application.",
+                f"  Linux/macOS:           export {_env_var}=your-key",
             )
             return
 
@@ -10116,8 +10127,8 @@ class StockPredictorApp(tk.Tk):
                 from trading_agents import TradingAgentSystem
 
                 resolved = provider if provider else default_provider_from_env()
-                quick = create_llm_client(resolved, thinking="quick")
-                deep  = create_llm_client(resolved, thinking="deep" if thinking == "deep" else "quick")
+                quick = create_llm_client(resolved, thinking="quick", api_key=resolved_key)
+                deep  = create_llm_client(resolved, thinking="deep" if thinking == "deep" else "quick", api_key=resolved_key)
                 system = TradingAgentSystem(quick_llm=quick, deep_llm=deep)
 
                 fetcher = _get_data_fetcher()
