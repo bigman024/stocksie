@@ -54,52 +54,57 @@ function RelationshipsSection({ ticker }) {
       .finally(() => setLoading(false))
   }, [ticker])
 
+  const sections = [
+    { key: 'suppliers', badge: 'SELLS TO', badgeColor: 'bg-green-700 text-green-100', label: 'Companies that buy from ' + ticker },
+    { key: 'customers', badge: 'BUYS FROM', badgeColor: 'bg-blue-700 text-blue-100', label: 'Companies that sell to ' + ticker },
+    { key: 'peers', badge: 'COMPETITORS', badgeColor: 'bg-slate-600 text-slate-200', label: 'Industry peers' },
+    { key: 'partners', badge: 'RELATED', badgeColor: 'bg-purple-700 text-purple-100', label: 'Related companies' },
+  ]
+
   return (
-    <div className="rounded-lg border-2 border-accent/40 bg-slate-800/70 overflow-hidden">
-      <div className="px-5 py-4 border-b border-slate-700 bg-slate-800 flex items-center gap-3">
-        <span className="text-accent text-xl">🔗</span>
-        <div>
-          <h3 className="text-white font-bold text-lg">Business Relationships</h3>
-          <p className="text-slate-400 text-xs">Competitors, industry peers, and related companies</p>
-        </div>
+    <div className="rounded-lg border border-slate-600 bg-slate-800 overflow-hidden">
+      <div className="px-4 py-3 bg-slate-700 border-b border-slate-600">
+        <h3 className="text-white font-bold text-base">Related Companies &amp; Business Partners</h3>
       </div>
 
       {loading && (
-        <p className="px-5 py-4 text-slate-400 text-sm">Loading competitors &amp; partners…</p>
+        <p className="px-4 py-3 text-slate-400 text-sm">Loading…</p>
       )}
-
       {error && (
-        <p className="px-5 py-4 text-red-400 text-sm">{error}</p>
+        <p className="px-4 py-3 text-red-400 text-sm">{error}</p>
       )}
 
-      {data && (
-        <>
-          {[
-            { key: 'suppliers', label: 'Sells To — Companies That Buy From Them', sub: 'Source: SEC 10-K filings where they are listed as a customer' },
-            { key: 'customers', label: 'Buys From — Companies That Sell To Them', sub: 'Source: SEC 10-K filings where they are listed as a supplier' },
-            { key: 'peers', label: 'Competitors & Industry Peers', sub: data.industry || null },
-            { key: 'partners', label: 'Related Companies & Co-Investors', sub: 'Co-investment similarity via Yahoo Finance' },
-          ].map(({ key, label, sub }, idx, arr) => {
-            const list = data[key]
-            if (!list || list.length === 0) return null
-            const prevHasData = arr.slice(0, idx).some(({ key: k }) => data[k] && data[k].length > 0)
-            return (
-              <div key={key} className={prevHasData ? 'border-t-2 border-slate-600' : ''}>
-                <div className="px-5 py-2.5 bg-slate-700/30 border-b border-slate-700">
-                  <span className="text-xs font-semibold uppercase tracking-widest text-slate-300">{label}</span>
-                  {sub && <p className="text-slate-500 text-xs mt-0.5 normal-case">{sub}</p>}
-                </div>
-                <ul className="divide-y divide-slate-700/60">
-                  {list.map((s) => <StockListRow key={s.ticker} stock={s} />)}
-                </ul>
-              </div>
-            )
-          })}
+      {data && sections.map(({ key, badge, badgeColor, label }) => {
+        const list = data[key]
+        if (!list || list.length === 0) return null
+        return (
+          <div key={key} className="border-b border-slate-700 last:border-b-0">
+            <div className="px-4 py-2 flex items-center gap-2 bg-slate-750">
+              <span className={`text-xs font-bold px-2 py-0.5 rounded ${badgeColor}`}>{badge}</span>
+              <span className="text-slate-400 text-xs">{label}</span>
+            </div>
+            <ul className="divide-y divide-slate-700/60">
+              {list.map((s) => (
+                <li key={s.ticker} className="flex items-center gap-3 px-4 py-2.5 hover:bg-slate-700/40 transition">
+                  <span className="font-mono font-bold text-accent w-16 shrink-0">{s.ticker}</span>
+                  <span className="text-slate-300 text-sm flex-1 truncate">{s.name || s.ticker}</span>
+                  <span className="text-slate-100 text-sm shrink-0 w-20 text-right">{s.price != null ? `$${s.price.toFixed(2)}` : '—'}</span>
+                  <ChangeTag value={s.change_pct} />
+                  <Link
+                    to={`/dashboard?ticker=${encodeURIComponent(s.ticker)}`}
+                    className="text-xs px-2 py-1 bg-slate-600 hover:bg-accent rounded text-slate-300 hover:text-white transition shrink-0"
+                  >
+                    View →
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )
+      })}
 
-          {['suppliers', 'customers', 'peers', 'partners'].every(k => !data[k] || data[k].length === 0) && (
-            <p className="px-5 py-4 text-slate-500 text-sm">No relationship data found for {ticker}.</p>
-          )}
-        </>
+      {data && sections.every(({ key }) => !data[key] || data[key].length === 0) && (
+        <p className="px-4 py-3 text-slate-500 text-sm">No relationship data found for {ticker}.</p>
       )}
     </div>
   )
