@@ -183,6 +183,8 @@ export default function Dashboard() {
             <p className="text-slate-300 text-sm mt-1">Best model: {data.best_model} · Last close: ${Number(data.last_close).toFixed(2)}</p>
           </div>
 
+          <RelationshipsSection ticker={data.ticker} />
+
           {data.multi_horizon && Object.keys(data.multi_horizon).length > 0 && (
             <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
               <h4 className="text-slate-300 font-medium mb-3">Multi-horizon forecast</h4>
@@ -241,8 +243,6 @@ export default function Dashboard() {
               )}
             </div>
           )}
-
-          <RelationshipsSection ticker={data.ticker} />
 
           <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
             <h4 className="text-slate-300 font-medium mb-2">Insider alerts</h4>
