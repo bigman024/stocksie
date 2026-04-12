@@ -157,21 +157,21 @@ _PROVIDER_MAP = {
     "openai": (OpenAIClient, "OPENAI_API_KEY", "gpt-4o"),
     "anthropic": (AnthropicClient, "ANTHROPIC_API_KEY", "claude-sonnet-4-6"),
     "google": (GoogleClient, "GOOGLE_API_KEY", "gemini-2.5-flash"),
-    "openrouter": (OpenRouterClient, "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4-6"),
+    "openrouter": (OpenRouterClient, "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.6"),
 }
 
 _QUICK_DEFAULTS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-haiku-4-5-20251001",
     "google": "gemini-2.5-flash",
-    "openrouter": "anthropic/claude-haiku-4-5-20251001",
+    "openrouter": "anthropic/claude-haiku-4.5",
 }
 
 _DEEP_DEFAULTS = {
     "openai": "gpt-4o",
     "anthropic": "claude-sonnet-4-6",
     "google": "gemini-2.5-pro",
-    "openrouter": "anthropic/claude-sonnet-4-6",
+    "openrouter": "anthropic/claude-sonnet-4.6",
 }
 
 
