@@ -140,13 +140,16 @@ class OpenRouterClient(BaseLLMClient):
                 "X-Title": "Stock Predictor",
             },
         )
+        extra = {k: v for k, v in self.kwargs.items() if k in ("temperature", "max_tokens")}
+        if "max_tokens" not in extra:
+            extra["max_tokens"] = 4096  # cap to avoid burning credits
         response = client.chat.completions.create(
             model=self.model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message},
             ],
-            **{k: v for k, v in self.kwargs.items() if k in ("temperature", "max_tokens")},
+            **extra,
         )
         return self._normalize(response.choices[0].message.content or "")
 
