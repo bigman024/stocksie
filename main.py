@@ -43,10 +43,15 @@ except (ModuleNotFoundError, ImportError):
     _HEADLESS = True
     class _TkStub:
         pass
-    tk = type("tk", (), {"Tk": _TkStub})()
-    ttk = type("ttk", (), {})()
-    messagebox = type("messagebox", (), {})()
-    scrolledtext = type("scrolledtext", (), {})()
+    class _AttrStub:
+        """Returns a dummy class for any attribute access (type hints in headless mode)."""
+        def __getattr__(self, name):
+            return type(name, (), {"__init__": lambda self, *a, **kw: None})
+    tk = _AttrStub()
+    tk.Tk = _TkStub
+    ttk = _AttrStub()
+    messagebox = _AttrStub()
+    scrolledtext = _AttrStub()
 
 import matplotlib
 if not _HEADLESS:

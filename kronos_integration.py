@@ -30,12 +30,18 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from typing import Optional
 
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+# Auto-add Kronos source to Python path if cloned alongside this project
+_KRONOS_DIR = os.path.join(os.path.dirname(__file__), "Kronos")
+if os.path.isdir(_KRONOS_DIR) and _KRONOS_DIR not in sys.path:
+    sys.path.insert(0, _KRONOS_DIR)
 
 # Model size → HuggingFace repo ID
 _MODEL_REPOS = {
