@@ -10176,6 +10176,10 @@ class StockPredictorApp(tk.Tk):
                     self._ai_set_text(self._ai_txt_full, result.final_decision or "(no decision)")
                     if result.error:
                         self._ai_status_lbl.configure(text=f"Error: {result.error}", fg=RED_C)
+                    elif getattr(result, 'failed_analysts', []):
+                        failed = ", ".join(result.failed_analysts)
+                        self._ai_status_lbl.configure(
+                            text=f"⚠ Partial analysis for {ticker} — failed: {failed}", fg="#FFA500")
                     else:
                         self._ai_status_lbl.configure(text=f"✓ Analysis complete for {ticker}", fg=GREEN_C)
                     self._ai_run_btn.configure(state="normal", text="▶  Run AI Analysis")

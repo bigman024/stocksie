@@ -199,9 +199,9 @@ def create_llm_client(
 
     resolved_key = api_key or os.environ.get(env_var, "")
     if not resolved_key:
-        logger.warning(
-            "No API key for provider '%s'. Set %s env var or pass api_key=.",
-            provider, env_var,
+        raise ValueError(
+            f"No API key for provider '{provider}'. "
+            f"Set the {env_var} environment variable or pass api_key= to create_llm_client()."
         )
 
     logger.debug("Creating %s client — model=%s thinking=%s", provider, model, thinking)

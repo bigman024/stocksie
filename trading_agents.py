@@ -56,6 +56,7 @@ class AgentAnalysisResult:
     final_rating: str = ""          # BUY / OVERWEIGHT / HOLD / UNDERWEIGHT / SELL
     executive_summary: str = ""
     lessons_applied: str = ""
+    failed_analysts: List[str] = field(default_factory=list)
     error: Optional[str] = None
 
 
@@ -153,13 +154,28 @@ def _df_tail_str(df: pd.DataFrame, n: int = 20) -> str:
     return df.tail(n).to_string()
 
 
-def _safe_chat(llm: BaseLLMClient, system: str, user: str) -> str:
-    """Call LLM with error handling."""
-    try:
-        return llm.chat(system, user)
-    except Exception as exc:
-        logger.error("LLM call failed: %s", exc)
-        return f"[LLM error: {exc}]"
+def _safe_chat(llm: BaseLLMClient, system: str, user: str, retries: int = 2) -> str:
+    """Call LLM with retry logic and classified error handling."""
+    import time as _time
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            return llm.chat(system, user)
+        except Exception as exc:
+            last_exc = exc
+            exc_str = str(exc).lower()
+            # Don't retry auth or missing-package errors
+            if any(k in exc_str for k in ("401", "403", "auth", "api key", "not installed", "importerror")):
+                logger.error("LLM auth/config error (no retry): %s", exc)
+                break
+            # Retry on transient errors
+            if attempt < retries:
+                wait = 2 ** attempt
+                logger.warning("LLM call failed (attempt %d/%d, retry in %ds): %s", attempt + 1, retries + 1, wait, exc)
+                _time.sleep(wait)
+            else:
+                logger.error("LLM call failed after %d attempts: %s", retries + 1, exc)
+    return f"[LLM error: {last_exc}]"
 
 
 # ─── TradingAgentSystem ───────────────────────────────────────────────────
@@ -378,17 +394,43 @@ class TradingAgentSystem:
         """
         result = AgentAnalysisResult(ticker=ticker)
         analysts_to_run = set(analysts or ["market", "news", "fundamentals", "social"])
+        failed_analysts = []
 
         try:
-            # ── Analyst team ─────────────────────────────
+            # ── Analyst team (each wrapped individually) ──
             if "market" in analysts_to_run:
-                result.market_report = self._market_analyst(ticker, price_df, indicator_summary)
+                try:
+                    result.market_report = self._market_analyst(ticker, price_df, indicator_summary)
+                except Exception as exc:
+                    logger.error("Market analyst failed for %s: %s", ticker, exc)
+                    result.market_report = f"[Market analyst unavailable: {exc}]"
+                    failed_analysts.append("market")
             if "news" in analysts_to_run:
-                result.news_report = self._news_analyst(ticker, news_items or [], macro_context or {})
+                try:
+                    result.news_report = self._news_analyst(ticker, news_items or [], macro_context or {})
+                except Exception as exc:
+                    logger.error("News analyst failed for %s: %s", ticker, exc)
+                    result.news_report = f"[News analyst unavailable: {exc}]"
+                    failed_analysts.append("news")
             if "fundamentals" in analysts_to_run:
-                result.fundamentals_report = self._fundamentals_analyst(ticker, info, valuation_text)
+                try:
+                    result.fundamentals_report = self._fundamentals_analyst(ticker, info, valuation_text)
+                except Exception as exc:
+                    logger.error("Fundamentals analyst failed for %s: %s", ticker, exc)
+                    result.fundamentals_report = f"[Fundamentals analyst unavailable: {exc}]"
+                    failed_analysts.append("fundamentals")
             if "social" in analysts_to_run:
-                result.social_report = self._social_analyst(ticker, social_data or {})
+                try:
+                    result.social_report = self._social_analyst(ticker, social_data or {})
+                except Exception as exc:
+                    logger.error("Social analyst failed for %s: %s", ticker, exc)
+                    result.social_report = f"[Social analyst unavailable: {exc}]"
+                    failed_analysts.append("social")
+
+            # Check if ALL analysts failed — no point continuing
+            if len(failed_analysts) == len(analysts_to_run):
+                result.error = f"All analysts failed: {', '.join(failed_analysts)}. Check your API key and network connection."
+                return result
 
             all_reports = "\n\n---\n\n".join(filter(None, [
                 f"MARKET:\n{result.market_report}",
@@ -423,6 +465,7 @@ class TradingAgentSystem:
             logger.exception("TradingAgentSystem.analyze failed for %s", ticker)
             result.error = str(exc)
 
+        result.failed_analysts = failed_analysts
         return result
 
 
