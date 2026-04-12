@@ -9981,9 +9981,9 @@ class StockPredictorApp(tk.Tk):
                  fg=FG, insertbackground=FG, relief="flat", width=10).pack(side="left", padx=(4, 16))
 
         tk.Label(row1, text="Provider:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
-        self._ai_provider_var = tk.StringVar(value="openai")
+        self._ai_provider_var = tk.StringVar(value="local (no API)")
         ttk.Combobox(row1, textvariable=self._ai_provider_var,
-                     values=["openai", "anthropic", "google", "openrouter (free)", "openrouter (paid)"],
+                     values=["local (no API)", "openai", "anthropic", "google", "openrouter (free)", "openrouter (paid)"],
                      state="readonly", width=18).pack(side="left", padx=(4, 16))
 
         tk.Label(row1, text="Depth:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
@@ -10098,24 +10098,28 @@ class StockPredictorApp(tk.Tk):
         if self._ai_fund_var.get():   analysts.append("fundamentals")
         if self._ai_social_var.get(): analysts.append("social")
 
-        # Resolve API key: inline field takes priority, then env var
-        _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY",
-                     "openrouter (free)": "OPENROUTER_API_KEY", "openrouter (paid)": "OPENROUTER_API_KEY"}
-        _env_var = _env_vars.get(provider, "OPENROUTER_API_KEY")
-        inline_key = self._ai_apikey_var.get().strip()
-        resolved_key = inline_key or os.environ.get(_env_var, "")
-        if not resolved_key:
-            self._ai_status_lbl.configure(
-                text=f"No API key — enter it above or set {_env_var} in your environment.", fg=RED_C)
-            messagebox.showwarning(
-                "AI Analyst — API Key Required",
-                f"No API key found for provider '{provider}'.\n\n"
-                f"Either paste your key into the API Key field above, or set the\n"
-                f"environment variable before launching:\n\n"
-                f"  Windows (PowerShell):  $env:{_env_var}=\"your-key\"\n"
-                f"  Linux/macOS:           export {_env_var}=your-key",
-            )
-            return
+        # Local mode needs no API key
+        _is_local = provider == "local (no API)"
+        resolved_key = ""
+        if not _is_local:
+            # Resolve API key: inline field takes priority, then env var
+            _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY",
+                         "openrouter (free)": "OPENROUTER_API_KEY", "openrouter (paid)": "OPENROUTER_API_KEY"}
+            _env_var = _env_vars.get(provider, "OPENROUTER_API_KEY")
+            inline_key = self._ai_apikey_var.get().strip()
+            resolved_key = inline_key or os.environ.get(_env_var, "")
+            if not resolved_key:
+                self._ai_status_lbl.configure(
+                    text=f"No API key — enter it above or set {_env_var} in your environment.", fg=RED_C)
+                messagebox.showwarning(
+                    "AI Analyst — API Key Required",
+                    f"No API key found for provider '{provider}'.\n\n"
+                    f"Either paste your key into the API Key field above, or set the\n"
+                    f"environment variable before launching:\n\n"
+                    f"  Windows (PowerShell):  $env:{_env_var}=\"your-key\"\n"
+                    f"  Linux/macOS:           export {_env_var}=your-key",
+                )
+                return
 
         self._ai_run_btn.configure(state="disabled", text="⏳  Analyzing…")
         self._ai_status_lbl.configure(text=f"Running {thinking} analysis for {ticker} via {provider}…", fg=DIM)
@@ -10124,18 +10128,6 @@ class StockPredictorApp(tk.Tk):
 
         def _worker():
             try:
-                from llm_clients import create_llm_client, default_provider_from_env
-                from trading_agents import TradingAgentSystem
-
-                # Map display names to provider + tier
-                _is_free = "(free)" in provider
-                resolved = provider.split(" (")[0] if "(" in provider else provider
-                resolved = resolved if resolved else default_provider_from_env()
-                tier_suffix = "_free" if _is_free else ""
-                quick = create_llm_client(resolved + tier_suffix, thinking="quick", api_key=resolved_key)
-                deep  = create_llm_client(resolved + tier_suffix, thinking="deep" if thinking == "deep" else "quick", api_key=resolved_key)
-                system = TradingAgentSystem(quick_llm=quick, deep_llm=deep)
-
                 fetcher = _get_data_fetcher()
                 price_df = fetcher.fetch_stock_data(ticker, period="2y")
                 info     = fetcher.fetch_company_info(ticker)
@@ -10154,11 +10146,31 @@ class StockPredictorApp(tk.Tk):
                 except Exception:
                     pass
 
-                result = system.analyze(
-                    ticker=ticker, price_df=price_df, info=info,
-                    insider_df=insider_df, news_items=news_items,
-                    valuation_text=valuation_text, analysts=analysts,
-                )
+                if _is_local:
+                    from local_analyst import run_local_analysis
+                    result = run_local_analysis(
+                        ticker=ticker, price_df=price_df, info=info,
+                        news_items=news_items, insider_df=insider_df,
+                        valuation_text=valuation_text,
+                    )
+                else:
+                    from llm_clients import create_llm_client, default_provider_from_env
+                    from trading_agents import TradingAgentSystem
+
+                    # Map display names to provider + tier
+                    _is_free = "(free)" in provider
+                    resolved = provider.split(" (")[0] if "(" in provider else provider
+                    resolved = resolved if resolved else default_provider_from_env()
+                    tier_suffix = "_free" if _is_free else ""
+                    quick = create_llm_client(resolved + tier_suffix, thinking="quick", api_key=resolved_key)
+                    deep  = create_llm_client(resolved + tier_suffix, thinking="deep" if thinking == "deep" else "quick", api_key=resolved_key)
+                    system = TradingAgentSystem(quick_llm=quick, deep_llm=deep)
+
+                    result = system.analyze(
+                        ticker=ticker, price_df=price_df, info=info,
+                        insider_df=insider_df, news_items=news_items,
+                        valuation_text=valuation_text, analysts=analysts,
+                    )
 
                 def _update():
                     rating = result.final_rating or "HOLD"
