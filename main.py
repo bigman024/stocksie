@@ -1631,6 +1631,175 @@ def fetch_company_info(ticker: str) -> dict:
     return _get_data_fetcher().fetch_company_info(ticker)
 
 
+def fetch_relationships(ticker: str) -> dict:
+    """
+    Fetch related companies, competitors, suppliers, and customers for a ticker.
+    Uses yfinance industry peers, Yahoo Finance recommendations, and SEC EDGAR
+    10-K full-text search. Returns dict with keys: suppliers, customers, peers, partners.
+    """
+    _YF_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; StockAnalyzer/1.0)"}
+    _EDGAR_HEADERS = {"User-Agent": "stock-predictor-app contact@example.com"}
+
+    def _yf_key(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+    def _fetch_price_card(sym: str, name: str = "", industry: str = "",
+                          rel_type: str = "") -> dict:
+        resolved_name = name if name and name != sym else ""
+        resolved_industry = industry
+        try:
+            t_obj = yf.Ticker(sym)
+            hist = t_obj.history(period="5d")
+            if not resolved_name or not resolved_industry:
+                try:
+                    inf = t_obj.info or {}
+                    if not resolved_name:
+                        resolved_name = inf.get("longName") or inf.get("shortName") or sym
+                    if not resolved_industry:
+                        resolved_industry = inf.get("industry", "")
+                except Exception:
+                    pass
+            if hist is not None and not hist.empty:
+                price = round(float(hist["Close"].iloc[-1]), 2)
+                chg = None
+                if len(hist) >= 2:
+                    prev = float(hist["Close"].iloc[-2])
+                    if prev > 0:
+                        chg = round((price - prev) / prev * 100, 2)
+                return {"ticker": sym, "name": resolved_name or sym,
+                        "price": price, "change_pct": chg,
+                        "industry": resolved_industry, "rel_type": rel_type}
+        except Exception:
+            pass
+        return {"ticker": sym, "name": resolved_name or sym,
+                "price": None, "change_pct": None,
+                "industry": resolved_industry, "rel_type": rel_type}
+
+    def _edgar_search(query: str, limit: int = 30) -> list:
+        try:
+            resp = requests.get(
+                "https://efts.sec.gov/LATEST/search-index",
+                params={"q": query, "forms": "10-K", "dateRange": "custom", "startdt": "2022-01-01"},
+                headers=_EDGAR_HEADERS, timeout=12,
+            )
+            if not resp.ok:
+                return []
+            hits = resp.json().get("hits", {}).get("hits", [])
+            out, seen = [], set()
+            for h in sorted(hits, key=lambda x: x.get("_source", {}).get("file_date", ""), reverse=True):
+                src = h.get("_source", {})
+                for n in src.get("display_names", []):
+                    m = re.search(r"^(.+?)\s{2,}\(([A-Z]{1,5})\)\s+\(CIK", n)
+                    if m:
+                        t_sym, t_name = m.group(2), m.group(1).strip()
+                        if t_sym not in seen and t_sym != ticker:
+                            seen.add(t_sym)
+                            out.append({"ticker": t_sym, "name": t_name})
+                if len(out) >= limit:
+                    break
+            return out
+        except Exception:
+            return []
+
+    # Company info
+    info: dict = {}
+    try:
+        info = yf.Ticker(ticker).info or {}
+    except Exception:
+        pass
+    company_name = info.get("longName") or info.get("shortName") or ticker
+    industry = info.get("industry", "")
+
+    # Industry peers
+    peer_meta: dict = {}
+    if industry:
+        try:
+            df = yf.Industry(_yf_key(industry)).top_companies
+            if df is not None and not df.empty:
+                name_col = next((c for c in ["name", "longName", "shortName", "displayName"]
+                                 if c in df.columns), None)
+                for sym in df.index.tolist()[:12]:
+                    if sym == ticker:
+                        continue
+                    nm = str(df.loc[sym, name_col]) if name_col else sym
+                    peer_meta[sym] = {"name": nm, "industry": industry}
+        except Exception:
+            pass
+
+    # Yahoo Finance related/recommended stocks
+    related_meta: dict = {}
+    try:
+        resp = requests.get(
+            f"https://query2.finance.yahoo.com/v6/finance/recommendationsbysymbol/{ticker}",
+            headers=_YF_HEADERS, timeout=10)
+        if resp.ok:
+            result = resp.json().get("finance", {}).get("result", [])
+            if result:
+                for item in result[0].get("recommendedSymbols", [])[:12]:
+                    sym = item.get("symbol", "")
+                    if sym and sym != ticker and "." not in sym and sym not in peer_meta:
+                        related_meta[sym] = {"name": sym, "industry": ""}
+    except Exception:
+        pass
+    if related_meta:
+        try:
+            raw = yf.Search(" ".join(related_meta.keys()), max_results=20, news_count=0).quotes
+            for q in raw:
+                sym = q.get("symbol", "")
+                if sym in related_meta:
+                    related_meta[sym]["name"] = q.get("longname") or q.get("shortname") or sym
+                    related_meta[sym]["industry"] = q.get("industryDisp") or q.get("industry") or ""
+        except Exception:
+            pass
+
+    # SEC EDGAR: suppliers (companies that list us as their customer)
+    _clean_name = re.sub(
+        r",?\s+(Inc\.?|Corp\.?|LLC\.?|Ltd\.?|Co\.?|PLC\.?|N\.V\.?|S\.A\.?)$",
+        "", company_name, flags=re.IGNORECASE).strip()
+    supplier_meta: dict = {}
+    for q in [f'"{_clean_name}" "accounted for" "of our" "revenue"',
+               f'"{_clean_name}" "largest customer"',
+               f'"{_clean_name}" "significant customer"']:
+        for row in _edgar_search(q):
+            sym = row["ticker"]
+            if sym not in supplier_meta and sym not in peer_meta and sym not in related_meta:
+                supplier_meta[sym] = {"name": row["name"], "industry": ""}
+        if len(supplier_meta) >= 12:
+            break
+
+    # SEC EDGAR: customers (companies that list us as their supplier)
+    customer_meta: dict = {}
+    for q in [f'"{_clean_name}" "our supplier"',
+               f'"{_clean_name}" "key supplier"',
+               f'"{_clean_name}" "primary supplier"',
+               f'"{_clean_name}" "sole supplier"']:
+        for row in _edgar_search(q):
+            sym = row["ticker"]
+            if sym not in customer_meta and sym not in supplier_meta \
+                    and sym not in peer_meta and sym not in related_meta:
+                customer_meta[sym] = {"name": row["name"], "industry": ""}
+
+    # Fetch live prices concurrently
+    all_candidates = (
+        [(s, m["name"], m["industry"], "supplier") for s, m in supplier_meta.items()] +
+        [(s, m["name"], m["industry"], "customer") for s, m in customer_meta.items()] +
+        [(s, m["name"], m["industry"], "competitor") for s, m in peer_meta.items()] +
+        [(s, m["name"], m["industry"], "related") for s, m in related_meta.items()]
+    )
+    cards: list = []
+    if all_candidates:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(16, len(all_candidates))) as ex:
+            cards = list(ex.map(lambda t4: _fetch_price_card(*t4), all_candidates))
+
+    return {
+        "suppliers":  [c for c in cards if c["rel_type"] == "supplier"][:12],
+        "customers":  [c for c in cards if c["rel_type"] == "customer"][:10],
+        "peers":      [c for c in cards if c["rel_type"] == "competitor"][:12],
+        "partners":   [c for c in cards if c["rel_type"] == "related"][:10],
+    }
+
+
 def fetch_analyst_consensus_impl(ticker: str) -> Tuple[Optional[str], str]:
     """
     Get real analyst recommendation from Yahoo Finance (experts only; no app opinion).
@@ -12713,9 +12882,7 @@ class StockPredictorApp(tk.Tk):
                      font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
             def _load_relationships(t=ticker, frame=self._rel_frame):
                 try:
-                    import requests as _req
-                    resp = _req.get(f"http://localhost:8000/api/relationships/{t}", timeout=30)
-                    rel = resp.json() if resp.ok else {}
+                    rel = fetch_relationships(t)
                 except Exception:
                     rel = {}
                 def _render():
