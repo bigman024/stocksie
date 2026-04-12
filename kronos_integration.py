@@ -9,7 +9,7 @@ Paper: "Kronos: A Foundation Model for the Language of Financial Markets"
 Source: https://github.com/shiyu-coder/Kronos
 
 This module provides a lightweight wrapper that:
-1. Downloads the Kronos model from HuggingFace on first use (auto-cached)
+1. Downloads the Kronos model + tokenizer from HuggingFace on first use (auto-cached)
 2. Accepts a pandas OHLCV DataFrame from the stock_predictor pipeline
 3. Returns probabilistic OHLCV forecasts with configurable horizon
 
@@ -43,11 +43,17 @@ _KRONOS_DIR = os.path.join(os.path.dirname(__file__), "Kronos")
 if os.path.isdir(_KRONOS_DIR) and _KRONOS_DIR not in sys.path:
     sys.path.insert(0, _KRONOS_DIR)
 
-# Model size → HuggingFace repo ID
+# Model size → HuggingFace repo IDs (model, tokenizer)
 _MODEL_REPOS = {
     "mini":  "NeoQuasar/Kronos-mini",
     "small": "NeoQuasar/Kronos-small",
     "base":  "NeoQuasar/Kronos-base",
+}
+
+_TOKENIZER_REPOS = {
+    "mini":  "NeoQuasar/Kronos-Tokenizer-base",
+    "small": "NeoQuasar/Kronos-Tokenizer-base",
+    "base":  "NeoQuasar/Kronos-Tokenizer-base",
 }
 
 # Context lengths per model size
@@ -56,9 +62,6 @@ _CONTEXT_LENGTHS = {
     "small": 512,
     "base": 512,
 }
-
-# Local cache directory (reuse existing project cache)
-_CACHE_DIR = os.path.join(os.path.dirname(__file__), ".stock_predictor_cache", "kronos_models")
 
 
 def _require_torch():
@@ -110,38 +113,15 @@ class KronosForecaster:
     # ── Model loading ──────────────────────────────────────────────────
 
     def _load(self):
-        """Download and cache the Kronos model (first call only)."""
+        """Download and cache the Kronos model + tokenizer (first call only)."""
         if self._predictor is not None:
             return
 
         torch = _require_torch()
+
         try:
-            from huggingface_hub import hf_hub_download, snapshot_download
+            from model.kronos import Kronos, KronosTokenizer, KronosPredictor
         except ImportError:
-            raise ImportError("huggingface_hub not installed. Run: pip install huggingface_hub")
-
-        repo_id = _MODEL_REPOS[self.model_size]
-        logger.info("Loading Kronos-%s from %s ...", self.model_size, repo_id)
-        os.makedirs(_CACHE_DIR, exist_ok=True)
-
-        # Download model files to local cache
-        try:
-            model_dir = snapshot_download(
-                repo_id=repo_id,
-                cache_dir=_CACHE_DIR,
-                ignore_patterns=["*.ot", "*.msgpack"],
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to download Kronos model '{repo_id}': {exc}\n"
-                "Check your internet connection and that the model is publicly available."
-            ) from exc
-
-        # Import Kronos model classes (must be available in Python path)
-        try:
-            from model.kronos import KronosPredictor  # type: ignore
-        except ImportError:
-            # Try installing from HuggingFace repo source
             raise ImportError(
                 "Kronos model source not found. To use Kronos forecasting, clone the "
                 "Kronos repository alongside this project:\n"
@@ -149,11 +129,19 @@ class KronosForecaster:
                 "Then add the Kronos directory to your PYTHONPATH."
             )
 
-        self._predictor = KronosPredictor.from_pretrained(
-            model_dir,
-            device=self._resolve_device(torch),
-        )
-        logger.info("Kronos-%s loaded successfully.", self.model_size)
+        model_repo = _MODEL_REPOS[self.model_size]
+        tokenizer_repo = _TOKENIZER_REPOS[self.model_size]
+        max_ctx = _CONTEXT_LENGTHS[self.model_size]
+
+        logger.info("Loading Kronos tokenizer from %s ...", tokenizer_repo)
+        tokenizer = KronosTokenizer.from_pretrained(tokenizer_repo)
+
+        logger.info("Loading Kronos-%s model from %s ...", self.model_size, model_repo)
+        model = Kronos.from_pretrained(model_repo)
+
+        device = self._resolve_device(torch)
+        self._predictor = KronosPredictor(model, tokenizer, device=device, max_context=max_ctx)
+        logger.info("Kronos-%s loaded successfully on %s.", self.model_size, device)
 
     def _resolve_device(self, torch) -> str:
         if self.device != "auto":
@@ -210,6 +198,17 @@ class KronosForecaster:
 
         input_df = df.tail(context_len).copy()
 
+        # Build timestamps as Series (Kronos uses .dt accessor)
+        if pd.api.types.is_datetime64_any_dtype(input_df.index):
+            x_timestamp = pd.Series(input_df.index).reset_index(drop=True)
+        else:
+            last_date = pd.Timestamp.now().normalize()
+            x_timestamp = pd.Series(pd.bdate_range(end=last_date, periods=len(input_df), freq="B"))
+
+        # Build future timestamps as Series
+        y_ts = pd.bdate_range(start=x_timestamp.iloc[-1], periods=pred_len + 1, freq="B")[1:]
+        y_timestamp = pd.Series(y_ts).reset_index(drop=True)
+
         logger.info(
             "Running Kronos-%s forecast: context=%d, horizon=%d, samples=%d",
             self.model_size, context_len, pred_len, self.sample_count,
@@ -217,26 +216,24 @@ class KronosForecaster:
 
         try:
             forecast = self._predictor.predict(
-                input_df,
+                df=input_df,
+                x_timestamp=x_timestamp,
+                y_timestamp=y_timestamp,
                 pred_len=pred_len,
                 T=self.temperature,
                 top_p=self.top_p,
                 sample_count=self.sample_count,
+                verbose=False,
             )
         except Exception as exc:
             logger.error("Kronos prediction failed: %s", exc)
             raise RuntimeError(f"Kronos forecast failed: {exc}") from exc
 
-        # Build output DataFrame with future timestamps
-        last_ts = pd.to_datetime(df.index[-1])
-        future_idx = pd.bdate_range(start=last_ts, periods=pred_len + 1, freq="B")[1:]
-
-        out = pd.DataFrame(
-            forecast.values if hasattr(forecast, "values") else np.array(forecast),
-            columns=["Open", "High", "Low", "Close", "Volume"],
-            index=future_idx[:pred_len],
-        )
-        return out
+        # Rename columns back to title case
+        forecast.columns = [c.title() if c != "amount" else c for c in forecast.columns]
+        # Keep only OHLCV
+        keep = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in forecast.columns]
+        return forecast[keep]
 
     def predict_with_uncertainty(
         self,
