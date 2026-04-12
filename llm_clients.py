@@ -135,6 +135,10 @@ class OpenRouterClient(BaseLLMClient):
         client = OpenAI(
             api_key=key,
             base_url="https://openrouter.ai/api/v1",
+            default_headers={
+                "HTTP-Referer": "https://github.com/IdoCohen560/stock_predictor",
+                "X-Title": "Stock Predictor",
+            },
         )
         response = client.chat.completions.create(
             model=self.model,
