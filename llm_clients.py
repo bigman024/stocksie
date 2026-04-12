@@ -167,14 +167,14 @@ _QUICK_DEFAULTS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-haiku-4-5-20251001",
     "google": "gemini-2.5-flash",
-    "openrouter": "anthropic/claude-haiku-4.5",
+    "openrouter": "google/gemma-4-31b-it:free",
 }
 
 _DEEP_DEFAULTS = {
     "openai": "gpt-4o",
     "anthropic": "claude-sonnet-4-6",
     "google": "gemini-2.5-pro",
-    "openrouter": "anthropic/claude-sonnet-4.6",
+    "openrouter": "nvidia/nemotron-3-super-120b-a12b:free",
 }
 
 
