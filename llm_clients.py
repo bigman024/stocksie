@@ -123,7 +123,8 @@ class GoogleClient(BaseLLMClient):
 # ─── OpenRouter ──────────────────────────────────────────────────────────
 
 class OpenRouterClient(BaseLLMClient):
-    """Client for OpenRouter (OpenAI-compatible API with 200+ models)."""
+    """Client for OpenRouter (OpenAI-compatible API with 200+ models).
+    Auto-falls back to other free models on 429 rate limits."""
 
     def chat(self, system_prompt: str, user_message: str) -> str:
         try:
@@ -142,16 +143,33 @@ class OpenRouterClient(BaseLLMClient):
         )
         extra = {k: v for k, v in self.kwargs.items() if k in ("temperature", "max_tokens")}
         if "max_tokens" not in extra:
-            extra["max_tokens"] = 4096  # cap to avoid burning credits
-        response = client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message},
-            ],
-            **extra,
-        )
-        return self._normalize(response.choices[0].message.content or "")
+            extra["max_tokens"] = 4096
+
+        # Build model list: primary model first, then fallbacks for free models
+        models_to_try = [self.model]
+        if ":free" in self.model:
+            models_to_try += [m for m in _FREE_FALLBACKS if m != self.model]
+
+        last_exc = None
+        for model in models_to_try:
+            try:
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_message},
+                    ],
+                    **extra,
+                )
+                return self._normalize(response.choices[0].message.content or "")
+            except Exception as exc:
+                last_exc = exc
+                if "429" in str(exc) or "rate" in str(exc).lower():
+                    logger.warning("Model %s rate-limited, trying next fallback…", model)
+                    continue
+                raise  # non-rate-limit errors fail immediately
+
+        raise last_exc  # all models exhausted
 
 
 # ─── Factory ──────────────────────────────────────────────────────────────
@@ -161,7 +179,7 @@ _PROVIDER_MAP = {
     "anthropic": (AnthropicClient, "ANTHROPIC_API_KEY", "claude-sonnet-4-6"),
     "google": (GoogleClient, "GOOGLE_API_KEY", "gemini-2.5-flash"),
     "openrouter": (OpenRouterClient, "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.6"),
-    "openrouter_free": (OpenRouterClient, "OPENROUTER_API_KEY", "google/gemma-4-31b-it:free"),
+    "openrouter_free": (OpenRouterClient, "OPENROUTER_API_KEY", "meta-llama/llama-3.3-70b-instruct:free"),
 }
 
 _QUICK_DEFAULTS = {
@@ -169,7 +187,7 @@ _QUICK_DEFAULTS = {
     "anthropic": "claude-haiku-4-5-20251001",
     "google": "gemini-2.5-flash",
     "openrouter": "anthropic/claude-haiku-4.5",
-    "openrouter_free": "google/gemma-4-31b-it:free",
+    "openrouter_free": "meta-llama/llama-3.3-70b-instruct:free",
 }
 
 _DEEP_DEFAULTS = {
@@ -177,8 +195,18 @@ _DEEP_DEFAULTS = {
     "anthropic": "claude-sonnet-4-6",
     "google": "gemini-2.5-pro",
     "openrouter": "anthropic/claude-sonnet-4.6",
-    "openrouter_free": "nvidia/nemotron-3-super-120b-a12b:free",
+    "openrouter_free": "nousresearch/hermes-3-llama-3.1-405b:free",
 }
+
+# Fallback chain for free models (different providers to avoid shared rate limits)
+_FREE_FALLBACKS = [
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "nousresearch/hermes-3-llama-3.1-405b:free",
+    "qwen/qwen3-next-80b-a3b-instruct:free",
+    "nvidia/nemotron-3-super-120b-a12b:free",
+    "openai/gpt-oss-120b:free",
+    "google/gemma-4-31b-it:free",
+]
 
 
 def create_llm_client(
