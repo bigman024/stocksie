@@ -6259,6 +6259,234 @@ _SEARCH_THEMES: dict = {
         "tickers": ["VNQ", "AMT", "PLD", "EQIX", "CCI", "SPG", "O", "WELL",
                     "AVB", "EQR", "DHI", "LEN", "PHM", "TOL"],
     },
+    "cannabis": {
+        "name": "Cannabis & Marijuana",
+        "description": "Cannabis cultivators, processors, dispensaries, and ancillary businesses.",
+        "keywords": ["cannabis", "marijuana", "weed", "pot", "hemp", "thc", "cbd",
+                     "dispensary", "cultivation", "420", "cannabi"],
+        "tickers": ["CGC", "TLRY", "ACB", "CRON", "VFF", "CURLF", "GTBIF",
+                    "TCNNF", "AYRWF", "IIPR", "HYFM", "SMG"],
+    },
+    "restaurants": {
+        "name": "Restaurants & Fast Food",
+        "description": "Restaurant chains, fast food operators, and food service companies.",
+        "keywords": ["restaurant", "restaurants", "fast food", "food service", "burger",
+                     "pizza", "dining", "qsr", "casual dining", "coffee shop", "cafe"],
+        "tickers": ["MCD", "SBUX", "CMG", "YUM", "QSR", "DPZ", "WEN", "JACK",
+                    "SHAK", "TXRH", "DINE", "CAKE", "EAT", "DRI"],
+    },
+    "airlines": {
+        "name": "Airlines & Aviation",
+        "description": "Commercial airlines, regional carriers, and aviation services.",
+        "keywords": ["airline", "airlines", "aviation", "flying", "flight", "plane",
+                     "aircraft", "air travel", "passenger", "air cargo"],
+        "tickers": ["DAL", "UAL", "AAL", "LUV", "ALK", "JBLU", "SAVE", "HA",
+                    "ULCC", "SKYW", "MESA", "JETS"],
+    },
+    "hotels_hospitality": {
+        "name": "Hotels & Hospitality",
+        "description": "Hotel chains, resorts, cruise lines, and travel hospitality companies.",
+        "keywords": ["hotel", "hotels", "hospitality", "resort", "lodging", "accommodation",
+                     "motel", "cruise", "vacation", "travel", "airbnb"],
+        "tickers": ["MAR", "HLT", "H", "IHG", "WH", "CHH", "STAY", "RCL",
+                    "CCL", "NCLH", "ABNB", "EXPE", "BKNG"],
+    },
+    "mining_metals": {
+        "name": "Mining & Metals",
+        "description": "Gold, silver, copper, and diversified mining companies.",
+        "keywords": ["mining", "gold", "silver", "copper", "precious metals", "ore",
+                     "mineral", "metals", "iron", "nickel", "zinc", "commodity"],
+        "tickers": ["NEM", "GOLD", "AEM", "WPM", "FNV", "RGLD", "AGI", "HL",
+                    "PAAS", "FCX", "SCCO", "AA", "X", "CLF", "MP"],
+    },
+    "luxury_goods": {
+        "name": "Luxury Goods & Fashion",
+        "description": "Luxury brands, high-end fashion, jewelry, and premium consumer goods.",
+        "keywords": ["luxury", "luxury goods", "fashion", "designer", "high end", "premium",
+                     "jewelry", "watches", "couture", "lvmh", "gucci", "prada"],
+        "tickers": ["LVMUY", "HESAY", "PPRUY", "CFRUY", "BURBY", "RMS", "MONC",
+                    "RL", "TPR", "CPRI", "MOV", "SIG"],
+    },
+    "social_media": {
+        "name": "Social Media & Internet",
+        "description": "Social media platforms, digital advertising, and internet content companies.",
+        "keywords": ["social media", "social network", "facebook", "instagram", "tiktok",
+                     "twitter", "youtube", "reddit", "snap", "pinterest", "linkedin",
+                     "digital advertising", "ad tech", "content creator"],
+        "tickers": ["META", "SNAP", "PINS", "RDDT", "GOOGL", "TWTR", "MTCH",
+                    "IAC", "TTD", "MGNI", "PUBM", "APP"],
+    },
+    "agriculture": {
+        "name": "Agriculture & Farming",
+        "description": "Crop producers, agricultural inputs, fertilizers, and farm equipment.",
+        "keywords": ["agriculture", "farming", "farm", "crops", "fertilizer", "seeds",
+                     "agri", "agricultural", "grain", "livestock", "food production"],
+        "tickers": ["DE", "CNH", "AGCO", "MOS", "NTR", "CF", "ADM", "BG",
+                    "CTVA", "FMC", "ANDE", "CALM"],
+    },
+    "gambling_casinos": {
+        "name": "Gambling & Casinos",
+        "description": "Casinos, sports betting, online gambling, and gaming operators.",
+        "keywords": ["gambling", "casino", "casinos", "betting", "sports betting", "poker",
+                     "lottery", "slots", "wager", "odds", "sportsbook", "online gambling"],
+        "tickers": ["MGM", "WYNN", "LVS", "CZR", "PENN", "DKNG", "RSI", "GENI",
+                    "BALY", "EVRI", "GAN", "SGMS"],
+    },
+    "alcohol_beverages": {
+        "name": "Alcohol & Beverages",
+        "description": "Beer, wine, spirits, non-alcoholic beverages, and beverage distributors.",
+        "keywords": ["alcohol", "beer", "wine", "spirits", "beverage", "brewery", "brewers",
+                     "whiskey", "vodka", "liquor", "distillery", "drinks", "seltzer"],
+        "tickers": ["BUD", "TAP", "SAM", "STZ", "BF.B", "DEO", "CBRWY",
+                    "MNST", "KO", "PEP", "CELH", "FIZZ"],
+    },
+    "shipping_logistics": {
+        "name": "Shipping & Logistics",
+        "description": "Freight carriers, shipping companies, logistics providers, and couriers.",
+        "keywords": ["shipping", "logistics", "freight", "cargo", "delivery", "supply chain",
+                     "trucking", "warehouse", "courier", "last mile", "intermodal"],
+        "tickers": ["UPS", "FDX", "XPO", "SAIA", "ODFL", "JBHT", "KNX", "CHRW",
+                    "EXPD", "GXO", "MATX", "ZIM", "DSGX"],
+    },
+    "insurance": {
+        "name": "Insurance",
+        "description": "Property & casualty, life, health, and specialty insurance companies.",
+        "keywords": ["insurance", "insurer", "underwriting", "reinsurance", "casualty",
+                     "life insurance", "health insurance", "property insurance", "insured"],
+        "tickers": ["BRK.B", "AIG", "MET", "PRU", "AFL", "ALL", "TRV", "CB",
+                    "HIG", "L", "RNR", "ACGL", "KNSL", "RYAN"],
+    },
+    "apparel_retail": {
+        "name": "Apparel & Retail",
+        "description": "Clothing brands, footwear, specialty retailers, and fashion e-commerce.",
+        "keywords": ["apparel", "clothing", "clothes", "fashion retail", "shoes", "footwear",
+                     "retail", "shopping", "department store", "specialty store", "brand"],
+        "tickers": ["NKE", "LULU", "GPS", "PVH", "HBI", "VFC", "UA", "SKX",
+                    "CROX", "DECK", "ONON", "BIRK", "TJX", "ROST"],
+    },
+}
+
+# Query expansion: maps slang, synonyms, and colloquial terms to canonical
+# keywords that match theme keywords or yfinance industry names.
+# This is the "did you mean" / synonym layer — like Google's query understanding.
+_QUERY_EXPANSIONS: dict = {
+    # Cannabis / marijuana
+    "weed":             "cannabis marijuana",
+    "marijuana":        "cannabis weed",
+    "pot":              "cannabis marijuana",
+    "hemp":             "cannabis cbd",
+    "420":              "cannabis marijuana weed",
+    "thc":              "cannabis marijuana",
+    "cbd":              "cannabis hemp",
+    "dispensary":       "cannabis marijuana",
+    # Alcohol
+    "beer":             "alcohol brewery brewers beverage",
+    "wine":             "alcohol wineries beverage",
+    "whiskey":          "alcohol spirits distillery beverage",
+    "vodka":            "alcohol spirits beverage",
+    "liquor":           "alcohol spirits distillery",
+    "brewery":          "alcohol beer brewers",
+    "drinking":         "alcohol beverage",
+    "drinks":           "beverage alcohol",
+    "seltzer":          "beverage alcohol",
+    # Food / restaurants
+    "food":             "restaurants food beverage packaged",
+    "burger":           "restaurants fast food",
+    "pizza":            "restaurants fast food",
+    "coffee":           "restaurants beverage cafe",
+    "cafe":             "restaurants coffee beverage",
+    "dining":           "restaurants food service",
+    "fast food":        "restaurants qsr",
+    # Airlines / aviation
+    "flying":           "airlines aviation",
+    "flight":           "airlines aviation",
+    "plane":            "airlines aerospace aviation",
+    "airplane":         "airlines aviation aerospace",
+    # Hotels / travel
+    "hotel":            "hotels lodging hospitality",
+    "motel":            "hotels lodging",
+    "resort":           "hotels hospitality casino",
+    "cruise":           "hotels hospitality travel",
+    "vacation":         "hotels travel hospitality",
+    "airbnb":           "hotels lodging",
+    # Gambling
+    "casino":           "gambling casino resorts",
+    "betting":          "gambling sports betting",
+    "sports betting":   "gambling betting",
+    "poker":            "gambling casino",
+    "lottery":          "gambling casino",
+    "wager":            "gambling betting",
+    # Mining / metals
+    "gold":             "mining gold precious metals",
+    "silver":           "mining silver precious metals",
+    "copper":           "mining copper metals",
+    "mining":           "gold silver copper metals mining",
+    "lithium":          "mining lithium battery",
+    "iron":             "mining metals steel",
+    "coal":             "coal mining energy",
+    # Shipping / logistics
+    "shipping":         "logistics freight shipping cargo",
+    "logistics":        "freight shipping supply chain",
+    "trucking":         "freight logistics shipping",
+    "delivery":         "logistics freight shipping",
+    "cargo":            "shipping freight logistics",
+    "supply chain":     "logistics freight shipping",
+    # Fashion / apparel
+    "fashion":          "apparel clothing luxury retail",
+    "clothing":         "apparel retail fashion",
+    "clothes":          "apparel retail",
+    "shoes":            "footwear apparel",
+    "sneakers":         "footwear apparel nike",
+    "luxury":           "luxury goods fashion premium",
+    # Social media
+    "social media":     "social network internet content",
+    "facebook":         "social media internet meta",
+    "instagram":        "social media internet meta",
+    "tiktok":           "social media internet content",
+    "twitter":          "social media internet content",
+    "reddit":           "social media internet content",
+    "influencer":       "social media internet content",
+    "ad tech":          "advertising digital marketing internet",
+    # Agriculture
+    "farming":          "agriculture farm crops",
+    "farm":             "agriculture farming crops",
+    "crops":            "agriculture farming food production",
+    "fertilizer":       "agriculture chemicals inputs",
+    # Insurance
+    "insurance":        "insurer underwriting casualty life",
+    "insurer":          "insurance underwriting",
+    "reinsurance":      "insurance specialty",
+    # Construction / housing
+    "construction":     "engineering building homebuilder",
+    "homebuilder":      "residential construction housing",
+    "builder":          "construction homebuilder",
+    # Tobacco
+    "cigarettes":       "tobacco smoking",
+    "smoking":          "tobacco cigarettes",
+    "vaping":           "tobacco electronic cigarette",
+    "nicotine":         "tobacco cigarettes",
+    # Other
+    "robots":           "robotics automation",
+    "self driving":     "autonomous robotics ev",
+    "drones":           "defense robotics aerospace",
+    "streaming":        "streaming media netflix video",
+    "movies":           "streaming media entertainment",
+    "tv":               "streaming media television entertainment",
+    "music":            "streaming media spotify entertainment",
+    "podcast":          "streaming media audio entertainment",
+    "retail":           "apparel specialty retail shopping",
+    "shopping":         "retail apparel ecommerce",
+    "ecommerce":        "internet retail shopping",
+    "online shopping":  "internet retail ecommerce",
+    "bank":             "banking financial services",
+    "banking":          "banks financial services",
+    "mortgage":         "real estate banking finance",
+    "oil":              "energy oil gas petroleum",
+    "gas":              "energy oil gas natural gas",
+    "solar":            "renewable solar energy",
+    "wind":             "renewable wind energy",
+    "nuclear":          "nuclear energy uranium",
+    "uranium":          "nuclear energy mining",
 }
 
 
@@ -6309,6 +6537,21 @@ def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
 
     if not q_tokens:
         return []
+
+    # ── Query expansion: map slang/synonyms to canonical industry terms ───
+    expanded_words: set = set(q_words)
+    for term, expansion in _QUERY_EXPANSIONS.items():
+        term_tokens = set(re.findall(r"[a-z0-9]+", term))
+        if term_tokens & q_words or term in q_norm:
+            expanded_words.update(re.findall(r"[a-z0-9]+", expansion))
+    # If expansion added new words, rebuild q_words and q_tokens; also expand
+    # the raw query string used for Signal C (Yahoo semantic search)
+    if expanded_words != q_words:
+        q_words = expanded_words
+        q_tokens = list(q_words - _SEARCH_NOISE)
+        expanded_query = query + " " + " ".join(expanded_words - set(re.findall(r"[a-z0-9]+", q_norm)))
+    else:
+        expanded_query = query
 
     # pool: ticker -> {score, industry, sector, name}
     pool: dict = {}
@@ -6371,7 +6614,7 @@ def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
     try:
         us_exchanges = {"NMS", "NYQ", "NGM", "NCM", "PCX", "ASE",
                         "NAS", "NASDAQ", "NYSE", "ARCA"}
-        raw_hits = yf.Search(query, max_results=15).quotes
+        raw_hits = yf.Search(expanded_query, max_results=15).quotes
         equities = [
             r for r in raw_hits
             if r.get("quoteType") == "EQUITY"
