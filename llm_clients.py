@@ -120,24 +120,54 @@ class GoogleClient(BaseLLMClient):
         return self._normalize(response.text)
 
 
+# ─── OpenRouter ──────────────────────────────────────────────────────────
+
+class OpenRouterClient(BaseLLMClient):
+    """Client for OpenRouter (OpenAI-compatible API with 200+ models)."""
+
+    def chat(self, system_prompt: str, user_message: str) -> str:
+        try:
+            from openai import OpenAI
+        except ImportError:
+            raise ImportError("openai package not installed. Run: pip install openai")
+
+        key = self.api_key or os.environ.get("OPENROUTER_API_KEY", "")
+        client = OpenAI(
+            api_key=key,
+            base_url="https://openrouter.ai/api/v1",
+        )
+        response = client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            **{k: v for k, v in self.kwargs.items() if k in ("temperature", "max_tokens")},
+        )
+        return self._normalize(response.choices[0].message.content or "")
+
+
 # ─── Factory ──────────────────────────────────────────────────────────────
 
 _PROVIDER_MAP = {
     "openai": (OpenAIClient, "OPENAI_API_KEY", "gpt-4o"),
     "anthropic": (AnthropicClient, "ANTHROPIC_API_KEY", "claude-sonnet-4-6"),
     "google": (GoogleClient, "GOOGLE_API_KEY", "gemini-2.5-flash"),
+    "openrouter": (OpenRouterClient, "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4-6"),
 }
 
 _QUICK_DEFAULTS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-haiku-4-5-20251001",
     "google": "gemini-2.5-flash",
+    "openrouter": "anthropic/claude-haiku-4-5-20251001",
 }
 
 _DEEP_DEFAULTS = {
     "openai": "gpt-4o",
     "anthropic": "claude-sonnet-4-6",
     "google": "gemini-2.5-pro",
+    "openrouter": "anthropic/claude-sonnet-4-6",
 }
 
 
@@ -153,7 +183,7 @@ def create_llm_client(
 
     Parameters
     ----------
-    provider : "openai" | "anthropic" | "google"
+    provider : "openai" | "anthropic" | "google" | "openrouter"
     model    : explicit model ID (overrides thinking tier)
     api_key  : explicit key (falls back to env var)
     thinking : "quick" (fast/cheap) or "deep" (more capable)
