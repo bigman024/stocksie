@@ -104,3 +104,7 @@ export async function getNews() {
 export async function industrySearch(q) {
   return apiGet(`/api/industry-search?q=${encodeURIComponent(q || '')}`)
 }
+
+export async function getRelationships(ticker) {
+  return apiGet(`/api/relationships/${encodeURIComponent(ticker)}`)
+}

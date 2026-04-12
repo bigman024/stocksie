@@ -312,6 +312,166 @@ async def dashboard(ticker: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/api/relationships/{ticker}")
+async def relationships(ticker: str):
+    """
+    Returns industry peers (competitors/related companies) and business partners
+    for the given ticker, discovered live from Yahoo Finance and yfinance data.
+    """
+    import re
+    import concurrent.futures
+    import asyncio
+    import yfinance as yf
+
+    ticker = (ticker or "").strip().upper()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="ticker required")
+
+    def _run():
+        import requests as _requests
+
+        def _yf_key(s: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+        _YF_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; StockAnalyzer/1.0)"}
+
+        def _fetch_price_card(sym: str, name: str = "", industry: str = "",
+                              rel_type: str = "") -> dict:
+            """Fetch live price + 1d change (and name/industry if missing)."""
+            resolved_name = name if name and name != sym else ""
+            resolved_industry = industry
+            try:
+                t_obj = yf.Ticker(sym)
+                hist = t_obj.history(period="5d")
+                # Enrich name/industry when not provided
+                if not resolved_name or not resolved_industry:
+                    try:
+                        inf = t_obj.info or {}
+                        if not resolved_name:
+                            resolved_name = (inf.get("longName") or
+                                             inf.get("shortName") or sym)
+                        if not resolved_industry:
+                            resolved_industry = inf.get("industry", "")
+                    except Exception:
+                        pass
+                if hist is not None and not hist.empty:
+                    price = round(float(hist["Close"].iloc[-1]), 2)
+                    chg = None
+                    if len(hist) >= 2:
+                        prev = float(hist["Close"].iloc[-2])
+                        if prev > 0:
+                            chg = round((price - prev) / prev * 100, 2)
+                    return {"ticker": sym, "name": resolved_name or sym,
+                            "price": price, "change_pct": chg,
+                            "industry": resolved_industry, "rel_type": rel_type}
+            except Exception:
+                pass
+            return {"ticker": sym, "name": resolved_name or sym,
+                    "price": None, "change_pct": None,
+                    "industry": resolved_industry, "rel_type": rel_type}
+
+        # ── Step 1: company info ──────────────────────────────────────────
+        info = {}
+        try:
+            info = yf.Ticker(ticker).info or {}
+        except Exception:
+            pass
+
+        company_name = info.get("longName") or info.get("shortName") or ticker
+        industry = info.get("industry", "")
+        sector = info.get("sector", "")
+
+        # ── Step 2: Industry peers via yfinance taxonomy ──────────────────
+        # Fetches top companies in the exact same industry category
+        peer_meta: dict = {}   # sym -> {name, industry}
+        if industry:
+            try:
+                df = yf.Industry(_yf_key(industry)).top_companies
+                if df is not None and not df.empty:
+                    name_col = next(
+                        (c for c in ["name", "longName", "shortName", "displayName"]
+                         if c in df.columns), None)
+                    for sym in df.index.tolist()[:12]:
+                        if sym == ticker:
+                            continue
+                        nm = str(df.loc[sym, name_col]) if name_col else sym
+                        peer_meta[sym] = {"name": nm, "industry": industry}
+            except Exception:
+                pass
+
+        # ── Step 3: Yahoo Finance "related stocks" recommendations ─────────
+        # Yahoo's recommendationsbysymbol endpoint returns stocks that investors
+        # who own this stock also own — a co-investment similarity score.
+        # This surfaces partners, suppliers, customers, and ecosystem players.
+        related_meta: dict = {}   # sym -> {name, industry, score}
+        try:
+            url = (f"https://query2.finance.yahoo.com/v6/finance/"
+                   f"recommendationsbysymbol/{ticker}")
+            resp = _requests.get(url, headers=_YF_HEADERS, timeout=10)
+            if resp.ok:
+                result = resp.json().get("finance", {}).get("result", [])
+                if result:
+                    for item in result[0].get("recommendedSymbols", [])[:12]:
+                        sym = item.get("symbol", "")
+                        score = item.get("score", 0)
+                        if sym and sym != ticker and "." not in sym:
+                            related_meta[sym] = {
+                                "name": sym, "industry": "", "score": score}
+        except Exception:
+            pass
+
+        # Enrich related stocks with names + industry via yfinance Search
+        if related_meta:
+            try:
+                syms_str = " ".join(related_meta.keys())
+                raw = yf.Search(syms_str, max_results=20, news_count=0).quotes
+                for q in raw:
+                    sym = q.get("symbol", "")
+                    if sym in related_meta:
+                        related_meta[sym]["name"] = (
+                            q.get("longname") or q.get("shortname") or sym)
+                        related_meta[sym]["industry"] = (
+                            q.get("industryDisp") or q.get("industry") or "")
+            except Exception:
+                pass
+
+        # Remove peers that are already in the peer_meta set
+        for sym in list(peer_meta.keys()):
+            related_meta.pop(sym, None)
+
+        # ── Step 4: fetch live prices for all candidates concurrently ─────
+        all_candidates = (
+            [(sym, meta["name"], meta["industry"], "competitor")
+             for sym, meta in peer_meta.items()] +
+            [(sym, meta["name"], meta["industry"], "related")
+             for sym, meta in related_meta.items()]
+        )
+
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(12, len(all_candidates))) as ex:
+            cards = list(ex.map(
+                lambda t4: _fetch_price_card(*t4), all_candidates))
+
+        peers = [c for c in cards if c["rel_type"] == "competitor"]
+        related = [c for c in cards if c["rel_type"] == "related"]
+
+        return {
+            "ticker": ticker,
+            "company_name": company_name,
+            "industry": industry,
+            "sector": sector,
+            "peers": peers[:12],
+            "partners": related[:10],
+        }
+
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(None, _run)
+    except Exception as e:
+        logger.exception("Relationships failed for %s", ticker)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ─── Market & Sectors ──────────────────────────────────────────────────
 @app.get("/api/market")
 async def market():

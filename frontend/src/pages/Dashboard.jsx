@@ -1,6 +1,107 @@
 import { useState, useEffect } from 'react'
-import { useSearchParams } from 'react-router-dom'
-import { getDashboard } from '../api/client'
+import { useSearchParams, Link } from 'react-router-dom'
+import { getDashboard, getRelationships } from '../api/client'
+
+function ChangeTag({ value }) {
+  if (value == null) return <span className="text-slate-500">—</span>
+  const pos = value >= 0
+  return (
+    <span className={pos ? 'text-green-400' : 'text-red-400'}>
+      {pos ? '+' : ''}{value.toFixed(2)}%
+    </span>
+  )
+}
+
+function StockMiniCard({ stock }) {
+  return (
+    <div className="flex items-center justify-between bg-slate-700/50 rounded px-3 py-2 gap-3">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <span className="font-mono font-semibold text-accent text-sm">{stock.ticker}</span>
+          {stock.industry && (
+            <span className="text-xs text-slate-500 truncate max-w-[140px]">{stock.industry}</span>
+          )}
+        </div>
+        <p className="text-slate-300 text-xs truncate">{(stock.name || stock.ticker).slice(0, 40)}</p>
+      </div>
+      <div className="text-right shrink-0">
+        <p className="text-slate-200 text-sm">{stock.price != null ? `$${stock.price.toFixed(2)}` : '—'}</p>
+        <ChangeTag value={stock.change_pct} />
+      </div>
+      <Link
+        to={`/dashboard?ticker=${encodeURIComponent(stock.ticker)}`}
+        className="text-xs px-2 py-1 bg-slate-600 hover:bg-accent rounded text-slate-300 hover:text-white transition shrink-0"
+      >
+        Analyze →
+      </Link>
+    </div>
+  )
+}
+
+function RelationshipsSection({ ticker }) {
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!ticker) return
+    setLoading(true)
+    setError('')
+    setData(null)
+    getRelationships(ticker)
+      .then(setData)
+      .catch((e) => setError(e.message || 'Failed to load relationships'))
+      .finally(() => setLoading(false))
+  }, [ticker])
+
+  if (loading) return (
+    <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
+      <h4 className="text-slate-300 font-medium mb-2">Business Relationships</h4>
+      <p className="text-slate-400 text-sm">Loading competitors &amp; partners...</p>
+    </div>
+  )
+
+  if (error) return (
+    <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
+      <h4 className="text-slate-300 font-medium mb-2">Business Relationships</h4>
+      <p className="text-red-400 text-sm">{error}</p>
+    </div>
+  )
+
+  if (!data) return null
+
+  return (
+    <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
+      <h4 className="text-slate-300 font-medium mb-4">Business Relationships</h4>
+
+      {data.peers && data.peers.length > 0 && (
+        <div className="mb-5">
+          <p className="text-slate-400 text-xs font-medium uppercase tracking-wide mb-2">
+            Competitors &amp; Industry Peers — {data.industry}
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {data.peers.map((s) => <StockMiniCard key={s.ticker} stock={s} />)}
+          </div>
+        </div>
+      )}
+
+      {data.partners && data.partners.length > 0 && (
+        <div>
+          <p className="text-slate-400 text-xs font-medium uppercase tracking-wide mb-2">
+            Related Companies &amp; Business Partners
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {data.partners.map((s) => <StockMiniCard key={s.ticker} stock={s} />)}
+          </div>
+        </div>
+      )}
+
+      {(!data.peers || data.peers.length === 0) && (!data.partners || data.partners.length === 0) && (
+        <p className="text-slate-500 text-sm">No relationship data found for {ticker}.</p>
+      )}
+    </div>
+  )
+}
 
 export default function Dashboard() {
   const [searchParams] = useSearchParams()
@@ -9,6 +110,7 @@ export default function Dashboard() {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [activeTicker, setActiveTicker] = useState(tickerFromUrl || '')
 
   useEffect(() => {
     if (tickerFromUrl && input !== tickerFromUrl) setInput(tickerFromUrl)
@@ -17,6 +119,7 @@ export default function Dashboard() {
   useEffect(() => {
     if (!tickerFromUrl || (data?.ticker === tickerFromUrl) || loading) return
     setInput(tickerFromUrl)
+    setActiveTicker(tickerFromUrl)
     let cancelled = false
     setLoading(true)
     setError('')
@@ -30,6 +133,7 @@ export default function Dashboard() {
   const search = async () => {
     const t = (input || '').trim().toUpperCase()
     if (!t) return
+    setActiveTicker(t)
     setLoading(true)
     setError('')
     try {
@@ -46,7 +150,7 @@ export default function Dashboard() {
   return (
     <div>
       <h2 className="text-2xl font-bold text-white mb-4">Dashboard</h2>
-      <p className="text-slate-400 text-sm mb-4">Full analysis: ML prediction, valuation, insider alerts, and news for any ticker.</p>
+      <p className="text-slate-400 text-sm mb-4">Full analysis: ML prediction, valuation, insider alerts, news, and business relationships.</p>
       <div className="flex gap-2 mb-6">
         <input
           type="text"
@@ -136,6 +240,8 @@ export default function Dashboard() {
             </div>
           )}
 
+          <RelationshipsSection ticker={data.ticker} />
+
           <div className="rounded-lg border border-slate-700 p-4 bg-slate-800/50">
             <h4 className="text-slate-300 font-medium mb-2">Insider alerts</h4>
             {!data.insider_flags || data.insider_flags.length === 0 ? (
@@ -167,7 +273,7 @@ export default function Dashboard() {
         </div>
       )}
       {!data && !loading && !error && (
-        <p className="text-slate-500">Enter a ticker and click Search &amp; Analyze to see full analysis (ML, valuation, insider, news).</p>
+        <p className="text-slate-500">Enter a ticker and click Search &amp; Analyze to see full analysis (ML, valuation, insider, news, relationships).</p>
       )}
     </div>
   )
