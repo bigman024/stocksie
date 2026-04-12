@@ -9983,7 +9983,7 @@ class StockPredictorApp(tk.Tk):
         tk.Label(row1, text="Provider:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
         self._ai_provider_var = tk.StringVar(value="openai")
         ttk.Combobox(row1, textvariable=self._ai_provider_var,
-                     values=["openai", "anthropic", "google"],
+                     values=["openai", "anthropic", "google", "openrouter"],
                      state="readonly", width=12).pack(side="left", padx=(4, 16))
 
         tk.Label(row1, text="Depth:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
@@ -10099,7 +10099,7 @@ class StockPredictorApp(tk.Tk):
         if self._ai_social_var.get(): analysts.append("social")
 
         # Resolve API key: inline field takes priority, then env var
-        _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY"}
+        _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
         _env_var = _env_vars.get(provider, "")
         inline_key = self._ai_apikey_var.get().strip()
         resolved_key = inline_key or os.environ.get(_env_var, "")
