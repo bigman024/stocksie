@@ -133,6 +133,9 @@ class OpenRouterClient(BaseLLMClient):
             raise ImportError("openai package not installed. Run: pip install openai")
 
         key = self.api_key or os.environ.get("OPENROUTER_API_KEY", "")
+        if not key:
+            raise ValueError("No OpenRouter API key. Enter it in the API Key field or set OPENROUTER_API_KEY.")
+        logger.debug("OpenRouter request: model=%s key=%s…%s", self.model, key[:8], key[-4:])
         client = OpenAI(
             api_key=key,
             base_url="https://openrouter.ai/api/v1",
