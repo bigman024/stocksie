@@ -7848,13 +7848,22 @@ class StockPredictorApp(tk.Tk):
             f, title="Related Companies & Business Partners",
             border_color="#0f766e", padx=16, pady=12,
             margin_x=16, margin_y=(2, 4))
+        rel_hdr_row = tk.Frame(rel_card, bg=BG_CARD)
+        rel_hdr_row.pack(fill="x", pady=(0, 4))
         tk.Label(
-            rel_card,
+            rel_hdr_row,
             text="Companies this stock sells to (SELLS TO), buys from (BUYS FROM), competes with (COMPETITOR), and is related to (RELATED). Source: SEC 10-K filings + Yahoo Finance.",
-            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=920, justify="left",
-        ).pack(anchor="w", pady=(0, 6))
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=820, justify="left",
+        ).pack(side="left", fill="x", expand=True)
+        self._rel_refresh_btn = tk.Button(
+            rel_hdr_row, text="↻ Refresh", font=FONT_XS,
+            bg=BG_SECTION, fg=ACCENT, relief="flat", padx=8, pady=2,
+            cursor="hand2", command=self._refresh_related_companies,
+        )
+        self._rel_refresh_btn.pack(side="right", padx=(8, 0))
         self._rel_frame = tk.Frame(rel_card, bg=BG_CARD)
         self._rel_frame.pack(fill="both", expand=True)
+        self._rel_loaded_ticker: Optional[str] = None  # tracks which ticker is currently rendered
         tk.Label(
             self._rel_frame,
             text="Run Search & Analyze to load related companies.",
@@ -9094,6 +9103,75 @@ class StockPredictorApp(tk.Tk):
             ),
         ).pack(side="left", padx=(12, 0))
 
+    # ── Related Companies helpers ────────────────────────────────────
+    def _load_related_companies(self, ticker: str):
+        """Fetch and render related companies for *ticker* into _rel_frame."""
+        frame = self._rel_frame
+        for w in frame.winfo_children():
+            w.destroy()
+        tk.Label(frame, text="Loading related companies…",
+                 font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+
+        def _worker(t=ticker, fr=frame):
+            try:
+                rel = fetch_relationships(t)
+            except Exception:
+                rel = {}
+
+            def _render():
+                if not fr.winfo_exists():
+                    return
+                for w in fr.winfo_children():
+                    w.destroy()
+                sections = [
+                    ("SELLS TO",   rel.get("suppliers") or [], "#14532d", "#4ade80"),
+                    ("BUYS FROM",  rel.get("customers") or [], "#1e3a5f", "#60a5fa"),
+                    ("COMPETITOR", rel.get("peers")     or [], "#3f3f46", "#a1a1aa"),
+                    ("RELATED",    rel.get("partners")  or [], "#3b0764", "#c084fc"),
+                ]
+                any_data = False
+                for badge, items, bg_badge, fg_badge in sections:
+                    if not items:
+                        continue
+                    any_data = True
+                    hdr = tk.Frame(fr, bg=BG_CARD)
+                    hdr.pack(fill="x", pady=(6, 2))
+                    tk.Label(hdr, text=f" {badge} ", font=("Segoe UI", 8, "bold"),
+                             bg=bg_badge, fg=fg_badge).pack(side="left")
+                    for s in items:
+                        row = tk.Frame(fr, bg=BG_SECTION)
+                        row.pack(fill="x", padx=4, pady=1)
+                        chg = s.get("change_pct")
+                        chg_str = (f"  {chg:+.2f}%" if chg is not None else "")
+                        chg_color = GREEN_C if (chg or 0) >= 0 else RED_C
+                        price_str = (f"${s['price']:.2f}" if s.get("price") is not None else "—")
+                        tk.Label(row, text=s.get("ticker", ""), width=7,
+                                 font=("Segoe UI", 9, "bold"), bg=BG_SECTION, fg=ACCENT,
+                                 anchor="w").pack(side="left")
+                        tk.Label(row, text=(s.get("name") or s.get("ticker", ""))[:35],
+                                 font=FONT_SM, bg=BG_SECTION, fg=FG,
+                                 anchor="w").pack(side="left", expand=True, fill="x")
+                        tk.Label(row, text=price_str, font=FONT_SM,
+                                 bg=BG_SECTION, fg=FG).pack(side="left", padx=(4, 0))
+                        tk.Label(row, text=chg_str, font=FONT_SM,
+                                 bg=BG_SECTION, fg=chg_color).pack(side="left", padx=(2, 6))
+                if not any_data:
+                    tk.Label(fr, text="No relationship data found.",
+                             font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+
+            fr.after(0, _render)
+
+        import threading as _threading
+        _threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_related_companies(self):
+        """Manual refresh button handler — force-reloads related companies."""
+        ticker = getattr(self, "_ticker", None)
+        if not ticker:
+            return
+        self._rel_loaded_ticker = ticker  # already set; reloading same ticker intentionally
+        self._load_related_companies(ticker)
+
     # ── Master auto-refresh (every 60 seconds) ──────────────────────
     def _auto_refresh_tick(self):
         """Master 60-second auto-refresh for all live data."""
@@ -10010,6 +10088,22 @@ class StockPredictorApp(tk.Tk):
         if self._ai_news_var.get():   analysts.append("news")
         if self._ai_fund_var.get():   analysts.append("fundamentals")
         if self._ai_social_var.get(): analysts.append("social")
+
+        # Check for API key before attempting analysis
+        _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY"}
+        _env_var = _env_vars.get(provider, "")
+        if _env_var and not os.environ.get(_env_var):
+            self._ai_status_lbl.configure(
+                text=f"No API key — set {_env_var} in your environment and restart.", fg=RED_C)
+            messagebox.showwarning(
+                "AI Analyst — API Key Required",
+                f"No API key found for provider '{provider}'.\n\n"
+                f"Set the environment variable before launching:\n\n"
+                f"  Windows (PowerShell):  $env:{_env_var}=\"your-key\"\n"
+                f"  Linux/macOS:           export {_env_var}=your-key\n\n"
+                "Then restart the application.",
+            )
+            return
 
         self._ai_run_btn.configure(state="disabled", text="⏳  Analyzing…")
         self._ai_status_lbl.configure(text=f"Running {thinking} analysis for {ticker} via {provider}…", fg=DIM)
@@ -12875,59 +12969,10 @@ class StockPredictorApp(tk.Tk):
             _set_readonly_scrolledtext(self._niche_summary_text, ns_body)
 
         # ── Related Companies & Business Partners ────────────────────────
-        if getattr(self, "_rel_frame", None):
-            for w in self._rel_frame.winfo_children():
-                w.destroy()
-            tk.Label(self._rel_frame, text="Loading related companies…",
-                     font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
-            def _load_relationships(t=ticker, frame=self._rel_frame):
-                try:
-                    rel = fetch_relationships(t)
-                except Exception:
-                    rel = {}
-                def _render():
-                    if not frame.winfo_exists():
-                        return
-                    for w in frame.winfo_children():
-                        w.destroy()
-                    sections = [
-                        ("SELLS TO",   rel.get("suppliers") or [], "#14532d", "#4ade80"),
-                        ("BUYS FROM",  rel.get("customers") or [], "#1e3a5f", "#60a5fa"),
-                        ("COMPETITOR", rel.get("peers")     or [], "#3f3f46", "#a1a1aa"),
-                        ("RELATED",    rel.get("partners")  or [], "#3b0764", "#c084fc"),
-                    ]
-                    any_data = False
-                    for badge, items, bg_badge, fg_badge in sections:
-                        if not items:
-                            continue
-                        any_data = True
-                        hdr = tk.Frame(frame, bg=BG_CARD)
-                        hdr.pack(fill="x", pady=(6, 2))
-                        tk.Label(hdr, text=f" {badge} ", font=("Segoe UI", 8, "bold"),
-                                 bg=bg_badge, fg=fg_badge).pack(side="left")
-                        for s in items:
-                            row = tk.Frame(frame, bg=BG_SECTION)
-                            row.pack(fill="x", padx=4, pady=1)
-                            chg = s.get("change_pct")
-                            chg_str = (f"  {chg:+.2f}%" if chg is not None else "")
-                            chg_color = GREEN_C if (chg or 0) >= 0 else RED_C
-                            price_str = (f"${s['price']:.2f}" if s.get("price") is not None else "—")
-                            tk.Label(row, text=s.get("ticker", ""), width=7,
-                                     font=("Segoe UI", 9, "bold"), bg=BG_SECTION, fg=ACCENT,
-                                     anchor="w").pack(side="left")
-                            tk.Label(row, text=(s.get("name") or s.get("ticker", ""))[:35],
-                                     font=FONT_SM, bg=BG_SECTION, fg=FG,
-                                     anchor="w").pack(side="left", expand=True, fill="x")
-                            tk.Label(row, text=price_str, font=FONT_SM,
-                                     bg=BG_SECTION, fg=FG).pack(side="left", padx=(4, 0))
-                            tk.Label(row, text=chg_str, font=FONT_SM,
-                                     bg=BG_SECTION, fg=chg_color).pack(side="left", padx=(2, 6))
-                    if not any_data:
-                        tk.Label(frame, text="No relationship data found.",
-                                 font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
-                frame.after(0, _render)
-            import threading as _threading
-            _threading.Thread(target=_load_relationships, daemon=True).start()
+        # Only load on first analysis for this ticker; use Refresh button to reload.
+        if getattr(self, "_rel_frame", None) and getattr(self, "_rel_loaded_ticker", None) != ticker:
+            self._rel_loaded_ticker = ticker
+            self._load_related_companies(ticker)
 
         # ── Quantitative Analyst (unified synthesis; educational only) ───
         if getattr(self, "_qa_headline", None):
