@@ -32,7 +32,7 @@ from main import (
     generate_market_alerts,
     screen_single_stock,
 )
-from main import _get_data_fetcher
+from main import _get_data_fetcher, google_style_stock_search
 from main import MLPipeline, analyze_insider_activity, _empty_insider_df
 from valuation_engine import run_valuation, generate_valuation_report, ValuationResult
 import market_news
@@ -1069,34 +1069,99 @@ def _theme_matches(q_norm: str, key: str, theme: dict) -> bool:
 @app.get("/api/industry-search")
 async def industry_search(q: str = ""):
     """
-    Search for stocks by industry theme.
-    - q='trending industries'  → returns all themes ranked by proxy-ticker 1-day performance
-    - q='quantum computing'    → returns matching theme(s) with their stocks
+    Google-style multi-signal industry/stock search.
+    - q='trending industries'  → all themes ranked by today's price change
+    - q='quantum computing'    → relevant stocks found by industry, not name
+    - q='restaurants'          → restaurant chains via yfinance taxonomy
     """
+    import asyncio
+    import concurrent.futures
+
     q_norm = (q or "").strip().lower()
 
-    # Determine which themes to return
     if not q_norm or "trending" in q_norm:
-        matched_keys = list(_THEMES.keys())
-        is_trending = True
-    else:
-        matched_keys = [
-            key for key, theme in _THEMES.items()
-            if _theme_matches(q_norm, key, theme)
-        ]
-        is_trending = False
-
-    if not matched_keys:
-        return {"query": q, "is_trending": False, "themes": []}
-
-    # Enrich themes concurrently
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(matched_keys))) as ex:
-        futures = {ex.submit(_enrich_theme, k, _THEMES[k]): k for k in matched_keys}
-        enriched = [f.result() for f in concurrent.futures.as_completed(futures)]
-
-    # For trending: sort by proxy 1-day change descending
-    if is_trending:
+        # Trending: enrich all curated themes concurrently and sort by proxy change
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futures = {ex.submit(_enrich_theme, k, _THEMES[k]): k for k in _THEMES}
+            enriched = [f.result() for f in concurrent.futures.as_completed(futures)]
         enriched.sort(key=lambda t: (t["week_change_pct"] is None, -(t["week_change_pct"] or 0)))
+        return {"query": q, "is_trending": True, "themes": enriched}
 
-    return {"query": q, "is_trending": is_trending, "themes": enriched}
+    # For specific queries use the Google-style algorithm (runs in a thread pool
+    # because it makes multiple yfinance HTTP calls)
+    loop = asyncio.get_event_loop()
+    themes = await loop.run_in_executor(None, google_style_stock_search, q)
+    return {"query": q, "is_trending": False, "themes": themes}
+
+
+def _build_yf_industry_lookup() -> dict:
+    """Build a flat mapping: lc_hyphen_key -> (sector_lc_key, industry_display_name, sector_display_name)."""
+    try:
+        from yfinance.const import SECTOR_INDUSTY_MAPPING
+
+        def _to_key(s: str) -> str:
+            return s.lower().replace('& ', '').replace('- ', '').replace(', ', ' ').replace(' ', '-')
+
+        lookup = {}
+        for sector_name, industries in SECTOR_INDUSTY_MAPPING.items():
+            sector_key = _to_key(sector_name)
+            for ind_name in industries:
+                ind_key = _to_key(ind_name)
+                lookup[ind_key] = (sector_key, ind_name, sector_name)
+        return lookup
+    except Exception:
+        return {}
+
+
+_YF_INDUSTRY_LOOKUP: dict = _build_yf_industry_lookup()
+
+_NOISE_WORDS = {'&', 'and', 'the', 'of', 'in', 'for', 'a', 'stocks', 'companies', 'sector', 'industry'}
+
+
+def _yf_industry_matches(q_norm: str, ind_key: str, ind_name: str) -> bool:
+    """Return True if the query is related to the given yfinance industry."""
+    q_words = set(q_norm.split()) - _NOISE_WORDS
+    if not q_words:
+        return False
+    ind_words = set(ind_key.replace('-', ' ').split())
+    name_words = set(ind_name.lower().split()) - _NOISE_WORDS
+    # Any query word overlaps with industry words
+    if q_words & ind_words:
+        return True
+    if q_words & name_words:
+        return True
+    # Full query (space→hyphen) is a substring of the key
+    if q_norm.replace(' ', '-') in ind_key:
+        return True
+    return False
+
+
+def _enrich_yf_industry(ind_key: str, ind_name: str, sector_name: str) -> Optional[dict]:
+    """Fetch top companies for a yfinance industry key and enrich with live prices."""
+    import yfinance as yf
+    import concurrent.futures
+    try:
+        ind = yf.Industry(ind_key)
+        df = ind.top_companies
+        if df is None or df.empty:
+            return None
+        tickers = list(df.index[:15])
+    except Exception:
+        return None
+
+    if not tickers:
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(tickers))) as ex:
+        stock_data = list(ex.map(_fetch_stock_price_info, tickers))
+
+    return {
+        "id": f"yf_{ind_key}",
+        "name": ind_name,
+        "description": f"{ind_name} companies ({sector_name} sector).",
+        "proxy_ticker": tickers[0],
+        "week_change_pct": None,
+        "stocks": stock_data,
+    }
+
+

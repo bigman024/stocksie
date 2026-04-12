@@ -6086,6 +6086,435 @@ def _format_extended_company_overview(
     return ("\n".join(lines).strip(), overview_action_line)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Google-style stock / industry search
+# ─────────────────────────────────────────────────────────────────────────────
+
+_SEARCH_NOISE = frozenset([
+    "stocks", "shares", "companies", "company", "sector", "industry", "industries",
+    "etf", "fund", "funds", "investing", "investment", "market", "the", "a", "an",
+    "and", "or", "of", "in", "for", "to", "with", "related",
+])
+
+# Curated themes — industry-curated ticker lists selected by business activity,
+# not by company name. This is the primary source for well-known themes.
+_SEARCH_THEMES: dict = {
+    "quantum_computing": {
+        "name": "Quantum Computing",
+        "description": "Quantum processors, qubits, error correction, and quantum-classical hybrid systems.",
+        "keywords": ["quantum", "quantum computing", "qubit", "qubits", "quantum processor",
+                     "quantum hardware", "quantum software", "quantum algorithm", "quantum tech"],
+        "tickers": ["IBM", "GOOGL", "MSFT", "IONQ", "RGTI", "QUBT", "NVDA", "QBTS",
+                    "QTUM", "ARQQ", "QMCO", "HON", "INTC"],
+    },
+    "artificial_intelligence": {
+        "name": "Artificial Intelligence",
+        "description": "AI infrastructure, foundation models, chips, and AI-powered applications.",
+        "keywords": ["ai", "artificial intelligence", "machine learning", "llm", "generative",
+                     "deep learning", "chatgpt", "neural network", "large language model",
+                     "gpt", "genai", "gen ai"],
+        "tickers": ["NVDA", "MSFT", "GOOGL", "META", "AMZN", "AMD", "PLTR", "AI",
+                    "SOUN", "BBAI", "TSLA", "ORCL", "IBM", "SNOW", "DDOG"],
+    },
+    "electric_vehicles": {
+        "name": "Electric Vehicles",
+        "description": "EV manufacturers, battery technology, and charging infrastructure.",
+        "keywords": ["ev", "electric vehicle", "electric vehicles", "electric car", "electric cars",
+                     "battery", "charging", "tesla", "evs"],
+        "tickers": ["TSLA", "RIVN", "LCID", "NIO", "GM", "F", "CHPT", "EVGO",
+                    "BLNK", "XPEV", "LI", "NKLA", "FSR", "QS"],
+    },
+    "cybersecurity": {
+        "name": "Cybersecurity",
+        "description": "Network security, endpoint protection, identity management, and threat intelligence.",
+        "keywords": ["cyber", "cybersecurity", "security", "hacking", "firewall", "endpoint",
+                     "zero trust", "ransomware", "threat", "infosec", "data protection"],
+        "tickers": ["CRWD", "PANW", "ZS", "FTNT", "NET", "OKTA", "S", "CYBR",
+                    "TENB", "QLYS", "RPD", "VRNS", "SAIL", "HACK"],
+    },
+    "semiconductors": {
+        "name": "Semiconductors",
+        "description": "Chip design, fabrication, and semiconductor equipment manufacturers.",
+        "keywords": ["semiconductor", "semiconductors", "chip", "chips", "wafer",
+                     "integrated circuit", "cpu", "gpu", "fab", "foundry", "silicon", "transistor"],
+        "tickers": ["NVDA", "AMD", "INTC", "QCOM", "AVGO", "MU", "AMAT", "LRCX",
+                    "KLAC", "TXN", "MRVL", "WOLF", "ON", "NXPI", "TSM", "ASML", "SOXX"],
+    },
+    "cloud_computing": {
+        "name": "Cloud Computing",
+        "description": "Cloud infrastructure, platform services, and SaaS providers.",
+        "keywords": ["cloud", "saas", "paas", "iaas", "cloud computing", "aws", "azure",
+                     "cloud services", "cloud storage", "serverless"],
+        "tickers": ["AMZN", "MSFT", "GOOGL", "CRM", "NOW", "SNOW", "NET", "DDOG",
+                    "TEAM", "ZM", "BOX", "WDAY", "VEEV", "MDB"],
+    },
+    "biotech": {
+        "name": "Biotechnology",
+        "description": "Drug discovery, gene therapy, mRNA, and next-gen biopharmaceuticals.",
+        "keywords": ["biotech", "biotechnology", "gene therapy", "mrna", "crispr", "genomics",
+                     "drug discovery", "biopharma", "gene editing", "clinical trial", "fda"],
+        "tickers": ["AMGN", "GILD", "BIIB", "MRNA", "REGN", "VRTX", "BNTX", "BEAM",
+                    "CRSP", "EDIT", "NTLA", "RXRX", "SANA", "FATE", "BLUE"],
+    },
+    "renewable_energy": {
+        "name": "Renewable Energy",
+        "description": "Solar, wind, hydrogen, and clean energy infrastructure companies.",
+        "keywords": ["renewable", "renewable energy", "solar", "wind", "clean energy",
+                     "green energy", "hydrogen", "esg", "sustainable", "solar panel", "wind turbine"],
+        "tickers": ["NEE", "ENPH", "SEDG", "FSLR", "PLUG", "BE", "RUN", "CSIQ",
+                    "ARRY", "MAXN", "SPWR", "NOVA", "AY", "ICLN"],
+    },
+    "space_aerospace": {
+        "name": "Space & Aerospace",
+        "description": "Satellite operators, launch vehicles, and aerospace defense.",
+        "keywords": ["space", "satellite", "satellites", "rocket", "rockets", "aerospace",
+                     "launch", "orbit", "nasa", "spacex", "moon", "mars", "spacecraft"],
+        "tickers": ["BA", "LMT", "NOC", "RKLB", "ASTS", "LUNR", "SPCE", "ASTR",
+                    "KTOS", "HEI", "TDG", "MAXR"],
+    },
+    "fintech": {
+        "name": "Fintech & Digital Payments",
+        "description": "Digital payments, neobanks, buy-now-pay-later, and embedded finance.",
+        "keywords": ["fintech", "payments", "digital payments", "neobank", "bnpl",
+                     "digital banking", "payment processing", "money transfer", "wallet"],
+        "tickers": ["SQ", "PYPL", "SOFI", "AFRM", "UPST", "NU", "HOOD", "V",
+                    "MA", "FI", "FIS", "PAYO", "FLYW"],
+    },
+    "crypto_blockchain": {
+        "name": "Crypto & Blockchain",
+        "description": "Cryptocurrency exchanges, Bitcoin miners, and blockchain infrastructure.",
+        "keywords": ["crypto", "cryptocurrency", "bitcoin", "blockchain", "defi", "web3",
+                     "btc", "mining", "ethereum", "digital currency", "nft", "coinbase"],
+        "tickers": ["COIN", "MSTR", "RIOT", "MARA", "HUT", "CLSK", "IREN",
+                    "BTBT", "BITF", "CIFR", "WGMI", "BITO"],
+    },
+    "defense": {
+        "name": "Defense & Military",
+        "description": "Defense contractors, weapons systems, drones, and military technology.",
+        "keywords": ["defense", "military", "weapons", "pentagon", "nato", "missile",
+                     "drone", "drones", "army", "navy", "defense contractor", "combat"],
+        "tickers": ["LMT", "RTX", "NOC", "GD", "BA", "TDG", "HEI", "LDOS",
+                    "CACI", "KTOS", "AVAV", "PLTR", "AXON"],
+    },
+    "nuclear_energy": {
+        "name": "Nuclear Energy",
+        "description": "Nuclear power generation, uranium mining, and small modular reactors.",
+        "keywords": ["nuclear", "uranium", "smr", "small modular reactor", "nuclear power",
+                     "fission", "nuclear energy", "nuclear plant", "atomic"],
+        "tickers": ["CEG", "VST", "ETR", "CCJ", "UEC", "BWXT", "LEU", "NNE",
+                    "OKLO", "SMR", "URG", "DNN", "UUUU"],
+    },
+    "robotics_automation": {
+        "name": "Robotics & Automation",
+        "description": "Industrial robots, autonomous systems, and AI-driven factory automation.",
+        "keywords": ["robotics", "robot", "robots", "automation", "autonomous", "self-driving",
+                     "industrial", "factory", "warehouse", "autonomous vehicles"],
+        "tickers": ["ROK", "ISRG", "TER", "IRBT", "PATH", "AZPN", "ABB",
+                    "BRKS", "NVDA", "ACMR", "ONTO"],
+    },
+    "healthcare": {
+        "name": "Healthcare & Pharma",
+        "description": "Hospitals, pharma companies, medical devices, and healthcare services.",
+        "keywords": ["healthcare", "health", "pharma", "pharmaceutical", "drug", "drugs",
+                     "medicine", "medical", "hospital", "health insurance"],
+        "tickers": ["JNJ", "UNH", "PFE", "ABBV", "MRK", "LLY", "TMO", "ABT",
+                    "MDT", "SYK", "ISRG", "HCA", "CVS", "CI"],
+    },
+    "energy_oil_gas": {
+        "name": "Energy, Oil & Gas",
+        "description": "Oil producers, refiners, natural gas companies, and energy infrastructure.",
+        "keywords": ["oil", "gas", "energy", "petroleum", "crude", "natural gas",
+                     "lng", "pipeline", "refinery", "fossil fuel"],
+        "tickers": ["XOM", "CVX", "COP", "SLB", "EOG", "PXD", "MPC", "PSX",
+                    "VLO", "OXY", "HAL", "DVN", "FANG", "BKR"],
+    },
+    "streaming_media": {
+        "name": "Streaming & Media",
+        "description": "Video streaming services, content studios, and digital media platforms.",
+        "keywords": ["streaming", "netflix", "video", "content", "media", "ott",
+                     "entertainment", "movies", "tv", "television", "music streaming"],
+        "tickers": ["NFLX", "DIS", "WBD", "PARA", "AMZN", "SPOT", "ROKU",
+                    "FUBO", "SIRI", "IMAX"],
+    },
+    "gaming": {
+        "name": "Gaming & Esports",
+        "description": "Video game publishers, esports platforms, gaming hardware, and virtual worlds.",
+        "keywords": ["gaming", "esports", "video games", "video game", "game", "games",
+                     "roblox", "metaverse", "console", "playstation", "xbox", "nintendo"],
+        "tickers": ["MSFT", "EA", "TTWO", "RBLX", "U", "SNY", "NTDOY", "PLTK", "MGAM"],
+    },
+    "5g_telecom": {
+        "name": "5G & Telecom",
+        "description": "5G network buildout, wireless carriers, and telecom tower infrastructure.",
+        "keywords": ["5g", "telecom", "telecommunications", "wireless", "spectrum",
+                     "tower", "network", "broadband", "fiber", "connectivity"],
+        "tickers": ["QCOM", "T", "VZ", "TMUS", "ERIC", "NOK", "AVGO", "AMT",
+                    "CCI", "SBAC", "LUMN", "CHTR"],
+    },
+    "real_estate": {
+        "name": "Real Estate & REITs",
+        "description": "Real estate investment trusts, homebuilders, and property platforms.",
+        "keywords": ["real estate", "reit", "reits", "property", "housing", "mortgage",
+                     "homebuilder", "commercial real estate", "apartments", "landlord"],
+        "tickers": ["VNQ", "AMT", "PLD", "EQIX", "CCI", "SPG", "O", "WELL",
+                    "AVB", "EQR", "DHI", "LEN", "PHM", "TOL"],
+    },
+}
+
+
+def _search_yf_key(name: str) -> str:
+    """Convert an industry display name to the yfinance API key format."""
+    return name.lower().replace("& ", "").replace("- ", "").replace(", ", " ").replace(" ", "-")
+
+
+def _bm25_score(q_tokens: list, doc_tokens: list, k1: float = 1.5, b: float = 0.75) -> float:
+    """BM25 relevance score for a single document (simplified, single-doc IDF=1)."""
+    if not doc_tokens or not q_tokens:
+        return 0.0
+    dl = len(doc_tokens)
+    freq: dict = {}
+    for t in doc_tokens:
+        freq[t] = freq.get(t, 0) + 1
+    score = 0.0
+    for qt in q_tokens:
+        tf = freq.get(qt, 0)
+        if tf:
+            score += (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * dl / max(dl, 1)))
+    return score
+
+
+def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
+    """
+    Multi-signal Google-like search over stocks, industries, and investments.
+
+    Combines three ranking signals:
+      A. Curated themes  — hand-curated lists selected by business activity (not name)
+      B. yfinance taxonomy — structured sector/industry classification
+      C. Yahoo Finance search — semantic name/description search with peer expansion
+
+    Each candidate stock receives a weighted relevance score from all applicable
+    signals. Results are grouped by industry category and ranked by score.
+
+    Returns list of theme dicts compatible with both the desktop GUI and web API:
+      [{"id", "name", "description", "week_change_pct", "stocks": [...]}]
+    """
+    import re
+    import yfinance as yf
+    import concurrent.futures
+
+    q_norm = query.strip().lower()
+    q_tokens = [t for t in re.findall(r"[a-z0-9]+", q_norm)
+                if t not in _SEARCH_NOISE and len(t) > 1]
+    q_words = set(q_tokens)
+
+    if not q_tokens:
+        return []
+
+    # pool: ticker -> {score, industry, sector, name}
+    pool: dict = {}
+
+    def _add(ticker: str, delta: float, industry: str = "", sector: str = "", name: str = ""):
+        if not ticker or "." in ticker or len(ticker) > 6:
+            return
+        ticker = ticker.upper()
+        if ticker in pool:
+            pool[ticker]["score"] += delta
+            if not pool[ticker]["name"] and name:
+                pool[ticker]["name"] = name
+        else:
+            pool[ticker] = {"score": delta, "industry": industry, "sector": sector,
+                            "name": name or ticker}
+
+    # ── Signal A: Curated themes ──────────────────────────────────────────
+    matched_theme_ids: list = []
+    for tid, theme in _SEARCH_THEMES.items():
+        kw_words = set(" ".join(theme["keywords"]).split())
+        name_words = set(theme["name"].lower().split())
+        if q_words & (kw_words | name_words):
+            matched_theme_ids.append(tid)
+            for i, ticker in enumerate(theme["tickers"]):
+                # Inverse-rank scoring: first ticker gets highest score
+                _add(ticker, 10.0 / (1.0 + i * 0.35), theme["name"], "", ticker)
+
+    # ── Signal B: yfinance industry taxonomy ─────────────────────────────
+    taxonomy_hits: list = []   # [(key, display_name, sector_name)]
+    try:
+        from yfinance.const import SECTOR_INDUSTY_MAPPING
+        for sector_name, industries in SECTOR_INDUSTY_MAPPING.items():
+            sec_words = set(re.findall(r"[a-z]+", sector_name.lower()))
+            for ind_name in industries:
+                ind_words = set(re.findall(r"[a-z]+", ind_name.lower()))
+                if q_words & (ind_words | sec_words):
+                    taxonomy_hits.append((_search_yf_key(ind_name), ind_name, sector_name))
+
+        if taxonomy_hits:
+            def _fetch_ind(item):
+                key, ind_name, sector = item
+                try:
+                    df = yf.Industry(key).top_companies
+                    if df is not None and not df.empty:
+                        return [(str(t), ind_name, sector) for t in df.index[:12]]
+                except Exception:
+                    pass
+                return []
+
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(4, len(taxonomy_hits))) as ex:
+                for group in ex.map(_fetch_ind, taxonomy_hits):
+                    for i, (ticker, ind, sec) in enumerate(group):
+                        _add(ticker, 8.0 / (1.0 + i * 0.35), ind, sec)
+    except Exception:
+        pass
+
+    # ── Signal C: Yahoo Finance semantic search + peer expansion ─────────
+    yf_industries_to_expand: set = set()
+    try:
+        us_exchanges = {"NMS", "NYQ", "NGM", "NCM", "PCX", "ASE",
+                        "NAS", "NASDAQ", "NYSE", "ARCA"}
+        raw_hits = yf.Search(query, max_results=15).quotes
+        equities = [
+            r for r in raw_hits
+            if r.get("quoteType") == "EQUITY"
+            and r.get("exchange", "") in us_exchanges
+            and "." not in r.get("symbol", ".")
+        ]
+        for i, r in enumerate(equities[:10]):
+            ticker = r["symbol"]
+            industry = r.get("industryDisp") or r.get("industry", "")
+            sector = r.get("sectorDisp") or r.get("sector", "")
+            name = r.get("longname") or r.get("shortname") or ticker
+
+            # BM25 text-relevance bonus on company name + industry
+            doc_tokens = re.findall(r"[a-z0-9]+", f"{name} {industry} {sector}".lower())
+            text_bonus = min(_bm25_score(q_tokens, doc_tokens) * 0.8, 4.0)
+
+            base = 6.0 / (1.0 + i * 0.4)
+            _add(ticker, base + text_bonus, industry, sector, name)
+
+            if industry:
+                yf_industries_to_expand.add((industry, sector))
+
+        # Expand to full peer sets for matched industries (only when no curated theme)
+        if yf_industries_to_expand and not matched_theme_ids:
+            def _expand(item):
+                ind_name, sector = item
+                try:
+                    df = yf.Industry(_search_yf_key(ind_name)).top_companies
+                    if df is not None and not df.empty:
+                        return [(str(t), ind_name, sector) for t in df.index[:10]]
+                except Exception:
+                    pass
+                return []
+
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(4, len(yf_industries_to_expand))) as ex:
+                for group in ex.map(_expand, list(yf_industries_to_expand)):
+                    for i, (ticker, ind, sec) in enumerate(group):
+                        _add(ticker, 4.0 / (1.0 + i * 0.4), ind, sec)
+    except Exception:
+        pass
+
+    if not pool:
+        return []
+
+    # ── Rank pool by aggregate score ──────────────────────────────────────
+    ranked = sorted(pool, key=lambda t: -pool[t]["score"])[:max_stocks]
+
+    # ── Fetch live prices concurrently ─────────────────────────────────────
+    def _fetch_price(ticker: str) -> dict:
+        meta = pool.get(ticker, {})
+        fallback = {"ticker": ticker, "name": meta.get("name", ticker),
+                    "price": None, "change_pct": None}
+        try:
+            hist = yf.Ticker(ticker).history(period="5d")
+            if hist is None or hist.empty:
+                return fallback
+            price = round(float(hist["Close"].iloc[-1]), 2)
+            change_pct = None
+            if len(hist) >= 2:
+                prev = float(hist["Close"].iloc[-2])
+                if prev > 0:
+                    change_pct = round((price - prev) / prev * 100, 2)
+            # Use name from Yahoo search when available; fall back to ticker
+            name = meta.get("name") or ticker
+            return {"ticker": ticker, "name": name, "price": price, "change_pct": change_pct}
+        except Exception:
+            return fallback
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(15, len(ranked))) as ex:
+        stock_list = list(ex.map(_fetch_price, ranked))
+    price_map = {s["ticker"]: s for s in stock_list}
+
+    # ── Build result groups ────────────────────────────────────────────────
+    groups: list = []
+
+    if matched_theme_ids:
+        # One group per matched curated theme
+        for tid in matched_theme_ids:
+            theme = _SEARCH_THEMES[tid]
+            # Theme tickers first, then any high-score extras not already in the theme
+            extras = [t for t in ranked
+                      if t not in theme["tickers"] and pool[t]["score"] >= 5.0][:5]
+            all_tickers = theme["tickers"] + extras
+            stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
+                      for t in all_tickers]
+            # Proxy change: first stock with a price
+            proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
+            groups.append({
+                "id": tid,
+                "name": theme["name"],
+                "description": theme["description"],
+                "week_change_pct": proxy_change,
+                "stocks": stocks,
+            })
+
+    elif taxonomy_hits:
+        # Group by yfinance industry, up to 3 groups
+        seen: set = set()
+        for _key, ind_name, sec_name in taxonomy_hits[:3]:
+            group_tickers = [t for t in ranked if pool[t].get("industry") == ind_name][:15]
+            if group_tickers:
+                stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
+                          for t in group_tickers]
+                proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
+                groups.append({
+                    "id": f"tax_{_search_yf_key(ind_name)}",
+                    "name": ind_name,
+                    "description": f"{ind_name} — {sec_name} sector.",
+                    "week_change_pct": proxy_change,
+                    "stocks": stocks,
+                })
+                seen.update(group_tickers)
+        # Remaining high-score tickers not in any group
+        rest = [t for t in ranked if t not in seen][:15]
+        if rest:
+            stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
+                      for t in rest]
+            proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
+            groups.append({
+                "id": "related",
+                "name": f"Related: {query.title()}",
+                "description": "",
+                "week_change_pct": proxy_change,
+                "stocks": stocks,
+            })
+
+    else:
+        # Single relevance-ranked group (pure semantic / no taxonomy match)
+        stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
+                  for t in ranked]
+        proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
+        groups.append({
+            "id": "results",
+            "name": query.title(),
+            "description": f"Companies related to '{query}', ranked by relevance.",
+            "week_change_pct": proxy_change,
+            "stocks": stocks,
+        })
+
+    return groups
+
+
 class StockPredictorApp(tk.Tk):
 
     def __init__(self):
@@ -8942,26 +9371,6 @@ class StockPredictorApp(tk.Tk):
                 tag = "bull" if sent == "Bullish" else "bear"
                 st.insert("", "end", values=(name, ticker, f"{pct:+.2f}%", sent), tags=(tag,))
 
-    # ── Industry Search tab ──────────────────────────────────────────
-    _INDUSTRY_THEMES = {
-        "quantum_computing":    ("Quantum Computing",        ["quantum", "quantum computing"],               ["IBM", "GOOGL", "MSFT", "IONQ", "RGTI", "QUBT", "NVDA"]),
-        "artificial_intelligence": ("Artificial Intelligence", ["ai", "artificial intelligence", "machine learning", "llm", "generative", "deep learning"], ["NVDA", "MSFT", "GOOGL", "META", "AMZN", "AMD", "PLTR", "AI"]),
-        "electric_vehicles":    ("Electric Vehicles",        ["ev", "electric vehicle", "electric car", "battery", "charging", "tesla"], ["TSLA", "RIVN", "LCID", "NIO", "GM", "F", "CHPT", "EVGO", "BLNK"]),
-        "cybersecurity":        ("Cybersecurity",            ["cyber", "cybersecurity", "security", "hacking", "firewall", "zero trust"], ["CRWD", "PANW", "ZS", "FTNT", "NET", "OKTA", "S", "CYBR"]),
-        "semiconductors":       ("Semiconductors",           ["semiconductor", "chip", "chips", "gpu", "cpu", "wafer", "fab"], ["NVDA", "AMD", "INTC", "QCOM", "AVGO", "MU", "AMAT", "LRCX", "KLAC", "TXN"]),
-        "cloud_computing":      ("Cloud Computing",          ["cloud", "saas", "paas", "iaas", "aws", "azure"], ["AMZN", "MSFT", "GOOGL", "CRM", "NOW", "SNOW", "NET", "DDOG"]),
-        "biotech":              ("Biotechnology",            ["biotech", "biotechnology", "gene therapy", "mrna", "crispr", "genomics"], ["AMGN", "GILD", "BIIB", "MRNA", "REGN", "VRTX", "BNTX", "CRSP"]),
-        "renewable_energy":     ("Renewable Energy",         ["renewable", "solar", "wind", "clean energy", "green energy", "hydrogen"], ["NEE", "ENPH", "SEDG", "FSLR", "PLUG", "BE", "RUN", "CSIQ"]),
-        "space_aerospace":      ("Space & Aerospace",        ["space", "satellite", "rocket", "aerospace", "launch", "orbit"], ["BA", "LMT", "NOC", "RKLB", "ASTS", "LUNR", "SPCE"]),
-        "fintech":              ("Fintech & Payments",       ["fintech", "payments", "digital payments", "neobank", "bnpl"], ["SQ", "PYPL", "SOFI", "AFRM", "UPST", "NU", "HOOD"]),
-        "crypto_blockchain":    ("Crypto & Blockchain",      ["crypto", "bitcoin", "blockchain", "cryptocurrency", "btc", "mining", "web3"], ["COIN", "MSTR", "RIOT", "MARA", "HUT", "CLSK"]),
-        "defense":              ("Defense & Military",       ["defense", "military", "weapons", "pentagon", "nato", "drone"], ["LMT", "RTX", "NOC", "GD", "BA", "TDG", "HEI", "LDOS"]),
-        "nuclear_energy":       ("Nuclear Energy",           ["nuclear", "uranium", "smr", "small modular reactor", "fission"], ["CEG", "VST", "ETR", "CCJ", "UEC", "BWXT"]),
-        "streaming_media":      ("Streaming & Media",        ["streaming", "netflix", "video", "content", "media", "entertainment"], ["NFLX", "DIS", "WBD", "PARA", "AMZN", "SPOT"]),
-        "gaming":               ("Gaming & Esports",         ["gaming", "esports", "video games", "game", "roblox", "metaverse"], ["MSFT", "EA", "TTWO", "RBLX", "U"]),
-        "robotics_automation":  ("Robotics & Automation",    ["robotics", "robot", "automation", "autonomous", "self-driving"], ["ROK", "ISRG", "TER", "IRBT", "PATH"]),
-        "5g_telecom":           ("5G & Telecom",             ["5g", "telecom", "telecommunications", "wireless", "spectrum"], ["QCOM", "T", "VZ", "TMUS", "ERIC", "NOK", "AMT", "CCI"]),
-    }
 
     _INDUSTRY_SUGGESTIONS = [
         "Trending Industries", "AI Stocks", "Quantum Computing", "Cybersecurity",
@@ -9559,24 +9968,20 @@ class StockPredictorApp(tk.Tk):
 
         q = query.strip().lower()
         is_trending = not q or "trending" in q
-        # Translate slang/colloquial terms before searching
-        resolved = self._resolve_query(q) if not is_trending else q
-
-        themes = []  # list of {"name": str, "tickers": [{"ticker", "price", "change_pct"}]}
 
         if is_trending:
-            # Fetch ETF price performance for all sector ETFs concurrently
+            # Trending path: use sector ETFs ranked by today's performance
+            themes = []
             etf_symbols = [sym for _, sym in self._SECTOR_ETFS_FOR_TRENDING]
             with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                etf_prices = {sym: r for sym, r in zip(etf_symbols, ex.map(self._fetch_ticker_price, etf_symbols))}
+                etf_prices = {sym: r for sym, r in zip(
+                    etf_symbols, ex.map(self._fetch_ticker_price, etf_symbols))}
 
-            # Sort sectors by 1-day change descending
             sorted_sectors = sorted(
                 self._SECTOR_ETFS_FOR_TRENDING,
                 key=lambda x: -(etf_prices[x[1]].get("change_pct") or -999),
             )
 
-            # For each sector ETF get its top holdings concurrently
             def fetch_sector(item):
                 name, sym = item
                 holdings = self._get_etf_holdings(sym)
@@ -9585,53 +9990,29 @@ class StockPredictorApp(tk.Tk):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
                 sector_holdings = list(ex.map(fetch_sector, sorted_sectors))
 
-            # Fetch prices for all holding tickers
             all_tickers = list({t for _, _, h in sector_holdings for t in h})
+            price_map = {}
             if all_tickers:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(15, len(all_tickers))) as ex:
-                    price_map = {r["ticker"]: r for r in ex.map(self._fetch_ticker_price, all_tickers)}
-            else:
-                price_map = {}
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(15, len(all_tickers))) as ex:
+                    price_map = {r["ticker"]: r
+                                 for r in ex.map(self._fetch_ticker_price, all_tickers)}
 
             for name, sym, holdings in sector_holdings:
-                etf_info = etf_prices[sym]
-                chg = etf_info.get("change_pct")
+                chg = etf_prices[sym].get("change_pct")
                 chg_str = (f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%") if chg is not None else ""
-                display_name = f"{name}  ({sym} {chg_str})" if chg_str else f"{name}  ({sym})"
-                stocks = [price_map.get(t, {"ticker": t, "price": None, "change_pct": None}) for t in holdings]
-                themes.append({"name": display_name, "tickers": stocks})
+                label = f"{name}  ({sym} {chg_str})" if chg_str else f"{name}  ({sym})"
+                stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
+                          for t in holdings]
+                themes.append({"name": label, "stocks": stocks})
 
         else:
-            # Dynamic search: find ETFs for this query, extract their holdings
-            etfs = self._yf_search_etfs(resolved)
+            # Google-style multi-signal search
+            themes = google_style_stock_search(query)
 
-            if not etfs:
-                self.after(0, lambda: self._industry_show_no_results(query))
-                return
-
-            # Get holdings for each ETF concurrently
-            def fetch_etf_group(item):
-                sym, label = item
-                holdings = self._get_etf_holdings(sym)
-                # If it's an equity (not ETF), just return the single stock
-                if not holdings:
-                    holdings = [sym]
-                return label, holdings
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(etfs))) as ex:
-                etf_groups = list(ex.map(fetch_etf_group, etfs))
-
-            # Collect all unique stock tickers
-            all_tickers = list({t for _, holdings in etf_groups for t in holdings})
-            if all_tickers:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(15, len(all_tickers))) as ex:
-                    price_map = {r["ticker"]: r for r in ex.map(self._fetch_ticker_price, all_tickers)}
-            else:
-                price_map = {}
-
-            for label, holdings in etf_groups:
-                stocks = [price_map.get(t, {"ticker": t, "price": None, "change_pct": None}) for t in holdings]
-                themes.append({"name": label, "tickers": stocks})
+        if not themes:
+            self.after(0, lambda: self._industry_show_no_results(query))
+            return
 
         self.after(0, lambda: self._industry_show_results(themes, is_trending))
 
@@ -9647,7 +10028,7 @@ class StockPredictorApp(tk.Tk):
         label = (
             "Trending industries ranked by today's performance — click any stock to analyze."
             if is_trending
-            else f"{len(themes)} fund(s) found — showing top holdings."
+            else f"{len(themes)} industry group(s) found — click any stock to analyze."
         )
         self._industry_status_lbl.config(text=label, fg=DIM)
 
@@ -9657,7 +10038,7 @@ class StockPredictorApp(tk.Tk):
 
         for theme in themes:
             name = theme["name"]
-            stocks = theme["tickers"]
+            stocks = theme.get("stocks") or theme.get("tickers") or []
             if not stocks:
                 continue
 
