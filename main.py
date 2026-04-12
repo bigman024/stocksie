@@ -9983,8 +9983,8 @@ class StockPredictorApp(tk.Tk):
         tk.Label(row1, text="Provider:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
         self._ai_provider_var = tk.StringVar(value="openai")
         ttk.Combobox(row1, textvariable=self._ai_provider_var,
-                     values=["openai", "anthropic", "google", "openrouter"],
-                     state="readonly", width=12).pack(side="left", padx=(4, 16))
+                     values=["openai", "anthropic", "google", "openrouter (free)", "openrouter (paid)"],
+                     state="readonly", width=18).pack(side="left", padx=(4, 16))
 
         tk.Label(row1, text="Depth:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
         self._ai_thinking_var = tk.StringVar(value="quick")
@@ -10099,8 +10099,9 @@ class StockPredictorApp(tk.Tk):
         if self._ai_social_var.get(): analysts.append("social")
 
         # Resolve API key: inline field takes priority, then env var
-        _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
-        _env_var = _env_vars.get(provider, "")
+        _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY",
+                     "openrouter (free)": "OPENROUTER_API_KEY", "openrouter (paid)": "OPENROUTER_API_KEY"}
+        _env_var = _env_vars.get(provider, "OPENROUTER_API_KEY")
         inline_key = self._ai_apikey_var.get().strip()
         resolved_key = inline_key or os.environ.get(_env_var, "")
         if not resolved_key:
@@ -10126,9 +10127,13 @@ class StockPredictorApp(tk.Tk):
                 from llm_clients import create_llm_client, default_provider_from_env
                 from trading_agents import TradingAgentSystem
 
-                resolved = provider if provider else default_provider_from_env()
-                quick = create_llm_client(resolved, thinking="quick", api_key=resolved_key)
-                deep  = create_llm_client(resolved, thinking="deep" if thinking == "deep" else "quick", api_key=resolved_key)
+                # Map display names to provider + tier
+                _is_free = "(free)" in provider
+                resolved = provider.split(" (")[0] if "(" in provider else provider
+                resolved = resolved if resolved else default_provider_from_env()
+                tier_suffix = "_free" if _is_free else ""
+                quick = create_llm_client(resolved + tier_suffix, thinking="quick", api_key=resolved_key)
+                deep  = create_llm_client(resolved + tier_suffix, thinking="deep" if thinking == "deep" else "quick", api_key=resolved_key)
                 system = TradingAgentSystem(quick_llm=quick, deep_llm=deep)
 
                 fetcher = _get_data_fetcher()

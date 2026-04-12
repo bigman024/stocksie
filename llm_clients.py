@@ -161,20 +161,23 @@ _PROVIDER_MAP = {
     "anthropic": (AnthropicClient, "ANTHROPIC_API_KEY", "claude-sonnet-4-6"),
     "google": (GoogleClient, "GOOGLE_API_KEY", "gemini-2.5-flash"),
     "openrouter": (OpenRouterClient, "OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.6"),
+    "openrouter_free": (OpenRouterClient, "OPENROUTER_API_KEY", "google/gemma-4-31b-it:free"),
 }
 
 _QUICK_DEFAULTS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-haiku-4-5-20251001",
     "google": "gemini-2.5-flash",
-    "openrouter": "google/gemma-4-31b-it:free",
+    "openrouter": "anthropic/claude-haiku-4.5",
+    "openrouter_free": "google/gemma-4-31b-it:free",
 }
 
 _DEEP_DEFAULTS = {
     "openai": "gpt-4o",
     "anthropic": "claude-sonnet-4-6",
     "google": "gemini-2.5-pro",
-    "openrouter": "nvidia/nemotron-3-super-120b-a12b:free",
+    "openrouter": "anthropic/claude-sonnet-4.6",
+    "openrouter_free": "nvidia/nemotron-3-super-120b-a12b:free",
 }
 
 
@@ -190,7 +193,7 @@ def create_llm_client(
 
     Parameters
     ----------
-    provider : "openai" | "anthropic" | "google" | "openrouter"
+    provider : "openai" | "anthropic" | "google" | "openrouter" | "openrouter_free"
     model    : explicit model ID (overrides thinking tier)
     api_key  : explicit key (falls back to env var)
     thinking : "quick" (fast/cheap) or "deep" (more capable)
