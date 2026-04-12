@@ -6511,19 +6511,28 @@ def _bm25_score(q_tokens: list, doc_tokens: list, k1: float = 1.5, b: float = 0.
     return score
 
 
-def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
+def google_style_stock_search(query: str, max_stocks: int = 30) -> list:
     """
-    Multi-signal Google-like search over stocks, industries, and investments.
+    Internet-driven stock search engine.
 
-    Combines three ranking signals:
-      A. Curated themes  — hand-curated lists selected by business activity (not name)
-      B. yfinance taxonomy — structured sector/industry classification
-      C. Yahoo Finance search — semantic name/description search with peer expansion
+    Works like a search engine — no preset lists. Every result is discovered
+    live from the internet using four signals:
 
-    Each candidate stock receives a weighted relevance score from all applicable
-    signals. Results are grouped by industry category and ranked by score.
+      1. Yahoo Finance Search  — live query against Yahoo's search index
+      2. Industry peer crawl   — takes industries found in Signal 1, fetches ALL
+                                 top companies in those industries (like crawling
+                                 a category page)
+      3. Taxonomy scan         — scans all yfinance industry/sector names for
+                                 keyword overlap with the query
+      4. Market cap authority  — large-cap companies get an authority boost
+                                 (analogous to PageRank for the stock world)
 
-    Returns list of theme dicts compatible with both the desktop GUI and web API:
+    Query understanding layer:
+      - Slang/synonym expansion (_QUERY_EXPANSIONS): "weed" → "cannabis marijuana"
+      - BM25 text relevance scoring on company name + industry description
+      - Industry clustering: groups results by their actual yfinance industry
+
+    Returns list of theme dicts:
       [{"id", "name", "description", "week_change_pct", "stocks": [...]}]
     """
     import re
@@ -6538,25 +6547,25 @@ def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
     if not q_tokens:
         return []
 
-    # ── Query expansion: map slang/synonyms to canonical industry terms ───
+    # ── Step 1: Query understanding — expand slang/synonyms ──────────────
     expanded_words: set = set(q_words)
     for term, expansion in _QUERY_EXPANSIONS.items():
         term_tokens = set(re.findall(r"[a-z0-9]+", term))
         if term_tokens & q_words or term in q_norm:
             expanded_words.update(re.findall(r"[a-z0-9]+", expansion))
-    # If expansion added new words, rebuild q_words and q_tokens; also expand
-    # the raw query string used for Signal C (Yahoo semantic search)
     if expanded_words != q_words:
         q_words = expanded_words
         q_tokens = list(q_words - _SEARCH_NOISE)
-        expanded_query = query + " " + " ".join(expanded_words - set(re.findall(r"[a-z0-9]+", q_norm)))
+        search_query = query + " " + " ".join(
+            expanded_words - set(re.findall(r"[a-z0-9]+", q_norm)))
     else:
-        expanded_query = query
+        search_query = query
 
-    # pool: ticker -> {score, industry, sector, name}
+    # pool: ticker -> {score, industry, sector, name, mcap}
     pool: dict = {}
 
-    def _add(ticker: str, delta: float, industry: str = "", sector: str = "", name: str = ""):
+    def _add(ticker: str, delta: float, industry: str = "",
+             sector: str = "", name: str = "", mcap: float = 0.0):
         if not ticker or "." in ticker or len(ticker) > 6:
             return
         ticker = ticker.upper()
@@ -6564,23 +6573,98 @@ def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
             pool[ticker]["score"] += delta
             if not pool[ticker]["name"] and name:
                 pool[ticker]["name"] = name
+            if not pool[ticker]["mcap"] and mcap:
+                pool[ticker]["mcap"] = mcap
         else:
-            pool[ticker] = {"score": delta, "industry": industry, "sector": sector,
-                            "name": name or ticker}
+            pool[ticker] = {"score": delta, "industry": industry,
+                            "sector": sector, "name": name or ticker,
+                            "mcap": mcap}
 
-    # ── Signal A: Curated themes ──────────────────────────────────────────
-    matched_theme_ids: list = []
-    for tid, theme in _SEARCH_THEMES.items():
-        kw_words = set(" ".join(theme["keywords"]).split())
-        name_words = set(theme["name"].lower().split())
-        if q_words & (kw_words | name_words):
-            matched_theme_ids.append(tid)
-            for i, ticker in enumerate(theme["tickers"]):
-                # Inverse-rank scoring: first ticker gets highest score
-                _add(ticker, 10.0 / (1.0 + i * 0.35), theme["name"], "", ticker)
+    us_exchanges = {"NMS", "NYQ", "NGM", "NCM", "PCX", "ASE",
+                    "NAS", "NASDAQ", "NYSE", "ARCA",
+                    "OQX", "PNK", "OTC", "OTCBB", "OTCMKTS"}
 
-    # ── Signal B: yfinance industry taxonomy ─────────────────────────────
-    taxonomy_hits: list = []   # [(key, display_name, sector_name)]
+    # ── Signal 1: Yahoo Finance live search ───────────────────────────────
+    # This is the primary internet search — hits Yahoo's actual search index.
+    # We run multiple searches (original query + each key expanded term) and
+    # merge results, because Yahoo search works better with focused terms.
+    industries_found: dict = {}   # industry_disp -> sector_disp
+
+    # Build the set of search queries to run
+    search_variants: list = [query]  # always include original
+    if search_query != query:
+        # Add each meaningful expanded word as its own search variant
+        orig_words = set(re.findall(r"[a-z0-9]+", q_norm))
+        new_words = [w for w in q_words - orig_words if len(w) > 3]
+        search_variants += new_words[:3]  # cap at 3 extra searches
+
+    def _run_search(sq: str):
+        try:
+            return yf.Search(sq, max_results=15, news_count=0).quotes
+        except Exception:
+            return []
+
+    all_quotes: list = []
+    seen_symbols: set = set()
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(search_variants)) as ex:
+        for quotes in ex.map(_run_search, search_variants):
+            for r in quotes:
+                sym = r.get("symbol", "")
+                if sym and sym not in seen_symbols:
+                    seen_symbols.add(sym)
+                    all_quotes.append(r)
+
+    equities = [
+        r for r in all_quotes
+        if r.get("quoteType") == "EQUITY"
+        and r.get("exchange", "") in us_exchanges
+        and "." not in r.get("symbol", ".")
+    ]
+    for i, r in enumerate(equities[:20]):
+        ticker = r["symbol"]
+        industry = r.get("industryDisp") or r.get("industry", "")
+        sector = r.get("sectorDisp") or r.get("sector", "")
+        name = r.get("longname") or r.get("shortname") or ticker
+
+        # BM25 relevance: how well does this company's text match the query
+        doc_tokens = re.findall(r"[a-z0-9]+",
+                                f"{name} {industry} {sector}".lower())
+        text_bonus = min(_bm25_score(q_tokens, doc_tokens) * 0.8, 4.0)
+
+        # Position score: first result gets highest base (like search ranking)
+        base = 10.0 / (1.0 + i * 0.4)
+        _add(ticker, base + text_bonus, industry, sector, name)
+
+        if industry:
+            industries_found[industry] = sector
+
+    # ── Signal 2: Industry peer crawl ─────────────────────────────────────
+    # For each industry discovered in Signal 1, fetch ALL top companies.
+    # This is the "crawl the category" step — like Google indexing a whole site.
+    if industries_found:
+        def _crawl_industry(item):
+            ind_name, sector = item
+            try:
+                df = yf.Industry(_search_yf_key(ind_name)).top_companies
+                if df is not None and not df.empty:
+                    return [(str(t), ind_name, sector) for t in df.index[:15]]
+            except Exception:
+                pass
+            return []
+
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(6, len(industries_found))) as ex:
+            for group in ex.map(_crawl_industry, list(industries_found.items())):
+                for i, (ticker, ind, sec) in enumerate(group):
+                    # Peer score: lower than direct hit but adds weight for being
+                    # in the right industry bucket
+                    _add(ticker, 7.0 / (1.0 + i * 0.4), ind, sec)
+
+    # ── Signal 3: Taxonomy keyword scan ───────────────────────────────────
+    # Scan the full yfinance sector/industry taxonomy for keyword matches.
+    # Catches cases where Signal 1 misses an industry (e.g. niche queries).
+    taxonomy_hits: list = []
     try:
         from yfinance.const import SECTOR_INDUSTY_MAPPING
         for sector_name, industries in SECTOR_INDUSTY_MAPPING.items():
@@ -6588,10 +6672,11 @@ def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
             for ind_name in industries:
                 ind_words = set(re.findall(r"[a-z]+", ind_name.lower()))
                 if q_words & (ind_words | sec_words):
-                    taxonomy_hits.append((_search_yf_key(ind_name), ind_name, sector_name))
+                    taxonomy_hits.append((_search_yf_key(ind_name),
+                                          ind_name, sector_name))
 
         if taxonomy_hits:
-            def _fetch_ind(item):
+            def _fetch_taxonomy(item):
                 key, ind_name, sector = item
                 try:
                     df = yf.Industry(key).top_companies
@@ -6603,67 +6688,41 @@ def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
 
             with concurrent.futures.ThreadPoolExecutor(
                     max_workers=min(4, len(taxonomy_hits))) as ex:
-                for group in ex.map(_fetch_ind, taxonomy_hits):
+                for group in ex.map(_fetch_taxonomy, taxonomy_hits):
                     for i, (ticker, ind, sec) in enumerate(group):
-                        _add(ticker, 8.0 / (1.0 + i * 0.35), ind, sec)
-    except Exception:
-        pass
-
-    # ── Signal C: Yahoo Finance semantic search + peer expansion ─────────
-    yf_industries_to_expand: set = set()
-    try:
-        us_exchanges = {"NMS", "NYQ", "NGM", "NCM", "PCX", "ASE",
-                        "NAS", "NASDAQ", "NYSE", "ARCA"}
-        raw_hits = yf.Search(expanded_query, max_results=15).quotes
-        equities = [
-            r for r in raw_hits
-            if r.get("quoteType") == "EQUITY"
-            and r.get("exchange", "") in us_exchanges
-            and "." not in r.get("symbol", ".")
-        ]
-        for i, r in enumerate(equities[:10]):
-            ticker = r["symbol"]
-            industry = r.get("industryDisp") or r.get("industry", "")
-            sector = r.get("sectorDisp") or r.get("sector", "")
-            name = r.get("longname") or r.get("shortname") or ticker
-
-            # BM25 text-relevance bonus on company name + industry
-            doc_tokens = re.findall(r"[a-z0-9]+", f"{name} {industry} {sector}".lower())
-            text_bonus = min(_bm25_score(q_tokens, doc_tokens) * 0.8, 4.0)
-
-            base = 6.0 / (1.0 + i * 0.4)
-            _add(ticker, base + text_bonus, industry, sector, name)
-
-            if industry:
-                yf_industries_to_expand.add((industry, sector))
-
-        # Expand to full peer sets for matched industries (only when no curated theme)
-        if yf_industries_to_expand and not matched_theme_ids:
-            def _expand(item):
-                ind_name, sector = item
-                try:
-                    df = yf.Industry(_search_yf_key(ind_name)).top_companies
-                    if df is not None and not df.empty:
-                        return [(str(t), ind_name, sector) for t in df.index[:10]]
-                except Exception:
-                    pass
-                return []
-
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(4, len(yf_industries_to_expand))) as ex:
-                for group in ex.map(_expand, list(yf_industries_to_expand)):
-                    for i, (ticker, ind, sec) in enumerate(group):
-                        _add(ticker, 4.0 / (1.0 + i * 0.4), ind, sec)
+                        _add(ticker, 6.0 / (1.0 + i * 0.4), ind, sec)
     except Exception:
         pass
 
     if not pool:
         return []
 
-    # ── Rank pool by aggregate score ──────────────────────────────────────
+    # ── Signal 4: Market cap authority boost ──────────────────────────────
+    # Larger, more established companies get a small authority score.
+    # Analogous to PageRank — prominence in the market = relevance signal.
+    top_candidates = sorted(pool, key=lambda t: -pool[t]["score"])[:40]
+
+    def _fetch_mcap(ticker: str):
+        try:
+            info = yf.Ticker(ticker).fast_info
+            mc = getattr(info, "market_cap", None) or 0
+            return ticker, float(mc)
+        except Exception:
+            return ticker, 0.0
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(10, len(top_candidates))) as ex:
+        for ticker, mc in ex.map(_fetch_mcap, top_candidates):
+            if mc > 0 and ticker in pool:
+                # Log-scale authority: $1T gets +3.0, $1B gets +1.0, $100M gets +0.5
+                import math
+                authority = min(math.log10(mc / 1e8) * 0.75, 3.0) if mc > 1e8 else 0
+                pool[ticker]["score"] += authority
+                pool[ticker]["mcap"] = mc
+
+    # ── Rank and fetch live prices ─────────────────────────────────────────
     ranked = sorted(pool, key=lambda t: -pool[t]["score"])[:max_stocks]
 
-    # ── Fetch live prices concurrently ─────────────────────────────────────
     def _fetch_price(ticker: str) -> dict:
         meta = pool.get(ticker, {})
         fallback = {"ticker": ticker, "name": meta.get("name", ticker),
@@ -6678,79 +6737,71 @@ def google_style_stock_search(query: str, max_stocks: int = 25) -> list:
                 prev = float(hist["Close"].iloc[-2])
                 if prev > 0:
                     change_pct = round((price - prev) / prev * 100, 2)
-            # Use name from Yahoo search when available; fall back to ticker
-            name = meta.get("name") or ticker
-            return {"ticker": ticker, "name": name, "price": price, "change_pct": change_pct}
+            return {"ticker": ticker, "name": meta.get("name") or ticker,
+                    "price": price, "change_pct": change_pct}
         except Exception:
             return fallback
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(15, len(ranked))) as ex:
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(15, len(ranked))) as ex:
         stock_list = list(ex.map(_fetch_price, ranked))
     price_map = {s["ticker"]: s for s in stock_list}
 
-    # ── Build result groups ────────────────────────────────────────────────
+    # ── Cluster results by industry ────────────────────────────────────────
+    # Group discovered companies by their actual yfinance industry — so results
+    # are organized like a search engine's topic clusters, not a flat list.
+    industry_buckets: dict = {}   # industry_name -> [ticker, ...]
+    ungrouped: list = []
+    for ticker in ranked:
+        ind = pool[ticker].get("industry", "")
+        if ind:
+            industry_buckets.setdefault(ind, []).append(ticker)
+        else:
+            ungrouped.append(ticker)
+
+    # Sort buckets by total score of their members
+    def _bucket_score(ind_name):
+        return sum(pool[t]["score"] for t in industry_buckets[ind_name])
+
+    sorted_buckets = sorted(industry_buckets, key=_bucket_score, reverse=True)
+
     groups: list = []
+    seen_tickers: set = set()
 
-    if matched_theme_ids:
-        # One group per matched curated theme
-        for tid in matched_theme_ids:
-            theme = _SEARCH_THEMES[tid]
-            # Theme tickers first, then any high-score extras not already in the theme
-            extras = [t for t in ranked
-                      if t not in theme["tickers"] and pool[t]["score"] >= 5.0][:5]
-            all_tickers = theme["tickers"] + extras
-            stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
-                      for t in all_tickers]
-            # Proxy change: first stock with a price
-            proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
-            groups.append({
-                "id": tid,
-                "name": theme["name"],
-                "description": theme["description"],
-                "week_change_pct": proxy_change,
-                "stocks": stocks,
-            })
-
-    elif taxonomy_hits:
-        # Group by yfinance industry, up to 3 groups
-        seen: set = set()
-        for _key, ind_name, sec_name in taxonomy_hits[:3]:
-            group_tickers = [t for t in ranked if pool[t].get("industry") == ind_name][:15]
-            if group_tickers:
-                stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
-                          for t in group_tickers]
-                proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
-                groups.append({
-                    "id": f"tax_{_search_yf_key(ind_name)}",
-                    "name": ind_name,
-                    "description": f"{ind_name} — {sec_name} sector.",
-                    "week_change_pct": proxy_change,
-                    "stocks": stocks,
-                })
-                seen.update(group_tickers)
-        # Remaining high-score tickers not in any group
-        rest = [t for t in ranked if t not in seen][:15]
-        if rest:
-            stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
-                      for t in rest]
-            proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
-            groups.append({
-                "id": "related",
-                "name": f"Related: {query.title()}",
-                "description": "",
-                "week_change_pct": proxy_change,
-                "stocks": stocks,
-            })
-
-    else:
-        # Single relevance-ranked group (pure semantic / no taxonomy match)
-        stocks = [price_map.get(t, {"ticker": t, "name": t, "price": None, "change_pct": None})
-                  for t in ranked]
-        proxy_change = next((s["change_pct"] for s in stocks if s.get("change_pct") is not None), None)
+    for ind_name in sorted_buckets[:5]:
+        tickers = [t for t in industry_buckets[ind_name]
+                   if t not in seen_tickers][:15]
+        if not tickers:
+            continue
+        sector = pool[tickers[0]].get("sector", "")
+        stocks = [price_map.get(t, {"ticker": t, "name": t,
+                                    "price": None, "change_pct": None})
+                  for t in tickers]
+        proxy_change = next(
+            (s["change_pct"] for s in stocks if s.get("change_pct") is not None),
+            None)
         groups.append({
-            "id": "results",
-            "name": query.title(),
-            "description": f"Companies related to '{query}', ranked by relevance.",
+            "id": f"ind_{_search_yf_key(ind_name)}",
+            "name": ind_name,
+            "description": f"{ind_name} — {sector} sector." if sector else ind_name,
+            "week_change_pct": proxy_change,
+            "stocks": stocks,
+        })
+        seen_tickers.update(tickers)
+
+    # Any remaining top-ranked tickers not captured by a bucket
+    rest = [t for t in ranked if t not in seen_tickers][:15]
+    if rest:
+        stocks = [price_map.get(t, {"ticker": t, "name": t,
+                                    "price": None, "change_pct": None})
+                  for t in rest]
+        proxy_change = next(
+            (s["change_pct"] for s in stocks if s.get("change_pct") is not None),
+            None)
+        groups.append({
+            "id": "related",
+            "name": f"Related: {query.title()}",
+            "description": f"Additional companies related to '{query}'.",
             "week_change_pct": proxy_change,
             "stocks": stocks,
         })
