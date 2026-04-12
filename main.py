@@ -7674,6 +7674,24 @@ class StockPredictorApp(tk.Tk):
         )
         self._company_overview_action_label.pack(anchor="w", pady=(12, 0))
 
+        # ── Related Companies & Business Partners ─────────────────────────
+        _, rel_card = _make_card(
+            f, title="Related Companies & Business Partners",
+            border_color="#0f766e", padx=16, pady=12,
+            margin_x=16, margin_y=(2, 4))
+        tk.Label(
+            rel_card,
+            text="Companies this stock sells to (SELLS TO), buys from (BUYS FROM), competes with (COMPETITOR), and is related to (RELATED). Source: SEC 10-K filings + Yahoo Finance.",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=920, justify="left",
+        ).pack(anchor="w", pady=(0, 6))
+        self._rel_frame = tk.Frame(rel_card, bg=BG_CARD)
+        self._rel_frame.pack(fill="both", expand=True)
+        tk.Label(
+            self._rel_frame,
+            text="Run Search & Analyze to load related companies.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM,
+        ).pack(anchor="w")
+
         # ── Prediction Summary (insiders + outsiders + buy/sell/hold/short context) ──
         _, pred_sum_card = _make_card(
             f, title="Prediction Summary",
@@ -12686,6 +12704,63 @@ class StockPredictorApp(tk.Tk):
             )
             self._last_niche_summary_text = ns_body
             _set_readonly_scrolledtext(self._niche_summary_text, ns_body)
+
+        # ── Related Companies & Business Partners ────────────────────────
+        if getattr(self, "_rel_frame", None):
+            for w in self._rel_frame.winfo_children():
+                w.destroy()
+            tk.Label(self._rel_frame, text="Loading related companies…",
+                     font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+            def _load_relationships(t=ticker, frame=self._rel_frame):
+                try:
+                    import requests as _req
+                    resp = _req.get(f"http://localhost:8000/api/relationships/{t}", timeout=30)
+                    rel = resp.json() if resp.ok else {}
+                except Exception:
+                    rel = {}
+                def _render():
+                    if not frame.winfo_exists():
+                        return
+                    for w in frame.winfo_children():
+                        w.destroy()
+                    sections = [
+                        ("SELLS TO",   rel.get("suppliers") or [], "#14532d", "#4ade80"),
+                        ("BUYS FROM",  rel.get("customers") or [], "#1e3a5f", "#60a5fa"),
+                        ("COMPETITOR", rel.get("peers")     or [], "#3f3f46", "#a1a1aa"),
+                        ("RELATED",    rel.get("partners")  or [], "#3b0764", "#c084fc"),
+                    ]
+                    any_data = False
+                    for badge, items, bg_badge, fg_badge in sections:
+                        if not items:
+                            continue
+                        any_data = True
+                        hdr = tk.Frame(frame, bg=BG_CARD)
+                        hdr.pack(fill="x", pady=(6, 2))
+                        tk.Label(hdr, text=f" {badge} ", font=("Segoe UI", 8, "bold"),
+                                 bg=bg_badge, fg=fg_badge).pack(side="left")
+                        for s in items:
+                            row = tk.Frame(frame, bg=BG_SECTION)
+                            row.pack(fill="x", padx=4, pady=1)
+                            chg = s.get("change_pct")
+                            chg_str = (f"  {chg:+.2f}%" if chg is not None else "")
+                            chg_color = GREEN_C if (chg or 0) >= 0 else RED_C
+                            price_str = (f"${s['price']:.2f}" if s.get("price") is not None else "—")
+                            tk.Label(row, text=s.get("ticker", ""), width=7,
+                                     font=("Segoe UI", 9, "bold"), bg=BG_SECTION, fg=ACCENT,
+                                     anchor="w").pack(side="left")
+                            tk.Label(row, text=(s.get("name") or s.get("ticker", ""))[:35],
+                                     font=FONT_SM, bg=BG_SECTION, fg=FG,
+                                     anchor="w").pack(side="left", expand=True, fill="x")
+                            tk.Label(row, text=price_str, font=FONT_SM,
+                                     bg=BG_SECTION, fg=FG).pack(side="left", padx=(4, 0))
+                            tk.Label(row, text=chg_str, font=FONT_SM,
+                                     bg=BG_SECTION, fg=chg_color).pack(side="left", padx=(2, 6))
+                    if not any_data:
+                        tk.Label(frame, text="No relationship data found.",
+                                 font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+                frame.after(0, _render)
+            import threading as _threading
+            _threading.Thread(target=_load_relationships, daemon=True).start()
 
         # ── Quantitative Analyst (unified synthesis; educational only) ───
         if getattr(self, "_qa_headline", None):
