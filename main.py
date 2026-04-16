@@ -3823,6 +3823,79 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         return None
 
 
+
+# -- Top Movers: fetch biggest % gainers/losers for today -----------------------
+_MOVERS_SP500 = [
+    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B", "JPM", "UNH",
+    "XOM", "V", "LLY", "AVGO", "JNJ", "MA", "PG", "HD", "MRK", "COST",
+    "ABBV", "CVX", "CRM", "BAC", "NFLX", "AMD", "PEP", "KO", "TMO", "WMT",
+    "DIS", "ADBE", "CSCO", "ACN", "MCD", "ABT", "DHR", "LIN", "INTC", "NEE",
+    "WFC", "TXN", "PM", "QCOM", "UNP", "IBM", "CAT", "GE", "RTX", "GS",
+]
+
+
+def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
+    """Fetch today's top gainers and losers via yfinance batch download.
+
+    Returns (gainers, losers, error_str). Each list contains dicts:
+      {ticker, company, price, chg_pct, volume}
+    """
+    try:
+        import yfinance as yf
+        import json as _json
+        import os as _os
+
+        if universe == "Watchlist":
+            wl_path = _os.path.join(_os.path.dirname(__file__), "watchlist.json")
+            try:
+                with open(wl_path) as fh:
+                    data = _json.load(fh)
+                tickers = [item["ticker"] for item in data.get("items", []) if item.get("ticker")]
+            except Exception:
+                tickers = list(_MOVERS_SP500)
+        else:
+            tickers = list(_MOVERS_SP500)
+
+        if not tickers:
+            return [], [], "No tickers in universe"
+
+        raw = yf.download(
+            tickers, period="2d", interval="1d",
+            group_by="ticker", auto_adjust=True, progress=False, threads=True,
+        )
+
+        results = []
+        multi = hasattr(raw.columns, "levels")
+        for t in tickers:
+            try:
+                df = raw[t].dropna(how="all") if multi else raw.dropna(how="all")
+                if len(df) < 2:
+                    continue
+                prev_close = float(df["Close"].iloc[-2])
+                last_close = float(df["Close"].iloc[-1])
+                if prev_close == 0:
+                    continue
+                chg_pct = (last_close / prev_close - 1) * 100
+                volume = int(df["Volume"].iloc[-1]) if "Volume" in df.columns else 0
+                results.append({
+                    "ticker": t,
+                    "company": "",
+                    "price": last_close,
+                    "chg_pct": chg_pct,
+                    "volume": volume,
+                })
+            except Exception:
+                continue
+
+        results.sort(key=lambda x: x["chg_pct"], reverse=True)
+        gainers = results[:top_n]
+        losers = list(reversed(results[-top_n:]))
+        return gainers, losers, None
+
+    except Exception as exc:
+        return [], [], str(exc)
+
+
 # Screener: auto “top picks” row (subset of index universe — full scan would be too slow)
 LAUNCH_REC_POOL_SIZE = 40
 LAUNCH_REC_TOP_N = 20
@@ -7630,16 +7703,19 @@ class StockPredictorApp(tk.Tk):
 
         self._tab_dash = tk.Frame(self._nb, bg=BG)
         self._tab_screener = tk.Frame(self._nb, bg=BG)
+        self._tab_movers = tk.Frame(self._nb, bg=BG)
         self._tab_industry = tk.Frame(self._nb, bg=BG)
         self._tab_ai = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
+        self._nb.add(self._tab_movers, text="  Movers  ")
         self._nb.add(self._tab_industry, text="  Industry Search  ")
         self._nb.add(self._tab_ai, text="  AI Analyst  ")
 
         self._build_screener()
         self._build_market_sectors()  # inits index vars only (Market tab removed)
         self._build_dashboard()
+        self._build_movers()
         self._build_industry_search()
         self._build_ai_analyst()
         # Insider report + detailed valuation live on Overview (scroll below summary).
@@ -10271,6 +10347,174 @@ class StockPredictorApp(tk.Tk):
                     self._ai_status_lbl.configure(text=f"Kronos error: {exc}", fg=RED_C)
                     self._kronos_btn.configure(state="normal", text="◈  Kronos Forecast")
                 self.after(0, _err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # -- Movers tab -----------------------------------------------------------
+    def _build_movers(self):
+        """Build the dedicated Top Movers tab."""
+        self._movers_last_refresh = 0.0
+        f = self._tab_movers
+
+        hdr = tk.Frame(f, bg=BG)
+        hdr.pack(fill="x", padx=16, pady=(14, 0))
+        tk.Label(hdr, text="Top Movers", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+
+        ctrl = tk.Frame(f, bg=BG_CARD, pady=8)
+        ctrl.pack(fill="x", padx=16, pady=(8, 4))
+        tk.Label(ctrl, text="Universe:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(10, 4))
+        self._movers_universe_var = tk.StringVar(value="S&P 500 Large Cap")
+        ttk.Combobox(
+            ctrl, textvariable=self._movers_universe_var,
+            values=["S&P 500 Large Cap", "Watchlist"],
+            state="readonly", width=20, font=FONT_SM,
+        ).pack(side="left", padx=(0, 12))
+        tk.Label(ctrl, text="Show top:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        self._movers_top_n_var = tk.StringVar(value="10")
+        ttk.Combobox(
+            ctrl, textvariable=self._movers_top_n_var,
+            values=["5", "10", "15", "20"],
+            state="readonly", width=5, font=FONT_SM,
+        ).pack(side="left", padx=(0, 12))
+        self._movers_refresh_btn = tk.Button(
+            ctrl, text="Refresh", font=("Segoe UI", 10, "bold"),
+            bg=ACCENT, fg="#000", activebackground="#00b894",
+            relief="flat", padx=12, pady=3, cursor="hand2",
+            command=self._refresh_movers,
+        )
+        self._movers_refresh_btn.pack(side="left", padx=(0, 12))
+        self._movers_status_lbl = tk.Label(
+            ctrl, text="Click Refresh to load today's movers",
+            font=FONT_SM, bg=BG_CARD, fg=DIM,
+        )
+        self._movers_status_lbl.pack(side="left", padx=(4, 0))
+
+        tables = tk.Frame(f, bg=BG)
+        tables.pack(fill="both", expand=True, padx=16, pady=(8, 16))
+        tables.columnconfigure(0, weight=1)
+        tables.columnconfigure(1, weight=1)
+
+        cols = ("ticker", "company", "price", "chg_pct", "volume")
+        col_labels = {
+            "ticker": "Ticker", "company": "Company",
+            "price": "Price", "chg_pct": "% Change", "volume": "Volume",
+        }
+        col_widths = {"ticker": 70, "company": 160, "price": 80, "chg_pct": 80, "volume": 90}
+
+        style = ttk.Style()
+        style.configure("Movers.Treeview",
+                         background=BG_CARD, foreground=FG,
+                         fieldbackground=BG_CARD, rowheight=26, font=FONT_SM)
+        style.configure("Movers.Treeview.Heading",
+                         background=BG_SECTION, foreground=ACCENT,
+                         font=("Segoe UI", 9, "bold"), relief="flat")
+        style.map("Movers.Treeview", background=[("selected", BG_CARD_ALT)])
+
+        def _make_table(parent, title, title_color, col):
+            frame = tk.Frame(parent, bg=BG)
+            frame.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0))
+            tk.Label(frame, text=title, font=FONT_H3, bg=BG, fg=title_color).pack(anchor="w", pady=(0, 6))
+            tv = ttk.Treeview(frame, columns=cols, show="headings",
+                               style="Movers.Treeview", selectmode="browse")
+            for c in cols:
+                tv.heading(c, text=col_labels[c])
+                anchor = "w" if c == "company" else "center"
+                tv.column(c, width=col_widths[c], anchor=anchor, stretch=(c == "company"))
+            sb = ttk.Scrollbar(frame, orient="vertical", command=tv.yview)
+            tv.configure(yscrollcommand=sb.set)
+            tv.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            return tv
+
+        self._movers_gainers_tv = _make_table(tables, "Top Gainers", GREEN_C, 0)
+        self._movers_losers_tv  = _make_table(tables, "Top Losers",  RED_C,   1)
+        self._movers_gainers_tv.tag_configure("gainer", foreground=GREEN_C)
+        self._movers_losers_tv.tag_configure("loser",   foreground=RED_C)
+
+        def _on_row_click(tv):
+            def _handler(event):
+                sel = tv.selection()
+                if not sel:
+                    return
+                ticker = tv.set(sel[0], "ticker")
+                if ticker and hasattr(self, "_ticker_var"):
+                    self._ticker_var.set(ticker)
+                    self._nb.select(self._tab_dash)
+            return _handler
+
+        self._movers_gainers_tv.bind("<<TreeviewSelect>>", _on_row_click(self._movers_gainers_tv))
+        self._movers_losers_tv.bind( "<<TreeviewSelect>>", _on_row_click(self._movers_losers_tv))
+        self._nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def _on_tab_changed(self, event=None):
+        import time
+        try:
+            if str(self._nb.select()) == str(self._tab_movers):
+                if time.time() - self._movers_last_refresh > 300:
+                    self._refresh_movers()
+        except Exception:
+            pass
+
+    def _refresh_movers(self):
+        import time
+        self._movers_refresh_btn.configure(state="disabled", text="Loading...")
+        self._movers_status_lbl.configure(text="Fetching prices...", fg=DIM)
+        universe = self._movers_universe_var.get()
+        top_n = int(self._movers_top_n_var.get())
+
+        def _worker():
+            gainers, losers, err = _fetch_movers(universe, top_n)
+
+            def _update():
+                self._movers_refresh_btn.configure(state="normal", text="Refresh")
+                if err:
+                    self._movers_status_lbl.configure(text="Error: " + err, fg=RED_C)
+                    return
+                ts = time.strftime("%H:%M:%S")
+                count = len(gainers) + len(losers)
+                self._movers_status_lbl.configure(
+                    text="Last updated: " + ts + "  (" + str(count) + " stocks)", fg=DIM
+                )
+                self._movers_last_refresh = time.time()
+
+                def _fmt_pct(v):
+                    try:
+                        return "{:+.2f}%".format(float(v))
+                    except (TypeError, ValueError):
+                        return "n/a"
+
+                def _fmt_price(v):
+                    try:
+                        return "${:.2f}".format(float(v))
+                    except (TypeError, ValueError):
+                        return "n/a"
+
+                def _fmt_vol(v):
+                    try:
+                        n = int(v)
+                        if n >= 1_000_000:
+                            return "{:.1f}M".format(n / 1_000_000)
+                        if n >= 1_000:
+                            return "{:.0f}K".format(n / 1_000)
+                        return str(n)
+                    except (TypeError, ValueError):
+                        return "n/a"
+
+                for tv, rows, tag in (
+                    (self._movers_gainers_tv, gainers, "gainer"),
+                    (self._movers_losers_tv, losers, "loser"),
+                ):
+                    tv.delete(*tv.get_children())
+                    for r in rows:
+                        tv.insert("", "end", tags=(tag,), values=(
+                            r["ticker"],
+                            r.get("company", ""),
+                            _fmt_price(r.get("price")),
+                            _fmt_pct(r.get("chg_pct")),
+                            _fmt_vol(r.get("volume")),
+                        ))
+
+            self.after(0, _update)
 
         threading.Thread(target=_worker, daemon=True).start()
 
