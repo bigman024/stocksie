@@ -3835,35 +3835,70 @@ _MOVERS_SP500 = [
 
 
 def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
-    """Fetch today's top gainers and losers via yfinance batch download.
+    """Fetch today's top gainers and losers.
 
-    Returns (gainers, losers, error_str). Each list contains dicts:
-      {ticker, company, price, chg_pct, volume}
+    Uses Yahoo Finance quote API (single HTTP request, ~1s) with yfinance
+    download as fallback. Returns (gainers, losers, error_str).
     """
+    import json as _json
+    import os as _os
+
+    if universe == "Watchlist":
+        wl_path = _os.path.join(_os.path.dirname(__file__), "watchlist.json")
+        try:
+            with open(wl_path) as fh:
+                data = _json.load(fh)
+            tickers = [item["ticker"] for item in data.get("items", []) if item.get("ticker")]
+        except Exception:
+            tickers = list(_MOVERS_SP500)
+    else:
+        tickers = list(_MOVERS_SP500)
+
+    if not tickers:
+        return [], [], "No tickers in universe"
+
+    # Fast path: single Yahoo Finance quote API request
+    try:
+        import requests
+        url = "https://query1.finance.yahoo.com/v7/finance/quote"
+        params = {
+            "symbols": ",".join(tickers),
+            "fields": "symbol,shortName,regularMarketPrice,regularMarketPreviousClose,regularMarketVolume",
+        }
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        resp = requests.get(url, params=params, headers=headers, timeout=10)
+        resp.raise_for_status()
+        quotes = resp.json()["quoteResponse"]["result"]
+        results = []
+        for q in quotes:
+            try:
+                price = float(q["regularMarketPrice"])
+                prev = float(q["regularMarketPreviousClose"])
+                if prev == 0:
+                    continue
+                chg_pct = (price / prev - 1) * 100
+                results.append({
+                    "ticker": q.get("symbol", ""),
+                    "company": q.get("shortName", ""),
+                    "price": price,
+                    "chg_pct": chg_pct,
+                    "volume": int(q.get("regularMarketVolume", 0)),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        if results:
+            results.sort(key=lambda x: x["chg_pct"], reverse=True)
+            return results[:top_n], list(reversed(results[-top_n:])), None
+    except Exception:
+        pass  # fall through to yfinance fallback
+
+    # Fallback: yfinance download
     try:
         import yfinance as yf
-        import json as _json
-        import os as _os
-
-        if universe == "Watchlist":
-            wl_path = _os.path.join(_os.path.dirname(__file__), "watchlist.json")
-            try:
-                with open(wl_path) as fh:
-                    data = _json.load(fh)
-                tickers = [item["ticker"] for item in data.get("items", []) if item.get("ticker")]
-            except Exception:
-                tickers = list(_MOVERS_SP500)
-        else:
-            tickers = list(_MOVERS_SP500)
-
-        if not tickers:
-            return [], [], "No tickers in universe"
-
         raw = yf.download(
             tickers, period="2d", interval="1d",
             group_by="ticker", auto_adjust=True, progress=False, threads=True,
         )
-
         results = []
         multi = hasattr(raw.columns, "levels")
         for t in tickers:
@@ -3878,20 +3913,13 @@ def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
                 chg_pct = (last_close / prev_close - 1) * 100
                 volume = int(df["Volume"].iloc[-1]) if "Volume" in df.columns else 0
                 results.append({
-                    "ticker": t,
-                    "company": "",
-                    "price": last_close,
-                    "chg_pct": chg_pct,
-                    "volume": volume,
+                    "ticker": t, "company": "",
+                    "price": last_close, "chg_pct": chg_pct, "volume": volume,
                 })
             except Exception:
                 continue
-
         results.sort(key=lambda x: x["chg_pct"], reverse=True)
-        gainers = results[:top_n]
-        losers = list(reversed(results[-top_n:]))
-        return gainers, losers, None
-
+        return results[:top_n], list(reversed(results[-top_n:])), None
     except Exception as exc:
         return [], [], str(exc)
 
