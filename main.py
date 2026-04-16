@@ -3833,8 +3833,20 @@ _MOVERS_SP500 = [
     "WFC", "TXN", "PM", "QCOM", "UNP", "IBM", "CAT", "GE", "RTX", "GS",
 ]
 
+# Smaller / lower-priced stocks popular for big intraday moves
+_MOVERS_EXTENDED = [
+    "F", "AAL", "CCL", "SNAP", "SOFI", "RIVN", "LCID", "PLTR", "NIO", "XPEV",
+    "SIRI", "NOK", "BB", "PLUG", "FCEL", "VALE", "GOLD", "CLF", "X", "MT",
+    "MARA", "RIOT", "CLSK", "HUT", "BITF", "CIFR", "CORZ", "IREN", "BTDR", "WULF",
+    "AMC", "GME", "BBBY", "SPCE", "NKLA", "WKHS", "RIDE", "GOEV", "IDEX", "ILUS",
+    "DKNG", "PENN", "CZAR", "CHPT", "BLNK", "EVGO", "NEVI", "PTRA", "HYLN", "DFLI",
+    "PINS", "RDDT", "HOOD", "OPEN", "OPENDOOR", "UWMC", "RKT", "CLOV", "WISH", "SKLZ",
+    "SWN", "RIG", "TELL", "NOG", "CRK", "AR", "SD", "OAS", "WLL", "FANG",
+    "SNDL", "TLRY", "CGC", "ACB", "APHA", "OGI", "CRON", "HEXO", "CURLF", "GTBIF",
+]
 
-def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
+
+def _fetch_movers(universe="S&P 500 Large Cap", top_n=10, max_price=None):
     """Fetch today's top gainers and losers.
 
     Uses yfinance fast_info with 20 parallel threads (~4s for 50 tickers).
@@ -3852,6 +3864,8 @@ def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
             tickers = [item["ticker"] for item in data.get("items", []) if item.get("ticker")]
         except Exception:
             tickers = list(_MOVERS_SP500)
+    elif universe == "Small/Mid Cap":
+        tickers = list(_MOVERS_EXTENDED)
     else:
         tickers = list(_MOVERS_SP500)
 
@@ -3887,6 +3901,9 @@ def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
 
         if not results:
             return [], [], "No data returned"
+
+        if max_price is not None:
+            results = [r for r in results if r["price"] <= max_price]
 
         results.sort(key=lambda x: x["chg_pct"], reverse=True)
         return results[:top_n], list(reversed(results[-top_n:])), None
@@ -10365,7 +10382,7 @@ class StockPredictorApp(tk.Tk):
         self._movers_universe_var = tk.StringVar(value="S&P 500 Large Cap")
         ttk.Combobox(
             ctrl, textvariable=self._movers_universe_var,
-            values=["S&P 500 Large Cap", "Watchlist"],
+            values=["S&P 500 Large Cap", "Small/Mid Cap", "Watchlist"],
             state="readonly", width=20, font=FONT_SM,
         ).pack(side="left", padx=(0, 12))
         tk.Label(ctrl, text="Show top:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
@@ -10374,6 +10391,13 @@ class StockPredictorApp(tk.Tk):
             ctrl, textvariable=self._movers_top_n_var,
             values=["5", "10", "15", "20"],
             state="readonly", width=5, font=FONT_SM,
+        ).pack(side="left", padx=(0, 12))
+        tk.Label(ctrl, text="Max price:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        self._movers_max_price_var = tk.StringVar(value="Any")
+        ttk.Combobox(
+            ctrl, textvariable=self._movers_max_price_var,
+            values=["Any", "$5", "$10", "$20", "$50"],
+            state="readonly", width=6, font=FONT_SM,
         ).pack(side="left", padx=(0, 12))
         self._movers_refresh_btn = tk.Button(
             ctrl, text="Refresh", font=("Segoe UI", 10, "bold"),
@@ -10460,9 +10484,11 @@ class StockPredictorApp(tk.Tk):
         self._movers_status_lbl.configure(text="Fetching prices...", fg=DIM)
         universe = self._movers_universe_var.get()
         top_n = int(self._movers_top_n_var.get())
+        price_str = self._movers_max_price_var.get()
+        max_price = float(price_str.replace("$", "")) if price_str != "Any" else None
 
         def _worker():
-            gainers, losers, err = _fetch_movers(universe, top_n)
+            gainers, losers, err = _fetch_movers(universe, top_n, max_price)
 
             def _update():
                 self._movers_refresh_btn.configure(state="normal", text="Refresh")
