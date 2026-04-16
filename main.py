@@ -3846,6 +3846,49 @@ _MOVERS_EXTENDED = [
 ]
 
 
+def _fetch_price_jumps(min_chg_pct=15.0, min_price=0.10, max_price=35.0):
+    """Fetch all US stocks with a 1-day jump >= min_chg_pct via NASDAQ API.
+
+    Single HTTP request covering 7000+ stocks. Returns (results, error_str).
+    Each result: {ticker, company, price, chg_pct, volume, sector}
+    """
+    try:
+        import requests as _req
+        resp = _req.get(
+            "https://api.nasdaq.com/api/screener/stocks",
+            params={"tableonly": "true", "limit": 25, "offset": 0, "download": "true"},
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        rows = resp.json()["data"]["rows"]
+        results = []
+        for row in rows:
+            try:
+                price   = float(row.get("lastsale", "").replace("$", "").strip())
+                chg_pct = float(row.get("pctchange", "").replace("%", "").strip())
+                vol_str = row.get("volume", "0").replace(",", "").strip()
+                volume  = int(vol_str) if vol_str.isdigit() else 0
+                if price < min_price or price > max_price:
+                    continue
+                if chg_pct < min_chg_pct:
+                    continue
+                results.append({
+                    "ticker":  row.get("symbol", ""),
+                    "company": row.get("name", ""),
+                    "price":   price,
+                    "chg_pct": chg_pct,
+                    "volume":  volume,
+                    "sector":  row.get("sector", ""),
+                })
+            except (ValueError, TypeError):
+                continue
+        results.sort(key=lambda x: x["chg_pct"], reverse=True)
+        return results, None
+    except Exception as exc:
+        return [], str(exc)
+
+
 def _fetch_movers(universe="S&P 500 Large Cap", top_n=10, max_price=None):
     """Fetch today's top gainers and losers.
 
@@ -10368,70 +10411,154 @@ class StockPredictorApp(tk.Tk):
 
     # -- Movers tab -----------------------------------------------------------
     def _build_movers(self):
-        """Build the dedicated Top Movers tab."""
+        """Build Movers tab: Daily Price Jumps screener + Top Movers panels."""
         self._movers_last_refresh = 0.0
+        self._jumps_last_refresh  = 0.0
+        self._jumps_data          = []
+        self._jumps_sort_col      = "chg_pct"
+        self._jumps_sort_asc      = False
+
         f = self._tab_movers
+        sub_nb = ttk.Notebook(f)
+        sub_nb.pack(fill="both", expand=True)
+        self._movers_sub_nb = sub_nb
 
-        hdr = tk.Frame(f, bg=BG)
-        hdr.pack(fill="x", padx=16, pady=(14, 0))
-        tk.Label(hdr, text="Top Movers", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+        tab_jumps  = tk.Frame(sub_nb, bg=BG)
+        tab_movers = tk.Frame(sub_nb, bg=BG)
+        sub_nb.add(tab_jumps,  text="  Daily Price Jumps  ")
+        sub_nb.add(tab_movers, text="  Top Movers  ")
 
-        ctrl = tk.Frame(f, bg=BG_CARD, pady=8)
+        # ── Daily Price Jumps ─────────────────────────────────────────
+        jf = tab_jumps
+        jhdr = tk.Frame(jf, bg=BG)
+        jhdr.pack(fill="x", padx=16, pady=(14, 0))
+        tk.Label(jhdr, text="Daily Price Jumps", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+        tk.Label(jhdr, text="  All US-listed stocks with big 1-day moves  (7000+ universe)",
+                 font=FONT_SM, bg=BG, fg=DIM).pack(side="left")
+
+        jctrl = tk.Frame(jf, bg=BG_CARD, pady=8)
+        jctrl.pack(fill="x", padx=16, pady=(8, 4))
+
+        tk.Label(jctrl, text="Min jump:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(10, 4))
+        self._jumps_min_chg_var = tk.StringVar(value="15%")
+        ttk.Combobox(jctrl, textvariable=self._jumps_min_chg_var,
+            values=["5%", "10%", "15%", "25%", "50%", "100%"],
+            state="readonly", width=6, font=FONT_SM).pack(side="left", padx=(0, 12))
+
+        tk.Label(jctrl, text="Price:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        self._jumps_min_price_var = tk.StringVar(value="$0.10")
+        ttk.Combobox(jctrl, textvariable=self._jumps_min_price_var,
+            values=["$0.01", "$0.10", "$1", "$5"],
+            state="readonly", width=6, font=FONT_SM).pack(side="left", padx=(0, 4))
+        tk.Label(jctrl, text="to", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        self._jumps_max_price_var = tk.StringVar(value="$35")
+        ttk.Combobox(jctrl, textvariable=self._jumps_max_price_var,
+            values=["$5", "$10", "$20", "$35", "$50", "$100", "Any"],
+            state="readonly", width=6, font=FONT_SM).pack(side="left", padx=(0, 12))
+
+        self._jumps_scan_btn = tk.Button(jctrl, text="Scan Market",
+            font=("Segoe UI", 10, "bold"), bg=ACCENT, fg="#000",
+            activebackground="#00b894", relief="flat", padx=14, pady=3,
+            cursor="hand2", command=self._run_price_jumps_scan)
+        self._jumps_scan_btn.pack(side="left", padx=(0, 12))
+
+        self._jumps_status_lbl = tk.Label(jctrl,
+            text="Click Scan Market to find today's big movers",
+            font=FONT_SM, bg=BG_CARD, fg=DIM)
+        self._jumps_status_lbl.pack(side="left", padx=(4, 0))
+
+        jframe = tk.Frame(jf, bg=BG)
+        jframe.pack(fill="both", expand=True, padx=16, pady=(8, 16))
+
+        jcols = ("ticker", "company", "price", "chg_pct", "volume", "sector")
+        jlabels = {"ticker": "Ticker", "company": "Company", "price": "Price",
+                   "chg_pct": "% Change", "volume": "Volume", "sector": "Sector"}
+        jwidths = {"ticker": 70, "company": 200, "price": 75,
+                   "chg_pct": 85, "volume": 90, "sector": 160}
+
+        style = ttk.Style()
+        style.configure("Jumps.Treeview", background=BG_CARD, foreground=FG,
+                         fieldbackground=BG_CARD, rowheight=26, font=FONT_SM)
+        style.configure("Jumps.Treeview.Heading", background=BG_SECTION, foreground=ACCENT,
+                         font=("Segoe UI", 9, "bold"), relief="flat")
+        style.map("Jumps.Treeview", background=[("selected", BG_CARD_ALT)])
+
+        self._jumps_tv = ttk.Treeview(jframe, columns=jcols, show="headings",
+                                       style="Jumps.Treeview", selectmode="browse")
+        for c in jcols:
+            self._jumps_tv.heading(c, text=jlabels[c],
+                command=lambda _c=c: self._jumps_sort_by(_c))
+            self._jumps_tv.column(c, width=jwidths[c],
+                anchor="w" if c in ("company", "sector") else "center",
+                stretch=(c in ("company", "sector")))
+        jsb = ttk.Scrollbar(jframe, orient="vertical", command=self._jumps_tv.yview)
+        self._jumps_tv.configure(yscrollcommand=jsb.set)
+        self._jumps_tv.pack(side="left", fill="both", expand=True)
+        jsb.pack(side="right", fill="y")
+
+        self._jumps_tv.tag_configure("norm", foreground=GREEN_C)
+        self._jumps_tv.tag_configure("big",  foreground="#ff9f43")
+        self._jumps_tv.tag_configure("huge", foreground="#ff4757")
+
+        def _on_jump_click(event):
+            sel = self._jumps_tv.selection()
+            if not sel:
+                return
+            ticker = self._jumps_tv.set(sel[0], "ticker")
+            if ticker and hasattr(self, "_ticker_var"):
+                self._ticker_var.set(ticker)
+                self._nb.select(self._tab_dash)
+        self._jumps_tv.bind("<<TreeviewSelect>>", _on_jump_click)
+
+        # ── Top Movers ────────────────────────────────────────────────
+        mf = tab_movers
+        mhdr = tk.Frame(mf, bg=BG)
+        mhdr.pack(fill="x", padx=16, pady=(14, 0))
+        tk.Label(mhdr, text="Top Movers", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+
+        ctrl = tk.Frame(mf, bg=BG_CARD, pady=8)
         ctrl.pack(fill="x", padx=16, pady=(8, 4))
         tk.Label(ctrl, text="Universe:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(10, 4))
         self._movers_universe_var = tk.StringVar(value="S&P 500 Large Cap")
-        ttk.Combobox(
-            ctrl, textvariable=self._movers_universe_var,
+        ttk.Combobox(ctrl, textvariable=self._movers_universe_var,
             values=["S&P 500 Large Cap", "Small/Mid Cap", "Watchlist"],
-            state="readonly", width=20, font=FONT_SM,
-        ).pack(side="left", padx=(0, 12))
+            state="readonly", width=20, font=FONT_SM).pack(side="left", padx=(0, 12))
         tk.Label(ctrl, text="Show top:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
         self._movers_top_n_var = tk.StringVar(value="10")
-        ttk.Combobox(
-            ctrl, textvariable=self._movers_top_n_var,
+        ttk.Combobox(ctrl, textvariable=self._movers_top_n_var,
             values=["5", "10", "15", "20"],
-            state="readonly", width=5, font=FONT_SM,
-        ).pack(side="left", padx=(0, 12))
+            state="readonly", width=5, font=FONT_SM).pack(side="left", padx=(0, 12))
         tk.Label(ctrl, text="Max price:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
         self._movers_max_price_var = tk.StringVar(value="Any")
-        ttk.Combobox(
-            ctrl, textvariable=self._movers_max_price_var,
+        ttk.Combobox(ctrl, textvariable=self._movers_max_price_var,
             values=["Any", "$5", "$10", "$20", "$50"],
-            state="readonly", width=6, font=FONT_SM,
-        ).pack(side="left", padx=(0, 12))
-        self._movers_refresh_btn = tk.Button(
-            ctrl, text="Refresh", font=("Segoe UI", 10, "bold"),
-            bg=ACCENT, fg="#000", activebackground="#00b894",
-            relief="flat", padx=12, pady=3, cursor="hand2",
-            command=self._refresh_movers,
-        )
+            state="readonly", width=6, font=FONT_SM).pack(side="left", padx=(0, 12))
+        self._movers_refresh_btn = tk.Button(ctrl, text="Refresh",
+            font=("Segoe UI", 10, "bold"), bg=ACCENT, fg="#000",
+            activebackground="#00b894", relief="flat", padx=12, pady=3,
+            cursor="hand2", command=self._refresh_movers)
         self._movers_refresh_btn.pack(side="left", padx=(0, 12))
-        self._movers_status_lbl = tk.Label(
-            ctrl, text="Click Refresh to load today's movers",
-            font=FONT_SM, bg=BG_CARD, fg=DIM,
-        )
+        self._movers_status_lbl = tk.Label(ctrl,
+            text="Click Refresh to load today's movers",
+            font=FONT_SM, bg=BG_CARD, fg=DIM)
         self._movers_status_lbl.pack(side="left", padx=(4, 0))
 
-        tables = tk.Frame(f, bg=BG)
+        tables = tk.Frame(mf, bg=BG)
         tables.pack(fill="both", expand=True, padx=16, pady=(8, 16))
         tables.columnconfigure(0, weight=1)
         tables.columnconfigure(1, weight=1)
 
         cols = ("ticker", "company", "price", "chg_pct", "volume")
-        col_labels = {
-            "ticker": "Ticker", "company": "Company",
-            "price": "Price", "chg_pct": "% Change", "volume": "Volume",
-        }
-        col_widths = {"ticker": 70, "company": 160, "price": 80, "chg_pct": 80, "volume": 90}
+        col_labels = {"ticker": "Ticker", "company": "Company",
+                      "price": "Price", "chg_pct": "% Change", "volume": "Volume"}
+        col_widths  = {"ticker": 70, "company": 160, "price": 80, "chg_pct": 80, "volume": 90}
 
-        style = ttk.Style()
-        style.configure("Movers.Treeview",
-                         background=BG_CARD, foreground=FG,
-                         fieldbackground=BG_CARD, rowheight=26, font=FONT_SM)
-        style.configure("Movers.Treeview.Heading",
-                         background=BG_SECTION, foreground=ACCENT,
-                         font=("Segoe UI", 9, "bold"), relief="flat")
-        style.map("Movers.Treeview", background=[("selected", BG_CARD_ALT)])
+        style2 = ttk.Style()
+        style2.configure("Movers.Treeview", background=BG_CARD, foreground=FG,
+                          fieldbackground=BG_CARD, rowheight=26, font=FONT_SM)
+        style2.configure("Movers.Treeview.Heading", background=BG_SECTION, foreground=ACCENT,
+                          font=("Segoe UI", 9, "bold"), relief="flat")
+        style2.map("Movers.Treeview", background=[("selected", BG_CARD_ALT)])
 
         def _make_table(parent, title, title_color, col):
             frame = tk.Frame(parent, bg=BG)
@@ -10441,8 +10568,9 @@ class StockPredictorApp(tk.Tk):
                                style="Movers.Treeview", selectmode="browse")
             for c in cols:
                 tv.heading(c, text=col_labels[c])
-                anchor = "w" if c == "company" else "center"
-                tv.column(c, width=col_widths[c], anchor=anchor, stretch=(c == "company"))
+                tv.column(c, width=col_widths[c],
+                    anchor="w" if c == "company" else "center",
+                    stretch=(c == "company"))
             sb = ttk.Scrollbar(frame, orient="vertical", command=tv.yview)
             tv.configure(yscrollcommand=sb.set)
             tv.pack(side="left", fill="both", expand=True)
@@ -10468,6 +10596,70 @@ class StockPredictorApp(tk.Tk):
         self._movers_gainers_tv.bind("<<TreeviewSelect>>", _on_row_click(self._movers_gainers_tv))
         self._movers_losers_tv.bind( "<<TreeviewSelect>>", _on_row_click(self._movers_losers_tv))
         self._nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def _run_price_jumps_scan(self):
+        import time
+        self._jumps_scan_btn.configure(state="disabled", text="Scanning...")
+        self._jumps_status_lbl.configure(text="Fetching 7000+ stocks from NASDAQ...", fg=DIM)
+        min_chg   = float(self._jumps_min_chg_var.get().replace("%", ""))
+        min_price = float(self._jumps_min_price_var.get().replace("$", ""))
+        max_p_str = self._jumps_max_price_var.get().replace("$", "")
+        max_price = float(max_p_str) if max_p_str != "Any" else 999999.0
+
+        def _worker():
+            results, err = _fetch_price_jumps(min_chg, min_price, max_price)
+            def _update():
+                self._jumps_scan_btn.configure(state="normal", text="Scan Market")
+                if err:
+                    self._jumps_status_lbl.configure(text="Error: " + err, fg=RED_C)
+                    return
+                self._jumps_data = results
+                self._jumps_last_refresh = time.time()
+                self._jumps_status_lbl.configure(
+                    text="{} stocks found  |  {}".format(len(results), time.strftime("%H:%M:%S")), fg=DIM)
+                self._jumps_populate(results)
+            self.after(0, _update)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _jumps_populate(self, rows):
+        def _fp(v):
+            try: return "${:.2f}".format(float(v))
+            except: return "n/a"
+        def _fc(v):
+            try: return "{:+.2f}%".format(float(v))
+            except: return "n/a"
+        def _fv(v):
+            try:
+                n = int(v)
+                if n >= 1_000_000: return "{:.1f}M".format(n/1e6)
+                if n >= 1_000:     return "{:.0f}K".format(n/1e3)
+                return str(n)
+            except: return "n/a"
+
+        self._jumps_tv.delete(*self._jumps_tv.get_children())
+        for r in rows:
+            pct = r.get("chg_pct", 0)
+            tag = "huge" if pct >= 100 else "big" if pct >= 50 else "norm"
+            self._jumps_tv.insert("", "end", tags=(tag,), values=(
+                r["ticker"], r.get("company",""), _fp(r.get("price")),
+                _fc(pct), _fv(r.get("volume")), r.get("sector",""),
+            ))
+
+    def _jumps_sort_by(self, col):
+        if self._jumps_sort_col == col:
+            self._jumps_sort_asc = not self._jumps_sort_asc
+        else:
+            self._jumps_sort_col = col
+            self._jumps_sort_asc = False
+        numeric = {"price", "chg_pct", "volume"}
+        def _k(r):
+            v = r.get(col, "")
+            if col in numeric:
+                try: return float(v)
+                except: return 0.0
+            return str(v).lower()
+        self._jumps_data.sort(key=_k, reverse=not self._jumps_sort_asc)
+        self._jumps_populate(self._jumps_data)
 
     def _on_tab_changed(self, event=None):
         import time
