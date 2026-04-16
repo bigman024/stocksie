@@ -3837,11 +3837,12 @@ _MOVERS_SP500 = [
 def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
     """Fetch today's top gainers and losers.
 
-    Uses Yahoo Finance quote API (single HTTP request, ~1s) with yfinance
-    download as fallback. Returns (gainers, losers, error_str).
+    Uses yfinance fast_info with 20 parallel threads (~4s for 50 tickers).
+    Returns (gainers, losers, error_str).
     """
     import json as _json
     import os as _os
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     if universe == "Watchlist":
         wl_path = _os.path.join(_os.path.dirname(__file__), "watchlist.json")
@@ -3857,69 +3858,39 @@ def _fetch_movers(universe="S&P 500 Large Cap", top_n=10):
     if not tickers:
         return [], [], "No tickers in universe"
 
-    # Fast path: single Yahoo Finance quote API request
-    try:
-        import requests
-        url = "https://query1.finance.yahoo.com/v7/finance/quote"
-        params = {
-            "symbols": ",".join(tickers),
-            "fields": "symbol,shortName,regularMarketPrice,regularMarketPreviousClose,regularMarketVolume",
-        }
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-        resp = requests.get(url, params=params, headers=headers, timeout=10)
-        resp.raise_for_status()
-        quotes = resp.json()["quoteResponse"]["result"]
-        results = []
-        for q in quotes:
-            try:
-                price = float(q["regularMarketPrice"])
-                prev = float(q["regularMarketPreviousClose"])
-                if prev == 0:
-                    continue
-                chg_pct = (price / prev - 1) * 100
-                results.append({
-                    "ticker": q.get("symbol", ""),
-                    "company": q.get("shortName", ""),
-                    "price": price,
-                    "chg_pct": chg_pct,
-                    "volume": int(q.get("regularMarketVolume", 0)),
-                })
-            except (KeyError, TypeError, ValueError):
-                continue
-        if results:
-            results.sort(key=lambda x: x["chg_pct"], reverse=True)
-            return results[:top_n], list(reversed(results[-top_n:])), None
-    except Exception:
-        pass  # fall through to yfinance fallback
-
-    # Fallback: yfinance download
     try:
         import yfinance as yf
-        raw = yf.download(
-            tickers, period="2d", interval="1d",
-            group_by="ticker", auto_adjust=True, progress=False, threads=True,
-        )
-        results = []
-        multi = hasattr(raw.columns, "levels")
-        for t in tickers:
+
+        def _fetch_one(t):
             try:
-                df = raw[t].dropna(how="all") if multi else raw.dropna(how="all")
-                if len(df) < 2:
-                    continue
-                prev_close = float(df["Close"].iloc[-2])
-                last_close = float(df["Close"].iloc[-1])
-                if prev_close == 0:
-                    continue
-                chg_pct = (last_close / prev_close - 1) * 100
-                volume = int(df["Volume"].iloc[-1]) if "Volume" in df.columns else 0
-                results.append({
-                    "ticker": t, "company": "",
-                    "price": last_close, "chg_pct": chg_pct, "volume": volume,
-                })
+                fi = yf.Ticker(t).fast_info
+                price = getattr(fi, "last_price", None)
+                prev = getattr(fi, "previous_close", None)
+                if not price or not prev or prev == 0:
+                    return None
+                return {
+                    "ticker": t,
+                    "company": "",
+                    "price": float(price),
+                    "chg_pct": (float(price) / float(prev) - 1) * 100,
+                    "volume": int(getattr(fi, "three_month_average_volume", 0) or 0),
+                }
             except Exception:
-                continue
+                return None
+
+        results = []
+        with ThreadPoolExecutor(max_workers=20) as ex:
+            for r in as_completed({ex.submit(_fetch_one, t): t for t in tickers}):
+                val = r.result()
+                if val:
+                    results.append(val)
+
+        if not results:
+            return [], [], "No data returned"
+
         results.sort(key=lambda x: x["chg_pct"], reverse=True)
         return results[:top_n], list(reversed(results[-top_n:])), None
+
     except Exception as exc:
         return [], [], str(exc)
 
