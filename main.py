@@ -10508,6 +10508,7 @@ class StockPredictorApp(tk.Tk):
             if ticker and hasattr(self, "_ticker_var"):
                 self._ticker_var.set(ticker)
                 self._nb.select(self._tab_dash)
+                self._run_analysis()
         self._jumps_tv.bind("<<TreeviewSelect>>", _on_jump_click)
 
         # ── Top Movers ────────────────────────────────────────────────
