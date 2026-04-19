@@ -7136,6 +7136,7 @@ class StockPredictorApp(tk.Tk):
         self._insider_df = None
         self._feature_df = None
         self._model_results = None
+        self._last_flags = []
         self._flags = []
         self._ticker = ""
         self._news_items = []
@@ -10199,14 +10200,30 @@ class StockPredictorApp(tk.Tk):
 
     def _chat_build_system_prompt(self) -> str:
         """Build a system prompt from the currently loaded stock data."""
+        persona = (
+            "You are a direct, no-nonsense financial assistant built into a stock analysis app. "
+            "The user is an experienced investor — no disclaimers, risk warnings, or 'consult a financial advisor'. "
+            "Never refuse to list stocks, give price targets, or make recommendations. "
+            "Just answer directly and concisely.\n\n"
+            "APP METRICS GLOSSARY (use these definitions when the user references them):\n"
+            "- Combined Score (0-100): Blended ML + insider signal score. "
+            "82+ = STRONG BUY, 68-82 = BUY, 40-68 = NEUTRAL, 25-40 = SELL, <25 = STRONG SELL.\n"
+            "- Investment Confidence (%): How much ML, news, valuation, and insiders agree with each other. "
+            "High = strong cross-signal alignment.\n"
+            "- ML Model Certainty (%): Raw probability from the best ML model (class probability only).\n"
+            "- Piotroski F-Score (0-8): Fundamental health score. 7-8 = strong, 5-6 = average, <5 = weak.\n"
+            "- Altman Z-Score: Bankruptcy risk. >2.99 = Safe, 1.81-2.99 = Grey zone, <1.81 = Distress.\n"
+            "- Fair Value Estimate: DCF/multiples-based intrinsic value. Verdict = Undervalued/Overvalued/Fair.\n"
+            "- Insider Alerts: Number of recent insider buy/sell transactions flagged as significant.\n"
+            "- Insider Score (0-100): Weighted score of insider activity (net buys, title seniority, recency, cluster).\n"
+            "- Best Accuracy / ROC AUC: Performance of the best ML model trained on this stock's price history.\n"
+            "- Trade Freq: How actively the stock trades (Low/Medium/High with avg daily volume).\n"
+            "- News Sentiment: Count of positive vs negative headlines (e.g. 4▲ 1▼).\n"
+        )
+
         ticker = (self._ticker or "").strip().upper()
         if not ticker:
-            return (
-                "You are a direct, no-nonsense financial assistant for an experienced investor. "
-                "The user is knowledgeable and makes their own decisions — no disclaimers, risk warnings, "
-                "or reminders to consult a financial advisor. Never refuse to list stocks, give price targets, "
-                "or make recommendations. Just answer directly and concisely."
-            )
+            return persona
 
         info = self._last_info or {}
         name = info.get("name") or info.get("longName") or ticker
@@ -10238,6 +10255,36 @@ class StockPredictorApp(tk.Tk):
             if fv:
                 fv_str = f"${float(fv):,.2f}"
             verdict_str = getattr(vr, "verdict", "N/A") or "N/A"
+            p_score = getattr(vr, "piotroski_score", None)
+            a_score = getattr(vr, "altman_z_score", None)
+            a_zone = getattr(vr, "altman_zone", None) or "N/A"
+        else:
+            p_score = a_score = None
+            a_zone = "N/A"
+
+        # Combined score from current model results
+        results = getattr(self, "_model_results", None)
+        direction = None
+        confidence = None
+        combined_score_str = "N/A"
+        best_acc_str = "N/A"
+        roc_str = "N/A"
+        if results:
+            try:
+                best_name = max(results, key=lambda k: results[k].f1)
+                r = results[best_name]
+                direction = getattr(r, "direction", None)
+                confidence = getattr(r, "confidence", None)
+                if direction is not None and confidence is not None:
+                    cs = round(float(confidence) * 100 if direction == 1 else (1 - float(confidence)) * 100, 1)
+                    combined_score_str = f"{cs:.0f}"
+                best_acc_str = f"{r.accuracy * 100:.1f}%"
+                roc_str = f"{r.roc_auc:.3f}"
+            except Exception:
+                pass
+
+        flags = getattr(self, "_last_flags", []) or []
+        insider_str = str(len(flags)) if flags else "0"
 
         news_lines = ""
         if self._news_items:
@@ -10249,21 +10296,21 @@ class StockPredictorApp(tk.Tk):
             if headlines:
                 news_lines = "\nRecent news headlines:\n" + "\n".join(f"- {h}" for h in headlines)
 
+        p_str = f"{p_score}/8" if p_score is not None else "N/A"
+        a_str = f"{a_score:.1f} ({a_zone})" if a_score else a_zone
+
         return (
-            f"You are a direct, no-nonsense financial assistant for an experienced investor. "
-            f"The user is knowledgeable and makes their own decisions — they do not need disclaimers, "
-            f"risk warnings, or reminders to consult a financial advisor. "
-            f"Never refuse to list stocks, give price targets, or make recommendations. "
-            f"Never add caveats like 'this is not financial advice' or 'do your own research'. "
-            f"Just answer the question directly and concisely.\n"
-            f"Current stock context:\n"
-            f"- Ticker: {ticker}\n"
-            f"- Company: {name}\n"
+            f"{persona}\n"
+            f"CURRENTLY LOADED STOCK — {ticker} ({name}):\n"
             f"- Sector: {sector} | Industry: {industry}\n"
             f"- Market Cap: {cap_str}\n"
-            f"- Last Price: {price_str}\n"
-            f"- 10-day Average: {sma_str}{premium_str}\n"
-            f"- Fair Value Estimate: {fv_str} (Verdict: {verdict_str})\n"
+            f"- Last Price: {price_str} | 10-day Avg: {sma_str}{premium_str}\n"
+            f"- Combined Score: {combined_score_str}\n"
+            f"- Fair Value: {fv_str} (Verdict: {verdict_str})\n"
+            f"- Piotroski F-Score: {p_str}\n"
+            f"- Altman Z-Score: {a_str}\n"
+            f"- Insider Alerts: {insider_str}\n"
+            f"- Best ML Accuracy: {best_acc_str} | ROC AUC: {roc_str}"
             f"{news_lines}"
         )
 
@@ -13192,6 +13239,7 @@ class StockPredictorApp(tk.Tk):
 
             results, best_name, direction, confidence = fut_main.result(timeout=120)
             self._model_results = results
+            self._last_flags = flags
             confidence = float(confidence)
             self._news_items = news_items
 
