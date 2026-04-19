@@ -13936,6 +13936,7 @@ class StockPredictorApp(tk.Tk):
         if getattr(self, "_pred_conf_sub", None):
             self._pred_conf_sub.config(
                 text=(
+                    f"Combined Score: {_combined_score:.0f}  |  "
                     f"Investment confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — "
                     f"agreement across ML, news, valuation & insiders  |  "
                     f"ML model certainty: {rec_conf.ml_certainty_pct:.0f}% (class probability only)"
