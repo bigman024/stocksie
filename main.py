@@ -10262,7 +10262,8 @@ class StockPredictorApp(tk.Tk):
 
                 client = create_llm_client("openrouter_free", max_tokens=1500,
                                            api_key=_api_key or None)
-                messages = _messages_snapshot[:-1] + [{"role": "user", "content": final_user_text}]
+                history = _messages_snapshot[:-1][-4:]  # keep last 2 turns (4 msgs) to limit tokens
+                messages = history + [{"role": "user", "content": final_user_text}]
                 response = client.chat_messages(system_prompt, messages)
                 self._chat_messages.append({"role": "assistant", "content": response})
                 if len(self._chat_messages) > 20:
@@ -10401,7 +10402,7 @@ class StockPredictorApp(tk.Tk):
         db_source = getattr(self, "_stock_db", []) or getattr(self, "_live_results", [])
         screener_block = ""
         if db_source:
-            sorted_db = sorted(db_source, key=lambda r: -r.combined_score)[:200]
+            sorted_db = sorted(db_source, key=lambda r: -r.combined_score)[:50]
             lines = ["TICKER | Score | Signal | Price | Insider | Sector"]
             for r in sorted_db:
                 sector_s = (getattr(r, "sector", "") or "N/A")[:18]
