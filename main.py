@@ -1561,22 +1561,28 @@ class DataFetcher:
                     return out_m
             disk_info = self._try_load_info_disk(key)
             if disk_info is not None:
-                out_disk = dict(disk_info)
-                out_disk["dividend_yield"] = normalize_dividend_yield_pct(out_disk)
-                self._company_info_cache[key] = (out_disk, now)
-                sm = (out_disk.get("long_business_summary") or "").strip()
-                if len(sm) < 50:
-                    alt = _try_google_business_summary(
-                        key,
-                        str(out_disk.get("long_name") or out_disk.get("name") or key),
-                        str(out_disk.get("exchange") or "NASDAQ"),
-                    )
-                    if alt:
-                        out_disk["long_business_summary"] = alt
-                        out_disk["business_summary_source"] = "google"
-                        self._company_info_cache[key] = (out_disk, now)
-                        self._save_info_disk(key, out_disk)
-                return out_disk
+                if _info_complete(disk_info):
+                    out_disk = dict(disk_info)
+                    out_disk["dividend_yield"] = normalize_dividend_yield_pct(out_disk)
+                    self._company_info_cache[key] = (out_disk, now)
+                    sm = (out_disk.get("long_business_summary") or "").strip()
+                    if len(sm) < 50:
+                        alt = _try_google_business_summary(
+                            key,
+                            str(out_disk.get("long_name") or out_disk.get("name") or key),
+                            str(out_disk.get("exchange") or "NASDAQ"),
+                        )
+                        if alt:
+                            out_disk["long_business_summary"] = alt
+                            out_disk["business_summary_source"] = "google"
+                            self._company_info_cache[key] = (out_disk, now)
+                            self._save_info_disk(key, out_disk)
+                    return out_disk
+                else:
+                    # Disk cache exists but lacks sector/industry — seed memory cache so
+                    # any concurrent call (e.g. run_valuation) doesn't hit Yahoo a second
+                    # time for the same ticker while we do the fresh fetch below.
+                    self._company_info_cache[key] = (dict(disk_info), now)
         try:
             stock = yf.Ticker(ticker)
             info = stock.info or {}
