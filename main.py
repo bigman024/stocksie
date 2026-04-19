@@ -3416,7 +3416,6 @@ class ScreenerResult:
     ticker: str
     company_name: str
     sector: str
-    industry: str = "N/A"
     last_price: float
     insider_score: float       # 0-100, weighted insider signal strength (0 for non-equity)
     ml_bullish_pct: float     # 0-100, ML model confidence of upward move
@@ -3430,6 +3429,7 @@ class ScreenerResult:
     signal: str               # "STRONG BUY" / "BUY" / "NEUTRAL" / "SELL" / "STRONG SELL"
     flags: int                # number of suspicious flags
     # Trade frequency (volume)
+    industry: str = "N/A"
     trade_frequency_adv: float = 0.0       # average daily volume
     trade_frequency_label: str = "—"       # "High" / "Medium" / "Low"
     volume_trend: str = "—"                 # "Up" / "Down" / "Flat"
