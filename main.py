@@ -277,6 +277,56 @@ def _try_google_business_summary(ticker: str, display_name: str, exchange: str) 
     return g if len(g) >= 50 else ""
 
 
+def _chat_web_search(query: str, ticker: str = "") -> str:
+    """
+    Fetch web snippets for a chat query. Used only when the user explicitly asks
+    for outside/web information. Tries DuckDuckGo instant answer then Google snippets.
+    Returns a plain-text block to inject as context, or "" on failure.
+    """
+    results: list[str] = []
+    q_enc = quote_plus(f"{ticker} {query}".strip() if ticker else query)
+
+    # 1) DuckDuckGo instant answer (no API key needed)
+    try:
+        ddg_url = f"https://api.duckduckgo.com/?q={q_enc}&format=json&no_html=1&skip_disambig=1"
+        r = requests.get(ddg_url, timeout=8, headers={"User-Agent": _GOOGLE_UA})
+        if r.ok:
+            data = r.json()
+            abstract = (data.get("AbstractText") or "").strip()
+            if len(abstract) > 60:
+                src = data.get("AbstractSource") or "DuckDuckGo"
+                results.append(f"[{src}] {abstract[:1200]}")
+            for topic in (data.get("RelatedTopics") or [])[:4]:
+                text = (topic.get("Text") or "").strip() if isinstance(topic, dict) else ""
+                if len(text) > 40:
+                    results.append(f"- {text[:300]}")
+    except Exception:
+        pass
+
+    # 2) Google web snippets
+    try:
+        g_url = f"https://www.google.com/search?q={q_enc}&hl=en&num=6"
+        r = requests.get(g_url, timeout=10, headers={"User-Agent": _GOOGLE_UA, "Accept-Language": "en-US,en;q=0.9"})
+        if r.ok:
+            snippets = re.findall(
+                r'<div[^>]*class="[^"]*(?:VwiC3b|MUxGbd[^"]*|yXK7lf)[^"]*"[^>]*>([^<]+)</div>',
+                r.text,
+            )
+            seen: set[str] = set()
+            for raw in snippets[:8]:
+                s = html_mod.unescape(re.sub(r"<[^>]+>", "", raw)).strip()
+                s = re.sub(r"\s+", " ", s)
+                if len(s) >= 60 and s not in seen:
+                    seen.add(s)
+                    results.append(f"- {s[:400]}")
+                    if len(results) >= 6:
+                        break
+    except Exception:
+        pass
+
+    return "\n".join(results)
+
+
 def _try_google_news_rss_snippet_for_title(headline: str) -> str:
     """Use Google News RSS search by headline to get a short description when Yahoo left summary blank."""
     h = (headline or "").strip()
@@ -10161,7 +10211,7 @@ class StockPredictorApp(tk.Tk):
         self._chat_history.see("end")
 
     def _chat_send(self):
-        """Handle Send button: grab input, call Claude in a background thread."""
+        """Handle Send button: grab input, call LLM in a background thread."""
         user_text = self._chat_input.get().strip()
         if not user_text:
             return
@@ -10178,13 +10228,41 @@ class StockPredictorApp(tk.Tk):
         _api_key = self._chat_apikey_var.get().strip()
         _messages_snapshot = list(self._chat_messages)
 
+        _WEB_TRIGGERS = (
+            "search", "look up", "look it up", "find out", "check online",
+            "search online", "search the web", "search the internet",
+            "outside information", "outside info", "outside of this", "outside the app",
+            "outside the software", "outside data", "outside source",
+            "external", "from the web", "from the internet", "browse",
+            "google", "latest news", "recent news",
+            "what does the internet", "what do sources say",
+        )
+        _wants_web = any(t in user_text.lower() for t in _WEB_TRIGGERS)
+
         def _worker():
             try:
                 from llm_clients import create_llm_client
                 system_prompt = self._chat_build_system_prompt()
+
+                final_user_text = user_text
+                if _wants_web:
+                    ticker = (self._ticker or "").strip().upper()
+                    query = user_text
+                    web_ctx = _chat_web_search(query, ticker)
+                    if web_ctx:
+                        final_user_text = (
+                            user_text
+                            + "\n\n[WEB SEARCH RESULTS — use these to answer]\n"
+                            + web_ctx
+                        )
+                        system_prompt = system_prompt + (
+                            "\n\nNOTE: The user has requested outside information. "
+                            "Web search results are appended to their message — use them freely."
+                        )
+
                 client = create_llm_client("openrouter_free", max_tokens=1500,
                                            api_key=_api_key or None)
-                messages = _messages_snapshot[:-1] + [{"role": "user", "content": user_text}]
+                messages = _messages_snapshot[:-1] + [{"role": "user", "content": final_user_text}]
                 response = client.chat_messages(system_prompt, messages)
                 self._chat_messages.append({"role": "assistant", "content": response})
                 if len(self._chat_messages) > 20:
