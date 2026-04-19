@@ -7155,6 +7155,7 @@ class StockPredictorApp(tk.Tk):
         self._live_results = []
         self._stock_db: list = []       # full-universe light scan results for chat
         self._stock_db_running = False
+        self._real_scores: dict = {}    # ticker -> real combined score from full analysis
         self._valuation_result = None   # latest ValuationResult
 
         # ── Second-by-second live price tracking ─────────────────────
@@ -10561,12 +10562,13 @@ class StockPredictorApp(tk.Tk):
         sig_colors = {"STRONG BUY": GREEN_C, "BUY": "#66bb6a",
                       "NEUTRAL": ACCENT, "SELL": ORANGE_C, "STRONG SELL": RED_C}
         for r in rows:
+            score = self._real_scores.get(r.ticker, r.combined_score)
             self._sdb_tree.insert("", "end", values=(
                 r.ticker,
                 (r.company_name or "")[:30],
                 (r.sector or "N/A")[:20],
                 (r.industry or "N/A")[:25],
-                f"{r.combined_score:.0f}",
+                f"{score:.0f}",
                 r.signal,
                 f"${r.last_price:.2f}",
                 f"{r.insider_score:.0f}",
@@ -13487,17 +13489,7 @@ class StockPredictorApp(tk.Tk):
             confidence = float(confidence)
             self._last_combined_score = round(
                 confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
-            # Sync the real combined score back into _stock_db so DB stays accurate
-            _real_score = self._last_combined_score
-            _sync_ticker = ticker
-            _db_updated = False
-            for _r in self._stock_db:
-                if _r.ticker == _sync_ticker:
-                    _r.combined_score = _real_score
-                    _db_updated = True
-                    break
-            if _db_updated:
-                self.after(0, self._update_stock_db_table)
+            self._real_scores[ticker] = self._last_combined_score
             self._news_items = news_items
 
             self._multi_horizon_pending = True
