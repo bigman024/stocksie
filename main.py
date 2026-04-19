@@ -10460,38 +10460,47 @@ class StockPredictorApp(tk.Tk):
         if self._stock_db_running:
             return
         self._stock_db_running = True
-        universe = list(self._current_universe or [])
-        total = len(universe)
-        self.after(0, lambda: self._sdb_status_var.set(
-            f"Scanning {total} stocks… 0/{total} complete"))
-        results = []
-        completed = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            futs = {ex.submit(screen_single_stock, t): t for t in universe}
-            for fut in concurrent.futures.as_completed(futs):
-                completed += 1
-                try:
-                    r = fut.result(timeout=60)
-                    if r:
-                        results.append(r)
-                except Exception:
-                    pass
-                if completed % 20 == 0 or completed == total:
-                    _done, _tot = completed, total
-                    self.after(0, lambda d=_done, t=_tot: self._sdb_status_var.set(
-                        f"Scanning… {d}/{t} complete ({len(results)} succeeded)"))
+        try:
+            universe = list(self._current_universe or [])
+            if not universe:
+                self.after(0, lambda: self._sdb_status_var.set(
+                    "Stock DB: universe empty — check internet connection and restart"))
+                return
+            total = len(universe)
+            self.after(0, lambda: self._sdb_status_var.set(
+                f"Scanning {total} stocks… 0/{total} complete"))
+            results = []
+            completed = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                futs = {ex.submit(screen_single_stock, t): t for t in universe}
+                for fut in concurrent.futures.as_completed(futs):
+                    completed += 1
+                    try:
+                        r = fut.result(timeout=60)
+                        if r:
+                            results.append(r)
+                    except Exception:
+                        pass
+                    if completed % 20 == 0 or completed == total:
+                        _done, _tot, _got = completed, total, len(results)
+                        self.after(0, lambda d=_done, t=_tot, g=_got: self._sdb_status_var.set(
+                            f"Scanning… {d}/{t} complete ({g} succeeded)"))
 
-        import datetime as _dt
-        ts = _dt.datetime.now().strftime("%H:%M")
-        self._stock_db = results
-        self.after(0, lambda: self._sdb_status_var.set(
-            f"{len(results)} stocks in DB  |  Last updated: {ts}  |  "
-            f"Chat can now query across all of them"))
-        self.after(0, self._update_stock_db_table)
-        self._stock_db_running = False
-        # Auto-refresh every 3 hours
-        self.after(3 * 60 * 60 * 1000,
-                   lambda: threading.Thread(target=self._stock_db_worker, daemon=True).start())
+            import datetime as _dt
+            ts = _dt.datetime.now().strftime("%H:%M")
+            self._stock_db = results
+            self.after(0, lambda: self._sdb_status_var.set(
+                f"{len(results)} stocks in DB  |  Last updated: {ts}  |  "
+                f"Chat can now query across all of them"))
+            self.after(0, self._update_stock_db_table)
+            # Auto-refresh every 3 hours
+            self.after(3 * 60 * 60 * 1000,
+                       lambda: threading.Thread(target=self._stock_db_worker, daemon=True).start())
+        except Exception as exc:
+            logger.exception("Stock DB worker failed")
+            self.after(0, lambda e=str(exc): self._sdb_status_var.set(f"Stock DB error: {e}"))
+        finally:
+            self._stock_db_running = False
 
     def _update_stock_db_table(self):
         if not hasattr(self, "_sdb_tree"):
