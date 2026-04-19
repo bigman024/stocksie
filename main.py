@@ -7686,7 +7686,7 @@ class StockPredictorApp(tk.Tk):
         entry_frame.pack(side="right")
 
         tk.Label(entry_frame, text="Search stock:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 4))
-        self._ticker_var = tk.StringVar(value="SPY")
+        self._ticker_var = tk.StringVar(value="")
         e = tk.Entry(entry_frame, textvariable=self._ticker_var,
                      font=("Consolas", 13, "bold"), width=10,
                      bg=BG_SECTION, fg=ACCENT, insertbackground=ACCENT,
@@ -7719,6 +7719,13 @@ class StockPredictorApp(tk.Tk):
             relief="flat", padx=8, pady=4, cursor="hand2",
             command=self._watchlist_add_from_entry,
         ).pack(side="left", padx=(8, 0))
+
+        tk.Button(
+            entry_frame, text="✕ Clear", font=FONT_SM,
+            bg=BG_SECTION, fg=RED_C, activebackground=BG_CARD,
+            relief="flat", padx=8, pady=4, cursor="hand2",
+            command=self._clear_stock,
+        ).pack(side="left", padx=(4, 0))
 
         tk.Button(
             entry_frame, text="Market news", font=FONT_SM,
@@ -12998,6 +13005,24 @@ class StockPredictorApp(tk.Tk):
         self.after_idle(self._screener_refresh_scrollregion)
 
     # ── Single-stock analysis pipeline ───────────────────────────────
+    def _clear_stock(self):
+        """Clear the current stock selection and reset the dashboard to blank state."""
+        self._ticker = ""
+        self._ticker_var.set("")
+        self._last_info = {}
+        self._price_df = None
+        self._news_items = []
+        self._valuation_result = None
+        self._live_dash_ticker = ""
+        self._chat_messages = []
+        self._pred_label.config(text="Search for a stock to begin analysis.", fg=DIM)
+        if getattr(self, "_pred_conf_sub", None):
+            self._pred_conf_sub.config(
+                text="After analysis: investment confidence (whole-app agreement) vs ML model certainty (class probability).",
+                fg=DIM)
+        self._chat_update_context_label()
+        self._set_status("Stock cleared — enter a ticker to begin.")
+
     def _run_analysis(self):
         """Start full single-ticker analysis in a background thread. Returns True if started, False if busy."""
         if getattr(self, "_analysis_in_progress", False):
@@ -13006,8 +13031,9 @@ class StockPredictorApp(tk.Tk):
         self._analysis_in_progress = True
         ticker = self._ticker_var.get().strip().upper()
         if not ticker:
-            ticker = "SPY"
-            self._ticker_var.set(ticker)
+            self._analysis_in_progress = False
+            self._set_status("Enter a ticker symbol to analyze.")
+            return False
         self._ticker = ticker
         self._run_btn.config(state="disabled", text="Running...")
         self._progress.start(12)
