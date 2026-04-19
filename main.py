@@ -10156,7 +10156,7 @@ class StockPredictorApp(tk.Tk):
         self._chat_input.delete(0, "end")
 
         self._chat_append("You", user_text, "user_label", "user_msg")
-        self._chat_append("Claude", "Thinking…", "ai_label", "thinking_msg")
+        self._chat_append("Bibi Netanyahu", "Thinking…", "ai_label", "thinking_msg")
 
         # Keep last 10 turns for context
         self._chat_messages.append({"role": "user", "content": user_text})
