@@ -7814,7 +7814,7 @@ class StockPredictorApp(tk.Tk):
         self._build_alerts_dialog()
         self.after(500, lambda: threading.Thread(target=self._market_sentiment_worker, daemon=True).start())
         # Start stock DB background scan after 45s (let app finish loading first)
-        self.after(45000, lambda: threading.Thread(target=self._stock_db_worker, daemon=True).start())
+        self.after(3000, lambda: threading.Thread(target=self._stock_db_worker, daemon=True).start())
 
     # ── Tab builders ─────────────────────────────────────────────────
     def _build_dashboard(self):
