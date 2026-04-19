@@ -3671,13 +3671,18 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         # Insider score
         scores = _score_insider_activity(insider_df, price_df)
 
-        # ML prediction (works for any asset with price history)
-        ml_pct = _quick_ml_prediction(price_df, insider_df)
+        # ML prediction — same pipeline as the Overview combined score
+        try:
+            feature_df = build_feature_matrix(price_df, insider_df, target_horizon=5)
+            _, _, direction, confidence = MLPipeline().train_and_predict(feature_df, fast=True)
+            ml_pct = round(confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
+        except Exception:
+            ml_pct = 50.0
 
         # Suspicious flags (equity only)
         flags = analyze_insider_activity(insider_df, price_df) if asset_type == "stock" else []
 
-        # Combined score: ML bullish probability — matches the Overview combined score formula
+        # Combined score: identical formula to Overview
         combined = round(np.clip(ml_pct, 0, 100), 1)
 
         last_price = price_df["Close"].iloc[-1]
