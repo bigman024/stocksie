@@ -187,9 +187,10 @@ def build_ensemble(fast: bool = False) -> VotingClassifier:
     Soft-voting ensemble.  Uses XGBoost and LightGBM when available
     (install via: pip install xgboost lightgbm).
 
-    fast=True: RF + LR only — skips slower boosting models for quicker
-    inference in the screener and Overview real-time path.
-    fast=False: full ensemble with GB, XGBoost, LightGBM when available.
+    fast has no effect on the ensemble composition — XGBoost/LightGBM are
+    always included when available because they drive accurate confidence
+    scores.  The speedup in fast mode comes from skipping cross-validation
+    in train_and_evaluate, not from stripping models.
 
     Weight rationale (López de Prado 2018 + empirical quant research):
       - XGBoost / LightGBM: weight 3 each — strongest single-model predictors
@@ -203,29 +204,26 @@ def build_ensemble(fast: bool = False) -> VotingClassifier:
     """
     estimators = [
         ("rf", _build_random_forest()),
+        ("gb", _build_gradient_boosting()),
         ("lr", _build_logistic()),
     ]
-    weights = [1, 1]
+    weights = [1, 2, 1]
 
-    if not fast:
-        estimators.insert(1, ("gb", _build_gradient_boosting()))
-        weights.insert(1, 2)
+    if _XGBOOST_AVAILABLE:
+        estimators.append(("xgb", _build_xgboost()))
+        weights.append(3)
+        logger.debug("XGBoost added to ensemble.")
 
-        if _XGBOOST_AVAILABLE:
-            estimators.append(("xgb", _build_xgboost()))
-            weights.append(3)
-            logger.debug("XGBoost added to ensemble.")
+    if _LIGHTGBM_AVAILABLE:
+        estimators.append(("lgbm", _build_lightgbm()))
+        weights.append(3)
+        logger.debug("LightGBM added to ensemble.")
 
-        if _LIGHTGBM_AVAILABLE:
-            estimators.append(("lgbm", _build_lightgbm()))
-            weights.append(3)
-            logger.debug("LightGBM added to ensemble.")
-
-        if not _XGBOOST_AVAILABLE and not _LIGHTGBM_AVAILABLE:
-            logger.warning(
-                "Neither XGBoost nor LightGBM is installed. "
-                "Run: pip install xgboost lightgbm  for significantly better predictions."
-            )
+    if not _XGBOOST_AVAILABLE and not _LIGHTGBM_AVAILABLE:
+        logger.warning(
+            "Neither XGBoost nor LightGBM is installed. "
+            "Run: pip install xgboost lightgbm  for significantly better predictions."
+        )
 
     return VotingClassifier(
         estimators=estimators,
@@ -264,22 +262,15 @@ def train_and_evaluate(
     """
     Train all models + ensemble, evaluate on test set, return results dict.
 
-    fast=True: RF + LR only, no time-series CV — for real-time screener/Overview path.
+    fast=True: full model set, but skip time-series CV (the expensive part).
     fast=False: full model set with 5-fold time-series CV.
     """
-    if fast:
-        models = {
-            "Random Forest": _build_random_forest(),
-            "Logistic Regression": _build_logistic(),
-            "Ensemble (Voting)": build_ensemble(fast=True),
-        }
-    else:
-        models = {
-            "Random Forest": _build_random_forest(),
-            "Gradient Boosting": _build_gradient_boosting(),
-            "Logistic Regression": _build_logistic(),
-            "Ensemble (Voting)": build_ensemble(),
-        }
+    models = {
+        "Random Forest": _build_random_forest(),
+        "Gradient Boosting": _build_gradient_boosting(),
+        "Logistic Regression": _build_logistic(),
+        "Ensemble (Voting)": build_ensemble(fast=fast),
+    }
 
     results: Dict[str, ModelResult] = {}
 
