@@ -13490,6 +13490,7 @@ class StockPredictorApp(tk.Tk):
             self._last_combined_score = round(
                 confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
             self._real_scores[ticker] = self._last_combined_score
+            self.after(0, self._update_stock_db_table)
             self._news_items = news_items
 
             self._multi_horizon_pending = True
