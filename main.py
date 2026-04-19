@@ -10074,6 +10074,18 @@ class StockPredictorApp(tk.Tk):
             font=("Segoe UI", 10, "bold"), bg=BG, fg=DIM, anchor="w", padx=16, pady=8)
         self._chat_context_label.pack(fill="x")
 
+        # API key row
+        key_row = tk.Frame(f, bg=BG, pady=4)
+        key_row.pack(fill="x", padx=16)
+        tk.Label(key_row, text="Anthropic API Key:", font=("Segoe UI", 9),
+                 bg=BG, fg=DIM).pack(side="left")
+        self._chat_apikey_var = tk.StringVar(
+            value=(getattr(self, "_ai_apikey_var", None) and self._ai_apikey_var.get()) or
+                  __import__("os").environ.get("ANTHROPIC_API_KEY", ""))
+        tk.Entry(key_row, textvariable=self._chat_apikey_var, show="*",
+                 bg=BG_CARD, fg="#cdd6f4", font=("Segoe UI", 9),
+                 relief="flat", bd=4, width=42).pack(side="left", padx=(6, 0), ipady=3)
+
         # Separator
         tk.Frame(f, bg=BG_CARD_BORDER, height=1).pack(fill="x")
 
@@ -10144,7 +10156,7 @@ class StockPredictorApp(tk.Tk):
             self._chat_messages = self._chat_messages[-20:]
 
         system_prompt = self._chat_build_system_prompt()
-        _api_key = (getattr(self, "_ai_apikey_var", None) and self._ai_apikey_var.get().strip()) or ""
+        _api_key = self._chat_apikey_var.get().strip()
 
         def _worker():
             try:
