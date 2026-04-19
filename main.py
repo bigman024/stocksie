@@ -7776,11 +7776,13 @@ class StockPredictorApp(tk.Tk):
         self._tab_movers = tk.Frame(self._nb, bg=BG)
         self._tab_industry = tk.Frame(self._nb, bg=BG)
         self._tab_ai = tk.Frame(self._nb, bg=BG)
+        self._tab_chat = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_movers, text="  Movers  ")
         self._nb.add(self._tab_industry, text="  Sector Search  ")
         self._nb.add(self._tab_ai, text="  AI Analyst  ")
+        self._nb.add(self._tab_chat, text="  Chat  ")
 
         self._build_screener()
         self._build_market_sectors()  # inits index vars only (Market tab removed)
@@ -7788,6 +7790,7 @@ class StockPredictorApp(tk.Tk):
         self._build_movers()
         self._build_industry_search()
         self._build_ai_analyst()
+        self._build_chat()
         # Insider report + detailed valuation live on Overview (scroll below summary).
         self._build_insider(self._dash_inner)
         self._build_valuation(self._dash_inner)
@@ -10056,6 +10059,206 @@ class StockPredictorApp(tk.Tk):
         "Defense", "Crypto & Blockchain", "Cloud Computing", "Nuclear Energy",
         "5G & Telecom", "Space & Aerospace", "Fintech & Payments",
     ]
+
+    # ══════════════════════════════════════════════════════════════════
+    #  CHAT TAB  — Ask Claude questions about the loaded stock
+    # ══════════════════════════════════════════════════════════════════
+
+    def _build_chat(self):
+        """Build the Chat tab: context bar, scrollable history, input row."""
+        f = self._tab_chat
+
+        # Context label at top
+        self._chat_context_label = tk.Label(
+            f, text="No stock loaded — search one on the Overview tab first.",
+            font=("Segoe UI", 10, "bold"), bg=BG, fg=DIM, anchor="w", padx=16, pady=8)
+        self._chat_context_label.pack(fill="x")
+
+        # Separator
+        tk.Frame(f, bg=BG_CARD_BORDER, height=1).pack(fill="x")
+
+        # Scrollable chat history
+        hist_frame = tk.Frame(f, bg=BG)
+        hist_frame.pack(fill="both", expand=True, padx=16, pady=(12, 4))
+
+        self._chat_history = tk.Text(
+            hist_frame, bg=BG_CARD, fg="#cdd6f4", font=("Segoe UI", 10),
+            relief="flat", bd=0, wrap="word", state="disabled",
+            insertbackground=ACCENT, selectbackground="#2d3040")
+        scroll_y = ttk.Scrollbar(hist_frame, orient="vertical", command=self._chat_history.yview)
+        self._chat_history.configure(yscrollcommand=scroll_y.set)
+        scroll_y.pack(side="right", fill="y")
+        self._chat_history.pack(side="left", fill="both", expand=True)
+
+        # Tag styles for user vs assistant messages
+        self._chat_history.tag_configure("user_label", foreground=ACCENT, font=("Segoe UI", 9, "bold"))
+        self._chat_history.tag_configure("user_msg", foreground="#cdd6f4", font=("Segoe UI", 10))
+        self._chat_history.tag_configure("ai_label", foreground="#c084fc", font=("Segoe UI", 9, "bold"))
+        self._chat_history.tag_configure("ai_msg", foreground="#cdd6f4", font=("Segoe UI", 10))
+        self._chat_history.tag_configure("error_msg", foreground=RED_C, font=("Segoe UI", 10, "italic"))
+        self._chat_history.tag_configure("thinking_msg", foreground=DIM, font=("Segoe UI", 10, "italic"))
+
+        # Input row at bottom
+        input_frame = tk.Frame(f, bg=BG, pady=10)
+        input_frame.pack(fill="x", padx=16)
+
+        self._chat_input = tk.Entry(
+            input_frame, bg=BG_CARD, fg="#cdd6f4", font=("Segoe UI", 11),
+            relief="flat", bd=6, insertbackground=ACCENT)
+        self._chat_input.pack(side="left", fill="x", expand=True, ipady=6)
+        self._chat_input.bind("<Return>", lambda e: self._chat_send())
+
+        send_btn = tk.Button(
+            input_frame, text="Send", command=self._chat_send,
+            bg=ACCENT, fg="#0f1117", font=("Segoe UI", 10, "bold"),
+            relief="flat", padx=18, pady=6, cursor="hand2",
+            activebackground="#00b894", activeforeground="#0f1117")
+        send_btn.pack(side="left", padx=(8, 0))
+
+        # Chat message history list for context (last N turns)
+        self._chat_messages: list = []
+
+    def _chat_append(self, label: str, text: str, label_tag: str, msg_tag: str):
+        """Append a labelled message block to the chat history widget."""
+        self._chat_history.config(state="normal")
+        if self._chat_history.index("end-1c") != "1.0":
+            self._chat_history.insert("end", "\n")
+        self._chat_history.insert("end", f"{label}\n", label_tag)
+        self._chat_history.insert("end", f"{text}\n", msg_tag)
+        self._chat_history.config(state="disabled")
+        self._chat_history.see("end")
+
+    def _chat_send(self):
+        """Handle Send button: grab input, call Claude in a background thread."""
+        user_text = self._chat_input.get().strip()
+        if not user_text:
+            return
+        self._chat_input.delete(0, "end")
+
+        self._chat_append("You", user_text, "user_label", "user_msg")
+        self._chat_append("Claude", "Thinking…", "ai_label", "thinking_msg")
+
+        # Keep last 10 turns for context
+        self._chat_messages.append({"role": "user", "content": user_text})
+        if len(self._chat_messages) > 20:
+            self._chat_messages = self._chat_messages[-20:]
+
+        def _worker():
+            try:
+                from llm_clients import create_llm_client
+                system_prompt = self._chat_build_system_prompt()
+                client = create_llm_client("anthropic", thinking="quick")
+                # Build full conversation for context (last 10 turns)
+                history_text = "\n".join(
+                    f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                    for m in self._chat_messages[:-1]
+                )
+                full_user = (f"{history_text}\nUser: {user_text}").strip() if history_text else user_text
+                response = client.chat(system_prompt, full_user)
+                self._chat_messages.append({"role": "assistant", "content": response})
+                if len(self._chat_messages) > 20:
+                    self._chat_messages = self._chat_messages[-20:]
+                self.after(0, lambda: self._chat_replace_last(response, "ai_msg"))
+            except Exception as exc:  # noqa: BLE001
+                self.after(0, lambda: self._chat_replace_last(f"Error: {exc}", "error_msg"))
+
+        import threading as _threading
+        _threading.Thread(target=_worker, daemon=True).start()
+
+    def _chat_replace_last(self, text: str, tag: str):
+        """Replace the last line in the chat (the 'Thinking…' placeholder) with the real response."""
+        self._chat_history.config(state="normal")
+        # Find and remove the last "Thinking…" line
+        content = self._chat_history.get("1.0", "end")
+        idx = content.rfind("Thinking…")
+        if idx != -1:
+            line_start = f"1.0 + {idx} chars"
+            line_end = f"1.0 + {idx + len('Thinking…')} chars"
+            self._chat_history.delete(line_start, line_end)
+            self._chat_history.insert(line_start, text, tag)
+        else:
+            self._chat_history.insert("end", f"{text}\n", tag)
+        self._chat_history.config(state="disabled")
+        self._chat_history.see("end")
+
+    def _chat_build_system_prompt(self) -> str:
+        """Build a system prompt from the currently loaded stock data."""
+        ticker = (self._ticker or "").strip().upper()
+        if not ticker:
+            return (
+                "You are a helpful financial assistant integrated into a stock analysis app. "
+                "No stock is currently loaded. Ask the user to search for a stock on the Overview tab first."
+            )
+
+        info = self._last_info or {}
+        name = info.get("name") or info.get("longName") or ticker
+        sector = info.get("sector") or "N/A"
+        industry = info.get("industry") or "N/A"
+        market_cap = info.get("marketCap")
+        cap_str = f"${market_cap / 1e9:.1f}B" if market_cap else "N/A"
+
+        price_str = "N/A"
+        sma_str = "N/A"
+        premium_str = ""
+        if self._price_df is not None and not self._price_df.empty and "Close" in self._price_df.columns:
+            closes = self._price_df["Close"].dropna()
+            if len(closes) > 0:
+                price_str = f"${float(closes.iloc[-1]):,.2f}"
+            if len(closes) >= 10:
+                sma = float(closes.tail(10).mean())
+                curr = float(closes.iloc[-1])
+                pct = (curr / sma - 1) * 100
+                sma_str = f"${sma:,.2f}"
+                sign = "+" if pct >= 0 else ""
+                premium_str = f" ({sign}{pct:.1f}% vs avg)"
+
+        fv_str = "N/A"
+        verdict_str = "N/A"
+        if self._valuation_result is not None:
+            vr = self._valuation_result
+            fv = getattr(vr, "fair_value", None)
+            if fv:
+                fv_str = f"${float(fv):,.2f}"
+            verdict_str = getattr(vr, "verdict", "N/A") or "N/A"
+
+        news_lines = ""
+        if self._news_items:
+            headlines = [
+                (n.get("title") or n.get("headline") or "")
+                for n in self._news_items[:5] if isinstance(n, dict)
+            ]
+            headlines = [h for h in headlines if h]
+            if headlines:
+                news_lines = "\nRecent news headlines:\n" + "\n".join(f"- {h}" for h in headlines)
+
+        return (
+            f"You are a financial assistant integrated into a stock analysis app.\n"
+            f"Current stock context:\n"
+            f"- Ticker: {ticker}\n"
+            f"- Company: {name}\n"
+            f"- Sector: {sector} | Industry: {industry}\n"
+            f"- Market Cap: {cap_str}\n"
+            f"- Last Price: {price_str}\n"
+            f"- 10-day Average: {sma_str}{premium_str}\n"
+            f"- Fair Value Estimate: {fv_str} (Verdict: {verdict_str})\n"
+            f"{news_lines}\n"
+            f"Answer the user's questions about this stock concisely and factually. "
+            f"You may draw on general financial knowledge as well as the context above."
+        )
+
+    def _chat_update_context_label(self):
+        """Refresh the context bar at the top of the Chat tab after a new stock is loaded."""
+        if not getattr(self, "_chat_context_label", None):
+            return
+        ticker = (self._ticker or "").strip().upper()
+        if not ticker:
+            self._chat_context_label.config(
+                text="No stock loaded — search one on the Overview tab first.", fg=DIM)
+            return
+        info = self._last_info or {}
+        name = info.get("name") or info.get("longName") or ticker
+        self._chat_context_label.config(
+            text=f"Chatting about: {ticker}  —  {name}", fg=ACCENT)
 
     # ══════════════════════════════════════════════════════════════════
     #  AI ANALYST TAB  (multi-agent LLM analysis + Kronos forecasting)
@@ -13947,6 +14150,8 @@ class StockPredictorApp(tk.Tk):
         self._set_status(
             f"Analysis complete for {ticker}  |  "
             f"Last updated: {dt.datetime.now().strftime('%H:%M:%S')}")
+
+        self._chat_update_context_label()
 
         # ── Switch to Overview so user sees the stock analysis page ──
         self._nb.select(0)  # 0 = Overview
