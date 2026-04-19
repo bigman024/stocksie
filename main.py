@@ -10143,11 +10143,12 @@ class StockPredictorApp(tk.Tk):
         if len(self._chat_messages) > 20:
             self._chat_messages = self._chat_messages[-20:]
 
+        system_prompt = self._chat_build_system_prompt()
+
         def _worker():
             try:
                 from llm_clients import create_llm_client
-                system_prompt = self._chat_build_system_prompt()
-                client = create_llm_client("anthropic", thinking="quick")
+                client = create_llm_client("anthropic", thinking="quick", max_tokens=600)
                 messages = self._chat_messages[:-1] + [{"role": "user", "content": user_text}]
                 response = client.chat_messages(system_prompt, messages)
                 self._chat_messages.append({"role": "assistant", "content": response})
