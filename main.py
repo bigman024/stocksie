@@ -13724,7 +13724,15 @@ class StockPredictorApp(tk.Tk):
                     ORANGE_C if _a_zone == "Grey" else
                     RED_C if _a_zone == "Distress" else DIM)
 
+        _combined_score = round(
+            confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1
+        )
+        _signal = _classify_signal(_combined_score)
+        _score_color = (GREEN_C if _combined_score >= 68 else
+                        RED_C if _combined_score < 40 else ORANGE_C)
+
         stats = [
+            (f"{_combined_score:.1f}", "Combined Score", _score_color, None),
             (f"${last_price:,.2f}", "Last Close", FG, None),
             (f"{ret_1d:+.2f}%", "1-Day Return", GREEN_C if ret_1d >= 0 else RED_C, None),
             (div_display, "Div Yield", div_color, None),
