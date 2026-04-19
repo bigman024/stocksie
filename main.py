@@ -1560,7 +1560,7 @@ class DataFetcher:
                             self._save_info_disk(key, out_m)
                     return out_m
             disk_info = self._try_load_info_disk(key)
-            if disk_info is not None and _info_complete(disk_info):
+            if disk_info is not None:
                 out_disk = dict(disk_info)
                 out_disk["dividend_yield"] = normalize_dividend_yield_pct(out_disk)
                 self._company_info_cache[key] = (out_disk, now)
@@ -13419,6 +13419,7 @@ class StockPredictorApp(tk.Tk):
             self._set_status("Enter a ticker symbol to analyze.")
             return False
         self._ticker = ticker
+        self._last_combined_score = None
         self._run_btn.config(state="disabled", text="Running...")
         self._progress.start(12)
         self._status_var.set(f"Fetching data for {ticker}...")
@@ -14067,11 +14068,6 @@ class StockPredictorApp(tk.Tk):
         arrow = "BULLISH (UP)" if direction == 1 else "BEARISH (DOWN)"
         color = GREEN_C if direction == 1 else RED_C
         self._pred_label.config(text=f"{ticker}  →  {arrow}", fg=color)
-        if getattr(self, "_pred_conf_sub", None):
-            self._pred_conf_sub.config(
-                text="Investment confidence fills in after cross-checking news, valuation & insiders…",
-                fg=DIM,
-            )
         last_price = price_df["Close"].iloc[-1]
         self._pred_detail.config(text=(
             f"Company: {info.get('name', ticker)}  |  Sector: {info.get('sector','N/A')}  |  "
