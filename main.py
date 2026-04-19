@@ -3677,13 +3677,8 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         # Suspicious flags (equity only)
         flags = analyze_insider_activity(insider_df, price_df) if asset_type == "stock" else []
 
-        # Combined score: for equity use 55% insider + 45% ML; for non-equity use 100% ML
-        no_insider = (scores["total_buys"] + scores["total_sells"]) == 0
-        if no_insider or asset_type != "stock":
-            combined = ml_pct
-        else:
-            combined = scores["insider_score"] * 0.55 + ml_pct * 0.45
-        combined = round(np.clip(combined, 0, 100), 1)
+        # Combined score: ML bullish probability — matches the Overview combined score formula
+        combined = round(np.clip(ml_pct, 0, 100), 1)
 
         last_price = price_df["Close"].iloc[-1]
         closes = price_df["Close"]
@@ -10442,6 +10437,20 @@ class StockPredictorApp(tk.Tk):
         self._sdb_sort_col = "score"
         self._sdb_sort_asc = False
 
+        self._sdb_tree.bind("<Double-1>", self._on_sdb_double_click)
+        self._sdb_tree.bind("<Return>", self._on_sdb_double_click)
+
+    def _on_sdb_double_click(self, event=None):
+        sel = self._sdb_tree.selection()
+        if not sel:
+            return
+        ticker = self._sdb_tree.set(sel[0], "ticker")
+        if not ticker:
+            return
+        self._ticker_var.set(ticker)
+        self._nb.select(0)
+        self._run_analysis()
+
     def _sdb_sort(self, col):
         if self._sdb_sort_col == col:
             self._sdb_sort_asc = not self._sdb_sort_asc
@@ -10471,7 +10480,7 @@ class StockPredictorApp(tk.Tk):
                 f"Scanning {total} stocks… 0/{total} complete"))
             results = []
             completed = 0
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 futs = {ex.submit(screen_single_stock, t): t for t in universe}
                 for fut in concurrent.futures.as_completed(futs):
                     completed += 1
