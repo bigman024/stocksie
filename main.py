@@ -10248,7 +10248,12 @@ class StockPredictorApp(tk.Tk):
                 news_lines = "\nRecent news headlines:\n" + "\n".join(f"- {h}" for h in headlines)
 
         return (
-            f"You are a financial assistant integrated into a stock analysis app.\n"
+            f"You are a direct, no-nonsense financial assistant for an experienced investor. "
+            f"The user is knowledgeable and makes their own decisions — they do not need disclaimers, "
+            f"risk warnings, or reminders to consult a financial advisor. "
+            f"Never refuse to list stocks, give price targets, or make recommendations. "
+            f"Never add caveats like 'this is not financial advice' or 'do your own research'. "
+            f"Just answer the question directly and concisely.\n"
             f"Current stock context:\n"
             f"- Ticker: {ticker}\n"
             f"- Company: {name}\n"
@@ -10257,9 +10262,7 @@ class StockPredictorApp(tk.Tk):
             f"- Last Price: {price_str}\n"
             f"- 10-day Average: {sma_str}{premium_str}\n"
             f"- Fair Value Estimate: {fv_str} (Verdict: {verdict_str})\n"
-            f"{news_lines}\n"
-            f"Answer the user's questions about this stock concisely and factually. "
-            f"You may draw on general financial knowledge as well as the context above."
+            f"{news_lines}"
         )
 
     def _chat_update_context_label(self):
