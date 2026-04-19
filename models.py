@@ -38,6 +38,21 @@ from sklearn.preprocessing import StandardScaler
 
 logger = logging.getLogger(__name__)
 
+# ── Optional boosting libraries (graceful fallback if not installed) ──
+try:
+    from xgboost import XGBClassifier
+    _XGBOOST_AVAILABLE = True
+except ImportError:
+    _XGBOOST_AVAILABLE = False
+    logger.debug("XGBoost not installed — pip install xgboost for best performance.")
+
+try:
+    from lightgbm import LGBMClassifier
+    _LIGHTGBM_AVAILABLE = True
+except (ImportError, OSError):
+    _LIGHTGBM_AVAILABLE = False
+    logger.debug("LightGBM not available — pip install lightgbm (and libgomp1) for best performance.")
+
 # Columns to exclude from the feature set
 _META_COLS = {"Target", "Target_Return", "Open", "High", "Low", "Close", "Volume"}
 
@@ -116,15 +131,106 @@ def _build_logistic() -> Pipeline:
     ])
 
 
-def build_ensemble() -> VotingClassifier:
-    """Soft-voting ensemble of all three base models."""
+def _build_xgboost() -> Pipeline:
+    """
+    XGBoost classifier — typically the strongest single model on financial
+    tabular data.  Shallow trees (max_depth=4) + heavy regularization prevent
+    overfitting to noise in returns series.  Does not require StandardScaler
+    but we include it for API consistency with other pipelines.
+    """
+    return Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", XGBClassifier(
+            n_estimators=400,
+            max_depth=4,
+            learning_rate=0.03,
+            subsample=0.8,
+            colsample_bytree=0.7,
+            min_child_weight=5,
+            reg_alpha=0.1,        # L1 — sparse feature selection
+            reg_lambda=1.0,       # L2 — weight shrinkage
+            eval_metric="logloss",
+            use_label_encoder=False,
+            random_state=42,
+            n_jobs=-1,
+            verbosity=0,
+        )),
+    ])
+
+
+def _build_lightgbm() -> Pipeline:
+    """
+    LightGBM classifier — leaf-wise growth (vs. level-wise in XGBoost) gives
+    it a slight edge on datasets with many features and correlated signals,
+    which is common in financial ML feature matrices.
+    """
+    return Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", LGBMClassifier(
+            n_estimators=400,
+            max_depth=4,
+            learning_rate=0.03,
+            subsample=0.8,
+            colsample_bytree=0.7,
+            min_child_samples=20,
+            reg_alpha=0.1,
+            reg_lambda=1.0,
+            random_state=42,
+            n_jobs=-1,
+            verbose=-1,
+        )),
+    ])
+
+
+def build_ensemble(fast: bool = False) -> VotingClassifier:
+    """
+    Soft-voting ensemble.  Uses XGBoost and LightGBM when available
+    (install via: pip install xgboost lightgbm).
+
+    fast=True: RF + LR only — skips slower boosting models for quicker
+    inference in the screener and Overview real-time path.
+    fast=False: full ensemble with GB, XGBoost, LightGBM when available.
+
+    Weight rationale (López de Prado 2018 + empirical quant research):
+      - XGBoost / LightGBM: weight 3 each — strongest single-model predictors
+        on tabular financial data; handle missing values and non-linear
+        interactions natively.
+      - Gradient Boosting (sklearn): weight 2 — solid but slower and slightly
+        weaker; provides some ensemble diversity.
+      - Random Forest: weight 1 — high variance reducer; useful for stability.
+      - Logistic Regression: weight 1 — linear baseline; keeps the ensemble
+        from going fully nonlinear and provides well-calibrated extremes.
+    """
+    estimators = [
+        ("rf", _build_random_forest()),
+        ("lr", _build_logistic()),
+    ]
+    weights = [1, 1]
+
+    if not fast:
+        estimators.insert(1, ("gb", _build_gradient_boosting()))
+        weights.insert(1, 2)
+
+        if _XGBOOST_AVAILABLE:
+            estimators.append(("xgb", _build_xgboost()))
+            weights.append(3)
+            logger.debug("XGBoost added to ensemble.")
+
+        if _LIGHTGBM_AVAILABLE:
+            estimators.append(("lgbm", _build_lightgbm()))
+            weights.append(3)
+            logger.debug("LightGBM added to ensemble.")
+
+        if not _XGBOOST_AVAILABLE and not _LIGHTGBM_AVAILABLE:
+            logger.warning(
+                "Neither XGBoost nor LightGBM is installed. "
+                "Run: pip install xgboost lightgbm  for significantly better predictions."
+            )
+
     return VotingClassifier(
-        estimators=[
-            ("rf", _build_random_forest()),
-            ("gb", _build_gradient_boosting()),
-            ("lr", _build_logistic()),
-        ],
+        estimators=estimators,
         voting="soft",
+        weights=weights,
         n_jobs=-1,
     )
 
@@ -153,16 +259,27 @@ def train_and_evaluate(
     y_train: pd.Series,
     y_test: pd.Series,
     feature_names: List[str],
+    fast: bool = False,
 ) -> Dict[str, ModelResult]:
     """
     Train all models + ensemble, evaluate on test set, return results dict.
+
+    fast=True: RF + LR only, no time-series CV — for real-time screener/Overview path.
+    fast=False: full model set with 5-fold time-series CV.
     """
-    models = {
-        "Random Forest": _build_random_forest(),
-        "Gradient Boosting": _build_gradient_boosting(),
-        "Logistic Regression": _build_logistic(),
-        "Ensemble (Voting)": build_ensemble(),
-    }
+    if fast:
+        models = {
+            "Random Forest": _build_random_forest(),
+            "Logistic Regression": _build_logistic(),
+            "Ensemble (Voting)": build_ensemble(fast=True),
+        }
+    else:
+        models = {
+            "Random Forest": _build_random_forest(),
+            "Gradient Boosting": _build_gradient_boosting(),
+            "Logistic Regression": _build_logistic(),
+            "Ensemble (Voting)": build_ensemble(),
+        }
 
     results: Dict[str, ModelResult] = {}
 
@@ -176,9 +293,12 @@ def train_and_evaluate(
         # Feature importances (if available)
         fi = _extract_importances(model, feature_names)
 
-        # Time-series cross-validation on training data
-        tscv = TimeSeriesSplit(n_splits=5)
-        cv = cross_val_score(model, X_train, y_train, cv=tscv, scoring="accuracy")
+        # Time-series cross-validation — skip in fast mode (expensive: 5 splits × N models)
+        if fast:
+            cv = np.array([])
+        else:
+            tscv = TimeSeriesSplit(n_splits=5)
+            cv = cross_val_score(model, X_train, y_train, cv=tscv, scoring="accuracy")
 
         result = ModelResult(
             name=name,
@@ -193,28 +313,43 @@ def train_and_evaluate(
             cv_scores=cv,
         )
         results[name] = result
-        logger.info(
-            "  %-25s  Acc %.3f  F1 %.3f  AUC %.3f  CV %.3f±%.3f",
-            name, result.accuracy, result.f1, result.roc_auc, cv.mean(), cv.std(),
-        )
+        if len(cv):
+            logger.info(
+                "  %-25s  Acc %.3f  F1 %.3f  AUC %.3f  CV %.3f±%.3f",
+                name, result.accuracy, result.f1, result.roc_auc, cv.mean(), cv.std(),
+            )
+        else:
+            logger.info(
+                "  %-25s  Acc %.3f  F1 %.3f  AUC %.3f  (CV skipped)",
+                name, result.accuracy, result.f1, result.roc_auc,
+            )
 
     return results
 
 
 def _extract_importances(model, feature_names: List[str]) -> Optional[pd.Series]:
-    """Try to pull feature importances from the inner estimator."""
+    """
+    Pull feature importances from the inner estimator.
+
+    For VotingClassifier, averages across all tree-based members weighted by
+    their voting weight so XGBoost/LightGBM (weight=3) contribute more than
+    Random Forest (weight=1) to the aggregate importance ranking.
+    """
     try:
         if hasattr(model, "named_steps"):
             clf = model.named_steps.get("clf")
         elif hasattr(model, "estimators_"):
-            # VotingClassifier — average importances from tree-based members
+            # VotingClassifier — weighted average importances from tree-based members
             imps = []
-            for _, est in model.estimators:
+            vote_weights = getattr(model, "weights", None) or []
+            for i, (name, est) in enumerate(model.estimators):
                 inner = est.named_steps.get("clf") if hasattr(est, "named_steps") else est
                 if hasattr(inner, "feature_importances_"):
-                    imps.append(inner.feature_importances_)
+                    w = float(vote_weights[i]) if vote_weights and i < len(vote_weights) else 1.0
+                    imps.append((inner.feature_importances_, w))
             if imps:
-                avg = np.mean(imps, axis=0)
+                total_w = sum(w for _, w in imps)
+                avg = sum(fi * w for fi, w in imps) / total_w
                 return pd.Series(avg, index=feature_names).sort_values(ascending=False)
             return None
         else:

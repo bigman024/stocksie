@@ -10155,6 +10155,9 @@ class StockPredictorApp(tk.Tk):
         tk.Entry(key_row, textvariable=self._chat_apikey_var, show="*",
                  bg=BG_CARD, fg="#cdd6f4", font=("Segoe UI", 9),
                  relief="flat", bd=4, width=42).pack(side="left", padx=(6, 0), ipady=3)
+        tk.Label(key_row,
+                 text='  Type "activate outside information" or "deactivate outside information" to toggle web search.',
+                 font=("Segoe UI", 8), bg=BG, fg=DIM).pack(side="left", padx=(10, 0))
 
         # Separator
         tk.Frame(f, bg=BG_CARD_BORDER, height=1).pack(fill="x")
@@ -10197,8 +10200,16 @@ class StockPredictorApp(tk.Tk):
             activebackground="#00b894", activeforeground="#0f1117")
         send_btn.pack(side="left", padx=(8, 0))
 
+        clear_btn = tk.Button(
+            input_frame, text="Clear", command=self._chat_clear,
+            bg=BG_CARD, fg=DIM, font=("Segoe UI", 10),
+            relief="flat", padx=12, pady=6, cursor="hand2",
+            activebackground=BG_CARD_ALT, activeforeground=FG)
+        clear_btn.pack(side="left", padx=(6, 0))
+
         # Chat message history list for context (last N turns)
         self._chat_messages: list = []
+        self._web_enabled: bool = False
 
     def _chat_append(self, label: str, text: str, label_tag: str, msg_tag: str):
         """Append a labelled message block to the chat history widget."""
@@ -10217,6 +10228,23 @@ class StockPredictorApp(tk.Tk):
             return
         self._chat_input.delete(0, "end")
 
+        # Handle toggle commands — show in history but don't add to LLM context
+        _cmd = user_text.lower().strip()
+        if _cmd == "activate outside information":
+            self._web_enabled = True
+            self._chat_append("You", user_text, "user_label", "user_msg")
+            self._chat_append("Bibi Netanyahu",
+                              "Outside information activated — I'll now include live web search results in my answers.",
+                              "ai_label", "ai_msg")
+            return
+        if _cmd == "deactivate outside information":
+            self._web_enabled = False
+            self._chat_append("You", user_text, "user_label", "user_msg")
+            self._chat_append("Bibi Netanyahu",
+                              "Outside information deactivated — I'll only use data from within the app.",
+                              "ai_label", "ai_msg")
+            return
+
         self._chat_append("You", user_text, "user_label", "user_msg")
         self._chat_append("Bibi Netanyahu", "Thinking…", "ai_label", "thinking_msg")
 
@@ -10227,37 +10255,30 @@ class StockPredictorApp(tk.Tk):
 
         _api_key = self._chat_apikey_var.get().strip()
         _messages_snapshot = list(self._chat_messages)
-
-        _WEB_TRIGGERS = (
-            "search", "look up", "look it up", "find out", "check online",
-            "search online", "search the web", "search the internet",
-            "outside information", "outside info", "outside of this", "outside the app",
-            "outside the software", "outside data", "outside source",
-            "external", "from the web", "from the internet", "browse",
-            "google", "latest news", "recent news",
-            "what does the internet", "what do sources say",
-        )
-        _wants_web = any(t in user_text.lower() for t in _WEB_TRIGGERS)
+        _web_enabled_snapshot = self._web_enabled
 
         def _worker():
             try:
                 from llm_clients import create_llm_client
                 system_prompt = self._chat_build_system_prompt()
+                system_prompt += (
+                    "\n\nIMPORTANT: At the end of every response, add a short 1-3 sentence "
+                    "summary starting with '**Summary:**'."
+                )
 
                 final_user_text = user_text
-                if _wants_web:
+                if _web_enabled_snapshot:
                     ticker = (self._ticker or "").strip().upper()
-                    query = user_text
-                    web_ctx = _chat_web_search(query, ticker)
+                    web_ctx = _chat_web_search(user_text, ticker)
                     if web_ctx:
                         final_user_text = (
                             user_text
                             + "\n\n[WEB SEARCH RESULTS — use these to answer]\n"
                             + web_ctx
                         )
-                        system_prompt = system_prompt + (
-                            "\n\nNOTE: The user has requested outside information. "
-                            "Web search results are appended to their message — use them freely."
+                        system_prompt += (
+                            "\n\nOutside information is active. "
+                            "Web search results are appended to the user's message — use them freely."
                         )
 
                 client = create_llm_client("openrouter_free", max_tokens=1500,
@@ -10290,6 +10311,12 @@ class StockPredictorApp(tk.Tk):
             self._chat_history.insert("end", f"{text}\n", tag)
         self._chat_history.config(state="disabled")
         self._chat_history.see("end")
+
+    def _chat_clear(self):
+        self._chat_messages = []
+        self._chat_history.config(state="normal")
+        self._chat_history.delete("1.0", "end")
+        self._chat_history.config(state="disabled")
 
     def _chat_build_system_prompt(self) -> str:
         """Build a system prompt from the currently loaded stock data."""
