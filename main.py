@@ -10148,13 +10148,8 @@ class StockPredictorApp(tk.Tk):
                 from llm_clients import create_llm_client
                 system_prompt = self._chat_build_system_prompt()
                 client = create_llm_client("anthropic", thinking="quick")
-                # Build full conversation for context (last 10 turns)
-                history_text = "\n".join(
-                    f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
-                    for m in self._chat_messages[:-1]
-                )
-                full_user = (f"{history_text}\nUser: {user_text}").strip() if history_text else user_text
-                response = client.chat(system_prompt, full_user)
+                messages = self._chat_messages[:-1] + [{"role": "user", "content": user_text}]
+                response = client.chat_messages(system_prompt, messages)
                 self._chat_messages.append({"role": "assistant", "content": response})
                 if len(self._chat_messages) > 20:
                     self._chat_messages = self._chat_messages[-20:]
@@ -14154,7 +14149,9 @@ class StockPredictorApp(tk.Tk):
         self._chat_update_context_label()
 
         # ── Switch to Overview so user sees the stock analysis page ──
-        self._nb.select(0)  # 0 = Overview
+        # Don't redirect if user is actively in the Chat tab (index 5)
+        if self._nb.index(self._nb.select()) != 5:
+            self._nb.select(0)  # 0 = Overview
 
         # ── Auto-jump to Overview if triggered from screener ────────
         if self._jump_after_analysis:

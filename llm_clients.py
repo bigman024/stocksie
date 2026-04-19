@@ -81,6 +81,9 @@ class AnthropicClient(BaseLLMClient):
     """Client for Anthropic Claude models."""
 
     def chat(self, system_prompt: str, user_message: str) -> str:
+        return self.chat_messages(system_prompt, [{"role": "user", "content": user_message}])
+
+    def chat_messages(self, system_prompt: str, messages: list) -> str:
         try:
             import anthropic
         except ImportError:
@@ -92,7 +95,7 @@ class AnthropicClient(BaseLLMClient):
             model=self.model,
             max_tokens=self.kwargs.get("max_tokens", 4096),
             system=system_prompt,
-            messages=[{"role": "user", "content": user_message}],
+            messages=messages,
         )
         return self._normalize(msg.content)
 
