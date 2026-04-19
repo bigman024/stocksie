@@ -7137,6 +7137,7 @@ class StockPredictorApp(tk.Tk):
         self._feature_df = None
         self._model_results = None
         self._last_flags = []
+        self._last_combined_score = None
         self._flags = []
         self._ticker = ""
         self._news_items = []
@@ -10262,22 +10263,16 @@ class StockPredictorApp(tk.Tk):
             p_score = a_score = None
             a_zone = "N/A"
 
-        # Combined score from current model results
+        # Combined score — use the value already computed by _update_ui (same as Quick Stats display)
+        cs = getattr(self, "_last_combined_score", None)
+        combined_score_str = f"{cs:.0f}" if cs is not None else "N/A"
         results = getattr(self, "_model_results", None)
-        direction = None
-        confidence = None
-        combined_score_str = "N/A"
         best_acc_str = "N/A"
         roc_str = "N/A"
         if results:
             try:
                 best_name = max(results, key=lambda k: results[k].f1)
                 r = results[best_name]
-                direction = getattr(r, "direction", None)
-                confidence = getattr(r, "confidence", None)
-                if direction is not None and confidence is not None:
-                    cs = round(float(confidence) * 100 if direction == 1 else (1 - float(confidence)) * 100, 1)
-                    combined_score_str = f"{cs:.0f}"
                 best_acc_str = f"{r.accuracy * 100:.1f}%"
                 roc_str = f"{r.roc_auc:.3f}"
             except Exception:
@@ -13241,6 +13236,8 @@ class StockPredictorApp(tk.Tk):
             self._model_results = results
             self._last_flags = flags
             confidence = float(confidence)
+            self._last_combined_score = round(
+                confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
             self._news_items = news_items
 
             self._multi_horizon_pending = True
