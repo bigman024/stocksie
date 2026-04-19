@@ -10160,7 +10160,7 @@ class StockPredictorApp(tk.Tk):
         def _worker():
             try:
                 from llm_clients import create_llm_client
-                client = create_llm_client("openrouter_free", max_tokens=600,
+                client = create_llm_client("openrouter_free", max_tokens=1500,
                                            api_key=_api_key or None)
                 messages = self._chat_messages[:-1] + [{"role": "user", "content": user_text}]
                 response = client.chat_messages(system_prompt, messages)
