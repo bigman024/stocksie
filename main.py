@@ -3920,17 +3920,23 @@ def _fetch_movers(universe="S&P 500 Large Cap", top_n=10, max_price=None):
 
         def _fetch_one(t):
             try:
-                fi = yf.Ticker(t).fast_info
+                tk_obj = yf.Ticker(t)
+                fi = tk_obj.fast_info
                 price = getattr(fi, "last_price", None)
                 prev = getattr(fi, "previous_close", None)
                 if not price or not prev or prev == 0:
                     return None
+                try:
+                    sector = tk_obj.info.get("sector", "") or ""
+                except Exception:
+                    sector = ""
                 return {
                     "ticker": t,
                     "company": "",
                     "price": float(price),
                     "chg_pct": (float(price) / float(prev) - 1) * 100,
                     "volume": int(getattr(fi, "three_month_average_volume", 0) or 0),
+                    "sector": sector,
                 }
             except Exception:
                 return None
@@ -4385,6 +4391,7 @@ FONT_H3 = ("Segoe UI", 11, "bold")
 FONT_SM = ("Segoe UI", 9)
 FONT_XS = ("Segoe UI", 8)
 FONT_MONO = ("Consolas", 10)
+PRICE_JUMP_THRESHOLD_PCT = 15.0  # % 1-day change that triggers the price-jump alert badge
 FONT_MONO_SM = ("Consolas", 9)
 
 
@@ -7768,7 +7775,7 @@ class StockPredictorApp(tk.Tk):
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_movers, text="  Movers  ")
-        self._nb.add(self._tab_industry, text="  Industry Search  ")
+        self._nb.add(self._tab_industry, text="  Sector Search  ")
         self._nb.add(self._tab_ai, text="  AI Analyst  ")
 
         self._build_screener()
@@ -8958,20 +8965,23 @@ class StockPredictorApp(tk.Tk):
             vals = list(tree.item(iid, "values"))
             if len(vals) < 9:
                 continue
-            ticker = str(vals[1]).strip().upper()
-            if not ticker:
+            raw_ticker = str(vals[1]).strip().lstrip("⚡").strip().upper()
+            if not raw_ticker:
                 continue
-            data = self._live_prices.get(ticker)
+            data = self._live_prices.get(raw_ticker)
             if data is None:
                 continue
             new_price, day_pct, _ts = data
             new_live = f"${new_price:,.2f}"
             day_sign = "+" if day_pct >= 0 else ""
-            new_day = f"{day_sign}{day_pct:.2f}%"
+            is_jump = day_pct >= PRICE_JUMP_THRESHOLD_PCT
+            new_day = f"⚡ {day_sign}{day_pct:.2f}%" if is_jump else f"{day_sign}{day_pct:.2f}%"
+            new_ticker = f"⚡ {raw_ticker}" if is_jump else raw_ticker
             if str(vals[7]) != new_live or str(vals[8]) != new_day:
+                vals[1] = new_ticker
                 vals[7] = new_live
                 vals[8] = new_day
-                tree.item(iid, values=vals)
+                tree.item(iid, values=vals, tags=("price_jump",) if is_jump else ())
 
     # ── Buy & Sell Targets paint ────────────────────────────────────────
     def _paint_buy_sell_targets(self, targets: buy_sell_targets.BuySellTargets):
@@ -9404,6 +9414,7 @@ class StockPredictorApp(tk.Tk):
                 command=lambda col=c: self._launch_rec_sort_by(col),
             )
             self._launch_rec_tree.column(c, width=_lw[c], anchor="w")
+        self._launch_rec_tree.tag_configure("price_jump", foreground="#ffd700", background="#3d2800")
         self._launch_rec_tree.pack(fill="x", pady=(6, 0))
         self._launch_rec_tree.bind("<Double-1>", self._on_launch_rec_double_click)
 
@@ -9474,7 +9485,11 @@ class StockPredictorApp(tk.Tk):
             font=FONT_XS, bg=BG_CARD, fg=DIM, wraplength=480, justify="left",
         ).pack(side="left", padx=(8, 0))
 
-        # Screener filter state + controls (strategy preset filter removed — use column sort + other filters)
+        # Screener filter state — simplified to insider-relevant filters only
+        self._screener_sector_filter_var = tk.StringVar(value="All")
+        self._screener_insider_score_var = tk.StringVar(value="Any")
+        self._screener_activity_var = tk.StringVar(value="All")
+        # Keep these vars initialised so legacy code referencing them doesn't crash
         self._screener_volume_sort_var = tk.StringVar(value="No filter")
         self._screener_price_sort_var = tk.StringVar(value="No filter")
         self._screener_fair_value_filter_var = tk.StringVar(value="No filter")
@@ -9487,58 +9502,28 @@ class StockPredictorApp(tk.Tk):
         self._screener_signal_tab_var = tk.StringVar(value="All")
         self._screener_asset_tab_var = tk.StringVar(value="All")
 
-        _vol_sort_vals = ["No filter", "Lowest to highest", "Highest to lowest", "Tactical score (high first)"]
-        _price_sort_vals = ["No filter", "Lowest to highest", "Highest to lowest"]
-        _fv_vals = ["No filter", "Undervalued only", "Overvalued only", "Fair value only"]
-        _st_fv_vals = ["No filter", "Below 10d avg only", "Near 10d avg only", "Above 10d avg only"]
-        _tac_f_vals = ["No filter", "A-tier only", "B+ only", "Movers (score ≥60)"]
-        _tac_sort_vals = ["No filter", "Highest to lowest", "Lowest to highest"]
-        _vtrend_vals = ["No filter", "Rising", "Falling", "No change"]
-        _perf_vals = ["No filter", "Up", "Down", "Neutral"]
-        _tf_vals = ["Today", "Week", "Month", "Year"]
-        _sig_vals = ["All", "Buy", "Short", "Mixed/Unknown"]
-        _asset_vals = ["All", "Stocks", "Crypto", "Forex", "Commodities", "ETFs", "Bonds", "CDs"]
-
         def _screener_filter_trace(*_a):
             self.after_idle(self._apply_screener_show_limit)
 
         fr1 = tk.Frame(ctrl, bg=BG_CARD)
-        fr1.pack(fill="x", pady=(6, 2))
-        for lbl, var, vals, w in (
-            ("Volume:", self._screener_volume_sort_var, _vol_sort_vals, 18),
-            ("Price:", self._screener_price_sort_var, _price_sort_vals, 14),
-            ("Fair value:", self._screener_fair_value_filter_var, _fv_vals, 16),
-        ):
-            tk.Label(fr1, text=lbl, font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
-            cb = ttk.Combobox(fr1, textvariable=var, values=vals, state="readonly", width=w, font=FONT_XS)
-            cb.pack(side="left", padx=(0, 10))
-            var.trace_add("write", _screener_filter_trace)
+        fr1.pack(fill="x", pady=(6, 4))
+        tk.Label(fr1, text="Min Score:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        ttk.Combobox(fr1, textvariable=self._screener_insider_score_var,
+            values=["Any", "30+", "50+", "70+", "90+"],
+            state="readonly", width=6, font=FONT_SM).pack(side="left", padx=(0, 14))
+        self._screener_insider_score_var.trace_add("write", _screener_filter_trace)
 
-        fr2 = tk.Frame(ctrl, bg=BG_CARD)
-        fr2.pack(fill="x", pady=(0, 2))
-        for lbl, var, vals, w in (
-            ("10d FV:", self._screener_short_term_fv_filter_var, _st_fv_vals, 18),
-            ("Tactical:", self._screener_tactical_filter_var, _tac_f_vals, 18),
-            ("TAC sort:", self._screener_tac_sort_var, _tac_sort_vals, 16),
-            ("Freq Δ:", self._screener_volume_trend_var, _vtrend_vals, 12),
-        ):
-            tk.Label(fr2, text=lbl, font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
-            cb = ttk.Combobox(fr2, textvariable=var, values=vals, state="readonly", width=w, font=FONT_XS)
-            cb.pack(side="left", padx=(0, 10))
-            var.trace_add("write", _screener_filter_trace)
+        tk.Label(fr1, text="Activity:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        ttk.Combobox(fr1, textvariable=self._screener_activity_var,
+            values=["All", "Buying only", "Selling only", "Mixed"],
+            state="readonly", width=12, font=FONT_SM).pack(side="left", padx=(0, 14))
+        self._screener_activity_var.trace_add("write", _screener_filter_trace)
 
-        fr3 = tk.Frame(ctrl, bg=BG_CARD)
-        fr3.pack(fill="x", pady=(0, 4))
-        for lbl, var, vals, w in (
-            ("Perf:", self._screener_performance_var, _perf_vals, 10),
-            ("TF:", self._screener_timeframe_var, _tf_vals, 8),
-            ("Signal:", self._screener_signal_tab_var, _sig_vals, 14),
-            ("Asset:", self._screener_asset_tab_var, _asset_vals, 12),
-        ):
-            tk.Label(fr3, text=lbl, font=FONT_XS, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
-            cb = ttk.Combobox(fr3, textvariable=var, values=vals, state="readonly", width=w, font=FONT_XS)
-            cb.pack(side="left", padx=(0, 10))
-            var.trace_add("write", _screener_filter_trace)
+        tk.Label(fr1, text="Sector:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        self._scr_sector_cb = ttk.Combobox(fr1, textvariable=self._screener_sector_filter_var,
+            values=["All"], state="readonly", width=18, font=FONT_SM)
+        self._scr_sector_cb.pack(side="left", padx=(0, 10))
+        self._screener_sector_filter_var.trace_add("write", _screener_filter_trace)
 
         # ── Progress / info card ─────────────────────────────────────
         _, info_card = _make_card(f, title=None, padx=12, pady=6,
@@ -9593,11 +9578,8 @@ class StockPredictorApp(tk.Tk):
         style.map("Screener.Treeview",
                    background=[("selected", "#2a3050")])
 
-        scr_cols = ("Rank", "Signal", "1-2w", "Ticker", "Company", "Sector", "Price", "Div Yield",
-                    "Day %", "1w %", "1m %", "1y %", "Score", "Insider", "ML %", "Buys", "Sells", "Net",
-                    "Key Insiders", "Last Trade", "Since Buy %", "Vol", "Freq Δ",
-                    "Valuation", "Fair $", "10d", "ST Fair $", "Tac", "Tr", "ATR%", "RVOL", "$ADV",
-                    "Alerts", "Type")
+        scr_cols = ("#", "Ticker", "Company", "Sector", "Price", "Day %",
+                    "Insider Score", "Insiders", "Activity", "Last Trade", "Since Buy %")
         self._screener_scr_cols = scr_cols
         self._screener_sort_column = None
         self._screener_sort_desc = False
@@ -9610,12 +9592,9 @@ class StockPredictorApp(tk.Tk):
 
         # Column widths
         col_widths = {
-            "Rank": 45, "Signal": 95, "1-2w": 200, "Ticker": 65, "Company": 130, "Sector": 90,
-            "Price": 80, "Div Yield": 58, "Day %": 65, "1w %": 58, "1m %": 58, "1y %": 58, "Score": 55, "Insider": 55, "ML %": 50,
-            "Buys": 42, "Sells": 42, "Net": 42, "Key Insiders": 160, "Last Trade": 85,
-            "Since Buy %": 80, "Vol": 58, "Freq Δ": 52, "Valuation": 95, "Fair $": 72, "10d": 52, "ST Fair $": 72,
-            "Tac": 42, "Tr": 32, "ATR%": 48, "RVOL": 44, "$ADV": 52, "Alerts": 45,
-            "Type": 72,
+            "#": 40, "Ticker": 80, "Company": 160, "Sector": 110,
+            "Price": 80, "Day %": 80, "Insider Score": 90,
+            "Insiders": 200, "Activity": 220, "Last Trade": 90, "Since Buy %": 90,
         }
         for c in scr_cols:
             self._screen_tree.heading(
@@ -9623,7 +9602,7 @@ class StockPredictorApp(tk.Tk):
                 command=lambda col=c: self._screener_open_column_sort_menu(col),
             )
             w = col_widths.get(c, 70)
-            anchor = "w" if c in ("Company", "Key Insiders", "Sector", "Signal", "1-2w") else "center"
+            anchor = "w" if c in ("Company", "Insiders", "Activity", "Sector") else "center"
             self._screen_tree.column(c, width=w, anchor=anchor, minwidth=35)
 
         # Scrollbar
@@ -9638,16 +9617,12 @@ class StockPredictorApp(tk.Tk):
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
 
-        # Configure tag colors for signal levels
-        self._screen_tree.tag_configure("strong_buy", background="#0d3320", foreground="#00d4aa")
-        self._screen_tree.tag_configure("buy", background="#1a2e1a", foreground="#7bed9f")
-        self._screen_tree.tag_configure("neutral", background="#2d2a1a", foreground="#ffd43b")
-        self._screen_tree.tag_configure("sell", background="#2e1a1a", foreground="#ff9f43")
-        self._screen_tree.tag_configure("strong_sell", background="#3d1515", foreground="#ff4757")
-        # Change-tracking
-        self._screen_tree.tag_configure("score_up", background="#0a3d1f")
-        self._screen_tree.tag_configure("score_down", background="#3d1515")
-        self._screen_tree.tag_configure("new_entry", background="#1a1a3d")
+        # Configure tag colors for insider activity
+        self._screen_tree.tag_configure("buying",    foreground="#00d4aa", background="#0d2e1f")
+        self._screen_tree.tag_configure("selling",   foreground="#ff4757", background="#2e1515")
+        self._screen_tree.tag_configure("mixed",     foreground="",        background="")
+        self._screen_tree.tag_configure("hold",      foreground="#ffffff", background="")
+        self._screen_tree.tag_configure("price_jump", foreground="#ffd700", background="#3d2800")
 
         # ── Row interaction: click to select, double-click to analyze, right-click menu ─
         self._screen_tree.bind("<<TreeviewSelect>>", self._on_screener_select)
@@ -10413,6 +10388,8 @@ class StockPredictorApp(tk.Tk):
     def _build_movers(self):
         """Build Movers tab: Daily Price Jumps screener + Top Movers panels."""
         self._movers_last_refresh = 0.0
+        self._movers_gainers_data = []
+        self._movers_losers_data  = []
         self._jumps_last_refresh  = 0.0
         self._jumps_data          = []
         self._jumps_sort_col      = "chg_pct"
@@ -10467,14 +10444,21 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_CARD, fg=DIM)
         self._jumps_status_lbl.pack(side="left", padx=(4, 0))
 
+        tk.Label(jctrl, text="Sector:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(16, 4))
+        self._jumps_sector_var = tk.StringVar(value="All")
+        self._jumps_sector_cb = ttk.Combobox(jctrl, textvariable=self._jumps_sector_var,
+            values=["All"], state="readonly", width=18, font=FONT_SM)
+        self._jumps_sector_cb.pack(side="left", padx=(0, 8))
+        self._jumps_sector_cb.bind("<<ComboboxSelected>>", lambda e: self._jumps_apply_filter())
+
         jframe = tk.Frame(jf, bg=BG)
         jframe.pack(fill="both", expand=True, padx=16, pady=(8, 16))
 
-        jcols = ("ticker", "company", "price", "chg_pct", "volume", "sector")
+        jcols = ("ticker", "company", "price", "chg_pct", "volume", "sector", "alert")
         jlabels = {"ticker": "Ticker", "company": "Company", "price": "Price",
-                   "chg_pct": "% Change", "volume": "Volume", "sector": "Sector"}
+                   "chg_pct": "% Change", "volume": "Volume", "sector": "Sector", "alert": "Alert"}
         jwidths = {"ticker": 70, "company": 200, "price": 75,
-                   "chg_pct": 85, "volume": 90, "sector": 160}
+                   "chg_pct": 85, "volume": 90, "sector": 160, "alert": 80}
 
         style = ttk.Style()
         style.configure("Jumps.Treeview", background=BG_CARD, foreground=FG,
@@ -10544,15 +10528,22 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_CARD, fg=DIM)
         self._movers_status_lbl.pack(side="left", padx=(4, 0))
 
+        tk.Label(ctrl, text="Sector:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(16, 4))
+        self._movers_sector_var = tk.StringVar(value="All")
+        self._movers_sector_cb = ttk.Combobox(ctrl, textvariable=self._movers_sector_var,
+            values=["All"], state="readonly", width=18, font=FONT_SM)
+        self._movers_sector_cb.pack(side="left", padx=(0, 8))
+        self._movers_sector_cb.bind("<<ComboboxSelected>>", lambda e: self._movers_apply_filter())
+
         tables = tk.Frame(mf, bg=BG)
         tables.pack(fill="both", expand=True, padx=16, pady=(8, 16))
         tables.columnconfigure(0, weight=1)
         tables.columnconfigure(1, weight=1)
 
-        cols = ("ticker", "company", "price", "chg_pct", "volume")
+        cols = ("ticker", "company", "price", "chg_pct", "volume", "alert")
         col_labels = {"ticker": "Ticker", "company": "Company",
-                      "price": "Price", "chg_pct": "% Change", "volume": "Volume"}
-        col_widths  = {"ticker": 70, "company": 160, "price": 80, "chg_pct": 80, "volume": 90}
+                      "price": "Price", "chg_pct": "% Change", "volume": "Volume", "alert": "Alert"}
+        col_widths  = {"ticker": 70, "company": 160, "price": 80, "chg_pct": 80, "volume": 90, "alert": 80}
 
         style2 = ttk.Style()
         style2.configure("Movers.Treeview", background=BG_CARD, foreground=FG,
@@ -10618,6 +10609,9 @@ class StockPredictorApp(tk.Tk):
                 self._jumps_last_refresh = time.time()
                 self._jumps_status_lbl.configure(
                     text="{} stocks found  |  {}".format(len(results), time.strftime("%H:%M:%S")), fg=DIM)
+                sectors = sorted({r.get("sector", "") for r in results if r.get("sector")})
+                self._jumps_sector_cb["values"] = ["All"] + sectors
+                self._jumps_sector_var.set("All")
                 self._jumps_populate(results)
             self.after(0, _update)
         threading.Thread(target=_worker, daemon=True).start()
@@ -10641,9 +10635,10 @@ class StockPredictorApp(tk.Tk):
         for r in rows:
             pct = r.get("chg_pct", 0)
             tag = "huge" if pct >= 100 else "big" if pct >= 50 else "norm"
+            badge = "⚡⚡⚡ HUGE" if pct >= 100 else "⚡⚡ BIG" if pct >= 50 else "⚡ JUMP"
             self._jumps_tv.insert("", "end", tags=(tag,), values=(
                 r["ticker"], r.get("company",""), _fp(r.get("price")),
-                _fc(pct), _fv(r.get("volume")), r.get("sector",""),
+                _fc(pct), _fv(r.get("volume")), r.get("sector",""), badge,
             ))
 
     def _jumps_sort_by(self, col):
@@ -10660,7 +10655,49 @@ class StockPredictorApp(tk.Tk):
                 except: return 0.0
             return str(v).lower()
         self._jumps_data.sort(key=_k, reverse=not self._jumps_sort_asc)
-        self._jumps_populate(self._jumps_data)
+        self._jumps_apply_filter()
+
+    def _movers_apply_filter(self):
+        """Filter the Top Movers tables by the selected sector."""
+        sel = self._movers_sector_var.get()
+        gainers = getattr(self, "_movers_gainers_data", [])
+        losers = getattr(self, "_movers_losers_data", [])
+        if sel != "All":
+            gainers = [r for r in gainers if r.get("sector", "") == sel]
+            losers = [r for r in losers if r.get("sector", "") == sel]
+        for tv, rows, tag in (
+            (self._movers_gainers_tv, gainers, "gainer"),
+            (self._movers_losers_tv, losers, "loser"),
+        ):
+            tv.delete(*tv.get_children())
+            for r in rows:
+                pct = r.get("chg_pct", 0)
+                badge = "⚡ JUMP" if abs(pct) >= PRICE_JUMP_THRESHOLD_PCT else ""
+                try:
+                    pct_str = "{:+.2f}%".format(float(pct))
+                except (TypeError, ValueError):
+                    pct_str = "n/a"
+                try:
+                    price_str = "${:.2f}".format(float(r.get("price", 0)))
+                except (TypeError, ValueError):
+                    price_str = "n/a"
+                try:
+                    n = int(r.get("volume", 0))
+                    vol_str = "{:.1f}M".format(n/1e6) if n >= 1_000_000 else "{:.0f}K".format(n/1e3) if n >= 1_000 else str(n)
+                except (TypeError, ValueError):
+                    vol_str = "n/a"
+                tv.insert("", "end", tags=(tag,), values=(
+                    r["ticker"], r.get("company", ""), price_str, pct_str, vol_str, badge,
+                ))
+
+    def _jumps_apply_filter(self):
+        """Filter the price jumps table by the selected sector."""
+        sel = self._jumps_sector_var.get()
+        if sel == "All":
+            filtered = self._jumps_data
+        else:
+            filtered = [r for r in self._jumps_data if r.get("sector", "") == sel]
+        self._jumps_populate(filtered)
 
     def _on_tab_changed(self, event=None):
         import time
@@ -10694,6 +10731,12 @@ class StockPredictorApp(tk.Tk):
                     text="Last updated: " + ts + "  (" + str(count) + " stocks)", fg=DIM
                 )
                 self._movers_last_refresh = time.time()
+                self._movers_gainers_data = gainers
+                self._movers_losers_data = losers
+                all_movers = gainers + losers
+                sectors = sorted({r.get("sector", "") for r in all_movers if r.get("sector")})
+                self._movers_sector_cb["values"] = ["All"] + sectors
+                self._movers_sector_var.set("All")
 
                 def _fmt_pct(v):
                     try:
@@ -10724,82 +10767,352 @@ class StockPredictorApp(tk.Tk):
                 ):
                     tv.delete(*tv.get_children())
                     for r in rows:
+                        pct = r.get("chg_pct", 0)
+                        badge = "⚡ JUMP" if abs(pct) >= PRICE_JUMP_THRESHOLD_PCT else ""
                         tv.insert("", "end", tags=(tag,), values=(
                             r["ticker"],
                             r.get("company", ""),
                             _fmt_price(r.get("price")),
-                            _fmt_pct(r.get("chg_pct")),
+                            _fmt_pct(pct),
                             _fmt_vol(r.get("volume")),
+                            badge,
                         ))
 
             self.after(0, _update)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _build_industry_search(self):
-        """Build the Industry Search tab."""
-        ind_canvas = tk.Canvas(self._tab_industry, bg=BG, highlightthickness=0)
-        ind_scroll = ttk.Scrollbar(self._tab_industry, orient="vertical", command=ind_canvas.yview)
-        self._industry_inner = tk.Frame(ind_canvas, bg=BG)
-        self._industry_inner.bind(
-            "<Configure>",
-            lambda e: ind_canvas.configure(scrollregion=ind_canvas.bbox("all")),
-        )
-        ind_canvas.create_window((0, 0), window=self._industry_inner, anchor="nw", tags="inner")
-        ind_canvas.configure(yscrollcommand=ind_scroll.set)
-        ind_canvas.pack(side="left", fill="both", expand=True)
-        ind_scroll.pack(side="right", fill="y")
-        ind_canvas.bind("<Configure>", lambda e: ind_canvas.itemconfig("inner", width=e.width))
+    # GICS sectors only — sub-sectors/industries appear in results automatically
+    _SECTOR_BUTTONS = [
+        ("All Sectors",            "trending"),
+        ("Technology",             "Technology"),
+        ("Financials",             "Financials"),
+        ("Healthcare",             "Healthcare"),
+        ("Industrials",            "Industrials"),
+        ("Energy",                 "Energy"),
+        ("Consumer Discretionary", "Consumer Discretionary"),
+        ("Consumer Staples",       "Consumer Staples"),
+        ("Materials",              "Materials"),
+        ("Real Estate",            "Real Estate"),
+        ("Utilities",              "Utilities"),
+        ("Communication Services", "Communication Services"),
+    ]
 
-        f = self._industry_inner
+    # Maps each sector key → list of (sub-sector name, ETF symbol)
+    # Used by _industry_search_worker when a specific sector is selected
+    _SECTOR_TO_ETFS = {
+        "Technology": [
+            ("Semiconductors",    "SOXX"),
+            ("AI & Robotics",     "BOTZ"),
+            ("Cloud Computing",   "SKYY"),
+            ("Cybersecurity",     "CIBR"),
+            ("Software",          "IGV"),
+        ],
+        "Financials": [
+            ("Banking",           "KBE"),
+            ("Fintech",           "FINX"),
+            ("Insurance",         "KIE"),
+            ("Brokers & Dealers", "IAI"),
+        ],
+        "Healthcare": [
+            ("Biotech",           "XBI"),
+            ("Pharmaceuticals",   "XPH"),
+            ("Medical Devices",   "IHI"),
+            ("Health Services",   "IHF"),
+        ],
+        "Industrials": [
+            ("Defense",           "ITA"),
+            ("Aerospace",         "PPA"),
+            ("Infrastructure",    "PAVE"),
+            ("Transport",         "IYT"),
+        ],
+        "Energy": [
+            ("Oil & Gas",         "XLE"),
+            ("Clean Energy",      "ICLN"),
+            ("Solar",             "TAN"),
+            ("Nuclear",           "NLR"),
+        ],
+        "Consumer Discretionary": [
+            ("E-Commerce",        "IBUY"),
+            ("Retail",            "XRT"),
+            ("Autos & EVs",       "DRIV"),
+            ("Gaming",            "HERO"),
+        ],
+        "Consumer Staples": [
+            ("Food & Beverage",   "PBJ"),
+            ("Household Products","EXI"),
+        ],
+        "Materials": [
+            ("Gold & Metals",     "GDX"),
+            ("Mining",            "PICK"),
+            ("Lithium",           "LIT"),
+            ("Steel",             "SLX"),
+        ],
+        "Real Estate": [
+            ("REITs",             "VNQ"),
+            ("Commercial RE",     "REM"),
+        ],
+        "Utilities": [
+            ("Utilities",         "XLU"),
+            ("Water",             "PHO"),
+        ],
+        "Communication Services": [
+            ("Streaming & Media", "COMM"),
+            ("Telecom 5G",        "FIVG"),
+            ("Social Media",      "SOCL"),
+        ],
+    }
+
+    def _build_industry_search(self):
+        """Build the Sector Search tab."""
+        f = self._tab_industry
 
         # ── Header ───────────────────────────────────────────────────
         hdr_frame = tk.Frame(f, bg=BG)
-        hdr_frame.pack(fill="x", padx=12, pady=(12, 0))
-        tk.Label(hdr_frame, text="Industry Search", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+        hdr_frame.pack(fill="x", padx=16, pady=(14, 0))
+        tk.Label(hdr_frame, text="Sector Search", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+        tk.Label(hdr_frame, text="  Find the hottest stocks in any sector, ranked by 1-day performance",
+                 font=FONT_SM, bg=BG, fg=DIM).pack(side="left")
 
-        # ── Search bar ───────────────────────────────────────────────
-        _, search_card = _make_card(f, title=None, padx=14, pady=10, margin_x=12, margin_y=(8, 4))
-
+        # ── Search bar ────────────────────────────────────────────────
+        _, search_card = _make_card(f, title=None, padx=14, pady=10, margin_x=12, margin_y=(10, 4))
         search_row = tk.Frame(search_card, bg=BG_CARD)
         search_row.pack(fill="x")
-        tk.Label(search_row, text="Search:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 6))
-        self._industry_query_var = tk.StringVar()
-        entry = tk.Entry(
-            search_row, textvariable=self._industry_query_var,
+        self._sector_search_var = tk.StringVar()
+        search_entry = tk.Entry(search_row, textvariable=self._sector_search_var,
             font=FONT, bg=BG_SECTION, fg=FG, insertbackground=FG,
-            relief="flat", bd=4, width=42,
-        )
-        entry.pack(side="left", padx=(0, 8))
-        entry.bind("<Return>", lambda e: self._run_industry_search())
-        self._industry_search_btn = tk.Button(
-            search_row, text="Search", font=("Segoe UI", 10, "bold"),
-            bg=ACCENT, fg="#000", activebackground="#00b894",
-            relief="flat", padx=14, pady=3, cursor="hand2",
-            command=self._run_industry_search,
-        )
-        self._industry_search_btn.pack(side="left")
+            relief="flat", bd=4, width=40)
+        search_entry.pack(side="left", padx=(0, 8))
+        search_entry.bind("<Return>", lambda e: self._sector_query_run())
+        self._sector_search_btn = tk.Button(search_row, text="Search",
+            font=("Segoe UI", 10, "bold"), bg=ACCENT, fg="#000",
+            activebackground="#00b894", relief="flat", padx=14, pady=3,
+            cursor="hand2", command=self._sector_query_run)
+        self._sector_search_btn.pack(side="left", padx=(0, 8))
+        tk.Button(search_row, text="Clear", font=FONT_SM,
+            bg=BG_SECTION, fg=DIM, activebackground=BG_CARD_BORDER,
+            relief="flat", padx=10, pady=3, cursor="hand2",
+            command=self._sector_search_clear).pack(side="left", padx=(0, 12))
+        tk.Label(search_row,
+            text='Try: "weed stocks"  "quantum computing"  "defense"  "solar energy"',
+            font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left")
+
+        # ── Sector button grid ────────────────────────────────────────
+        _, btn_card = _make_card(f, title=None, padx=14, pady=10, margin_x=12, margin_y=(0, 6))
+        self._sector_btn_refs = {}
+        row_frame = None
+        per_row = 6
+        for i, (label, key) in enumerate(self._SECTOR_BUTTONS):
+            if i % per_row == 0:
+                row_frame = tk.Frame(btn_card, bg=BG_CARD)
+                row_frame.pack(fill="x", pady=(0, 6))
+            btn = tk.Button(
+                row_frame, text=label, font=FONT_SM,
+                bg=BG_SECTION, fg=ACCENT, activebackground=BG_CARD_BORDER,
+                relief="flat", padx=12, pady=5, cursor="hand2",
+                command=lambda k=key, lbl=label: self._sector_search_run(k, lbl),
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._sector_btn_refs[key] = btn
+
+        # ── Status bar ───────────────────────────────────────────────
+        status_frame = tk.Frame(f, bg=BG_CARD, pady=4)
+        status_frame.pack(fill="x", padx=12, pady=(0, 4))
         self._industry_status_lbl = tk.Label(
-            search_row, text='Try: "quantum computing stocks" or "trending industries"',
+            status_frame,
+            text="Select a sector above to see the hottest stocks right now.",
             font=FONT_SM, bg=BG_CARD, fg=DIM,
         )
-        self._industry_status_lbl.pack(side="left", padx=(14, 0))
+        self._industry_status_lbl.pack(side="left", padx=(8, 0))
 
-        # ── Quick suggestion chips ───────────────────────────────────
-        chip_frame = tk.Frame(search_card, bg=BG_CARD)
-        chip_frame.pack(fill="x", pady=(8, 0))
-        for label in self._INDUSTRY_SUGGESTIONS:
-            btn = tk.Button(
-                chip_frame, text=label, font=FONT_XS,
-                bg=BG_SECTION, fg=DIM, activebackground=BG_CARD_BORDER,
-                relief="flat", padx=8, pady=2, cursor="hand2",
-                command=lambda q=label: self._industry_quick_search(q),
-            )
-            btn.pack(side="left", padx=(0, 4), pady=2)
+        # ── Results treeview ─────────────────────────────────────────
+        tree_outer = tk.Frame(f, bg=BG)
+        tree_outer.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
-        # ── Results area ─────────────────────────────────────────────
-        self._industry_results_frame = tk.Frame(f, bg=BG)
-        self._industry_results_frame.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        style = ttk.Style()
+        style.configure("Sector.Treeview", background=BG_CARD, foreground=FG,
+                        fieldbackground=BG_CARD, rowheight=28, font=FONT_SM)
+        style.configure("Sector.Treeview.Heading", background=BG_SECTION, foreground=ACCENT,
+                        font=("Segoe UI", 9, "bold"), relief="flat")
+        style.map("Sector.Treeview", background=[("selected", BG_CARD_ALT)])
+
+        sec_cols = ("rank", "ticker", "price", "chg_pct", "volume", "sector", "alert")
+        self._sector_tree = ttk.Treeview(
+            tree_outer, columns=sec_cols, show="headings",
+            style="Sector.Treeview", selectmode="browse",
+        )
+        sec_labels = {"rank": "#", "ticker": "Ticker", "price": "Price",
+                      "chg_pct": "1d Change", "volume": "Volume",
+                      "sector": "Sector / Theme", "alert": "Alert"}
+        sec_widths = {"rank": 40, "ticker": 80, "price": 90,
+                      "chg_pct": 90, "volume": 90,
+                      "sector": 200, "alert": 90}
+        sec_anchor = {"rank": "center", "ticker": "center", "price": "e",
+                      "chg_pct": "e", "volume": "e", "sector": "w", "alert": "center"}
+        for c in sec_cols:
+            self._sector_tree.heading(c, text=sec_labels[c])
+            self._sector_tree.column(c, width=sec_widths[c], anchor=sec_anchor[c],
+                                     stretch=(c == "sector"))
+
+        self._sector_tree.tag_configure("bull",      foreground=GREEN_C)
+        self._sector_tree.tag_configure("bear",      foreground=RED_C)
+        self._sector_tree.tag_configure("flat",      foreground=FG)
+        self._sector_tree.tag_configure("jump",      foreground="#ffd700", background="#2d1a00")
+
+        vsb = ttk.Scrollbar(tree_outer, orient="vertical", command=self._sector_tree.yview)
+        self._sector_tree.configure(yscrollcommand=vsb.set)
+        self._sector_tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        tk.Label(f, text="Double-click a row to open full analysis on the Overview tab.",
+                 font=FONT_XS, bg=BG, fg=DIM).pack(anchor="w", padx=14, pady=(0, 6))
+
+        def _on_double(event):
+            sel = self._sector_tree.selection()
+            if not sel:
+                return
+            ticker = self._sector_tree.set(sel[0], "ticker")
+            if ticker:
+                self._nb.select(self._tab_dash)
+                self._ticker_var.set(ticker)
+                self._run_analysis()
+
+        self._sector_tree.bind("<Double-1>", _on_double)
+
+        # ── State ────────────────────────────────────────────────────
+        self._industry_query_var = tk.StringVar()   # kept for compat with _run_industry_search
+        self._industry_results_frame = tree_outer   # kept for compat
+
+        # Auto-load all sectors on first open
+        self.after(200, lambda: self._sector_search_run("trending", "All Sectors"))
+
+    def _sector_search_run(self, sector_key: str, label: str):
+        """Called when user clicks a sector button. Fetches hot stocks for that sector."""
+        self._active_sector_key = sector_key
+        self._active_sector_label = label
+        # Highlight active button
+        for k, b in self._sector_btn_refs.items():
+            b.configure(bg=BG_SECTION, fg=ACCENT)
+        if sector_key in self._sector_btn_refs:
+            self._sector_btn_refs[sector_key].configure(bg=ACCENT, fg="#000")
+
+        self._industry_status_lbl.configure(text=f"Loading {label}...", fg=ORANGE_C)
+        self._sector_tree.delete(*self._sector_tree.get_children())
+        self._industry_query_var.set(sector_key)
+
+        threading.Thread(
+            target=self._sector_search_worker,
+            args=(sector_key,),
+            daemon=True,
+        ).start()
+
+    def _sector_query_run(self):
+        """Called when user hits Search or presses Enter in the search box."""
+        query = self._sector_search_var.get().strip()
+        if not query:
+            return
+        active_sector = getattr(self, "_active_sector_key", None)
+        if active_sector == "trending":
+            active_sector = None
+        self._industry_status_lbl.configure(text=f'Searching "{query}"...', fg=ORANGE_C)
+        self._sector_tree.delete(*self._sector_tree.get_children())
+        threading.Thread(
+            target=self._sector_query_worker,
+            args=(query, active_sector),
+            daemon=True,
+        ).start()
+
+    def _sector_query_worker(self, query: str, sector_filter):
+        """Worker: search stocks by query, optionally scoped to a sector."""
+        themes = google_style_stock_search(query)
+        if not themes:
+            self.after(0, lambda: self._industry_show_no_results(query))
+            return
+        if sector_filter:
+            all_tickers = list({s["ticker"] for t in themes for s in (t.get("stocks") or [])})
+            sector_map = {}
+            def _get_sector(sym):
+                try:
+                    return sym, yf.Ticker(sym).info.get("sector", "") or ""
+                except Exception:
+                    return sym, ""
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                for sym, sec in ex.map(_get_sector, all_tickers):
+                    sector_map[sym] = sec
+            filtered = []
+            for theme in themes:
+                stocks = [s for s in (theme.get("stocks") or [])
+                          if sector_map.get(s["ticker"], "").lower() == sector_filter.lower()]
+                if stocks:
+                    filtered.append({**theme, "stocks": stocks})
+            themes = filtered
+        if not themes:
+            self.after(0, lambda: self._industry_show_no_results(query))
+            return
+        self.after(0, lambda: self._industry_show_results(themes, False))
+
+    def _sector_search_clear(self):
+        """Clear the search box and restore the active sector view."""
+        self._sector_search_var.set("")
+        active = getattr(self, "_active_sector_key", "trending")
+        active_label = getattr(self, "_active_sector_label", "All Sectors")
+        self._sector_search_run(active, active_label)
+
+    def _sector_search_worker(self, sector_key: str):
+        """Worker: fetch hot stocks for a specific GICS sector or all sectors."""
+        import concurrent.futures as _cf
+
+        if sector_key == "trending":
+            etf_list = self._SECTOR_ETFS_FOR_TRENDING
+        else:
+            etf_list = self._SECTOR_TO_ETFS.get(sector_key, [])
+            if not etf_list:
+                self.after(0, lambda: self._industry_show_no_results(sector_key))
+                return
+
+        # Fetch ETF prices for ranking
+        etf_symbols = [sym for _, sym in etf_list]
+        with _cf.ThreadPoolExecutor(max_workers=10) as ex:
+            etf_prices = {sym: r for sym, r in zip(
+                etf_symbols, ex.map(self._fetch_ticker_price, etf_symbols))}
+
+        # Sort sub-sectors by today's ETF performance (hottest first)
+        sorted_etfs = sorted(
+            etf_list,
+            key=lambda x: -(etf_prices[x[1]].get("change_pct") or -999),
+        )
+
+        # Fetch holdings for each sub-sector ETF
+        def fetch_one(item):
+            name, sym = item
+            holdings = self._get_etf_holdings(sym)
+            return name, sym, holdings
+
+        with _cf.ThreadPoolExecutor(max_workers=6) as ex:
+            sector_holdings = list(ex.map(fetch_one, sorted_etfs))
+
+        # Fetch prices for all unique holdings
+        all_tickers = list({t for _, _, h in sector_holdings for t in h})
+        price_map = {}
+        if all_tickers:
+            with _cf.ThreadPoolExecutor(max_workers=min(15, len(all_tickers))) as ex:
+                price_map = {r["ticker"]: r for r in ex.map(self._fetch_ticker_price, all_tickers)}
+
+        themes = []
+        for name, sym, holdings in sector_holdings:
+            chg = etf_prices[sym].get("change_pct")
+            chg_str = (f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%") if chg is not None else ""
+            label = f"{name}  ({sym}  {chg_str})" if chg_str else f"{name}  ({sym})"
+            stocks = [price_map.get(t, {"ticker": t, "price": None, "change_pct": None})
+                      for t in holdings]
+            if stocks:
+                themes.append({"name": label, "stocks": stocks})
+
+        if not themes:
+            self.after(0, lambda: self._industry_show_no_results(sector_key))
+            return
+
+        self.after(0, lambda: self._industry_show_results(themes, sector_key == "trending"))
 
     def _industry_quick_search(self, query: str):
         self._industry_query_var.set(query)
@@ -10809,11 +11122,8 @@ class StockPredictorApp(tk.Tk):
         query = (self._industry_query_var.get() or "").strip().lower()
         if not query:
             return
-        self._industry_search_btn.config(state="disabled")
         self._industry_status_lbl.config(text="Fetching live prices...", fg=ORANGE_C)
-        # Clear old results
-        for w in self._industry_results_frame.winfo_children():
-            w.destroy()
+        self._sector_tree.delete(*self._sector_tree.get_children())
         threading.Thread(
             target=self._industry_search_worker,
             args=(query,),
@@ -11091,70 +11401,60 @@ class StockPredictorApp(tk.Tk):
         self.after(0, lambda: self._industry_show_results(themes, is_trending))
 
     def _industry_show_no_results(self, query: str):
-        self._industry_search_btn.config(state="normal")
         self._industry_status_lbl.config(
-            text=f'No results for "{query}". Try different keywords.',
+            text=f'No results for "{query}". Try a different sector.',
             fg=RED_C,
         )
 
     def _industry_show_results(self, themes: list, is_trending: bool):
-        self._industry_search_btn.config(state="normal")
+        total_stocks = sum(len(theme.get("stocks") or theme.get("tickers") or []) for theme in themes)
         label = (
-            "Trending industries ranked by today's performance — click any stock to analyze."
+            f"All sectors ranked by today's performance — {total_stocks} stocks — double-click to analyze."
             if is_trending
-            else f"{len(themes)} industry group(s) found — click any stock to analyze."
+            else f"{len(themes)} sector group(s) found — {total_stocks} stocks — double-click to analyze."
         )
         self._industry_status_lbl.config(text=label, fg=DIM)
 
-        frame = self._industry_results_frame
-        for w in frame.winfo_children():
-            w.destroy()
+        tv = self._sector_tree
+        tv.delete(*tv.get_children())
 
+        rank = 0
         for theme in themes:
             name = theme["name"]
             stocks = theme.get("stocks") or theme.get("tickers") or []
             if not stocks:
                 continue
-
-            _, card = _make_card(frame, title=name, title_fg=ACCENT,
-                                 padx=12, pady=8, margin_x=0, margin_y=(0, 8))
-
-            cols = ("ticker", "price", "change")
-            tree = ttk.Treeview(card, columns=cols, show="headings", height=min(len(stocks), 10))
-            tree.heading("ticker", text="Ticker")
-            tree.heading("price",  text="Price")
-            tree.heading("change", text="1d Change")
-            tree.column("ticker", width=90,  anchor="w")
-            tree.column("price",  width=110, anchor="e")
-            tree.column("change", width=110, anchor="e")
-            tree.tag_configure("bull", foreground=GREEN_C)
-            tree.tag_configure("bear", foreground=RED_C)
-            tree.tag_configure("flat", foreground=FG)
-
-            for s in stocks:
+            # Sort stocks within theme: hottest (highest 1d %) first
+            stocks_sorted = sorted(
+                stocks,
+                key=lambda s: s.get("change_pct") if s.get("change_pct") is not None else -999,
+                reverse=True,
+            )
+            for s in stocks_sorted:
+                rank += 1
                 ticker = s["ticker"]
-                price  = s.get("price")
-                chg    = s.get("change_pct")
+                price = s.get("price")
+                chg = s.get("change_pct")
                 price_str = f"${price:.2f}" if price is not None else "—"
-                chg_str   = (f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%") if chg is not None else "—"
-                tag = "bull" if chg and chg > 0 else "bear" if chg and chg < 0 else "flat"
-                tree.insert("", "end", values=(ticker, price_str, chg_str), tags=(tag,))
-
-            tree.pack(fill="x")
-
-            def _on_double(event, t=tree):
-                sel = t.selection()
-                if not sel:
-                    return
-                ticker = t.item(sel[0])["values"][0]
-                self._nb.select(self._tab_dash)
-                self._ticker_var.set(ticker)
-                self._run_analysis()
-
-            tree.bind("<Double-1>", _on_double)
-
-            tk.Label(card, text="Double-click a row to open full analysis on the Overview tab.",
-                     font=FONT_XS, bg=BG_CARD, fg=DIM).pack(anchor="w", pady=(4, 0))
+                chg_str = (f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%") if chg is not None else "—"
+                is_jump = chg is not None and chg >= PRICE_JUMP_THRESHOLD_PCT
+                badge = "⚡⚡⚡ HUGE" if (chg and chg >= 100) else "⚡⚡ BIG" if (chg and chg >= 50) else "⚡ JUMP" if is_jump else ""
+                if is_jump:
+                    tag = "jump"
+                elif chg and chg > 0:
+                    tag = "bull"
+                elif chg and chg < 0:
+                    tag = "bear"
+                else:
+                    tag = "flat"
+                try:
+                    n = int(s.get("volume") or 0)
+                    vol_str = "{:.1f}M".format(n/1e6) if n >= 1_000_000 else "{:.0f}K".format(n/1e3) if n >= 1_000 else (str(n) if n > 0 else "—")
+                except (TypeError, ValueError):
+                    vol_str = "—"
+                tv.insert("", "end", tags=(tag,), values=(
+                    rank, ticker, price_str, chg_str, vol_str, name, badge,
+                ))
 
     def _build_alerts_dialog(self):
         """Market-moving headlines — separate window (not a main tab)."""
@@ -11696,18 +11996,25 @@ class StockPredictorApp(tk.Tk):
             t = getattr(r, "ticker", "") or ""
             live_str = "—"
             day_str = "—"
+            is_jump = False
             lp = self._live_prices.get(t)
             if lp:
                 price, pct, _ts = lp
                 live_str = f"${price:,.2f}"
                 ds = "+" if pct >= 0 else ""
-                day_str = f"{ds}{pct:.2f}%"
+                is_jump = pct >= PRICE_JUMP_THRESHOLD_PCT
+                day_str = f"⚡ {ds}{pct:.2f}%" if is_jump else f"{ds}{pct:.2f}%"
             elif getattr(r, "last_price", None) is not None and float(r.last_price) > 0:
                 live_str = f"${float(r.last_price):,.2f}*"
-                day_str = "—"
-            tree.insert("", "end", values=(
+                raw_1d = getattr(r, "return_1d_pct", None)
+                is_jump = (raw_1d or 0) >= PRICE_JUMP_THRESHOLD_PCT
+                if raw_1d is not None:
+                    ds = "+" if raw_1d >= 0 else ""
+                    day_str = f"⚡ {ds}{raw_1d:.2f}%" if is_jump else f"{ds}{raw_1d:.2f}%"
+            tags = ("price_jump",) if is_jump else ()
+            tree.insert("", "end", tags=tags, values=(
                 i,
-                r.ticker,
+                f"⚡ {r.ticker}" if is_jump else r.ticker,
                 f"{r.combined_score:.1f}",
                 r.signal,
                 batch_strategy_for_screener_row(r),
@@ -12168,79 +12475,71 @@ class StockPredictorApp(tk.Tk):
         for row in self._screen_tree.get_children():
             self._screen_tree.delete(row)
         for rank, r in enumerate(results_to_show, 1):
-            tag = {
-                "STRONG BUY": "strong_buy", "BUY": "buy",
-                "NEUTRAL": "neutral", "SELL": "sell", "STRONG SELL": "strong_sell",
-            }.get(r.signal, "neutral")
-            prev = self._prev_screener.get(r.ticker)
-            change_indicator = ""
-            extra_tag = ""
-            if self._screener_scan_count > 1:
-                if prev is None:
-                    change_indicator = " [NEW]"
-                    extra_tag = "new_entry"
-                elif r.combined_score > prev.combined_score + 2:
-                    change_indicator = f" [+{r.combined_score - prev.combined_score:.0f}]"
-                    extra_tag = "score_up"
-                elif r.combined_score < prev.combined_score - 2:
-                    change_indicator = f" [{r.combined_score - prev.combined_score:.0f}]"
-                    extra_tag = "score_down"
-            sign = "+" if r.price_change_since >= 0 else ""
-            tags = (tag,) if not extra_tag else (tag, extra_tag)
-            def _fmt_pct(v):
-                if v is None:
-                    return "—"
-                return f"{'+' if v >= 0 else ''}{v:.2f}%"
+            # Determine insider activity tag based on pure buy/sell direction
+            total_buys = r.total_buys
+            total_sells = r.total_sells
+            if total_buys > 0 and total_sells == 0:
+                base_tag = "buying"    # pure buyers → green
+            elif total_sells > 0 and total_buys == 0:
+                base_tag = "selling"   # pure sellers → red
+            elif total_buys > 0 and total_sells > 0:
+                base_tag = "mixed"     # both → no highlight
+            else:
+                base_tag = "hold"      # fallback → white
+
+            # Day % — use live price if available, else return_1d_pct
             live_data = self._live_prices.get(r.ticker)
             if live_data:
                 _, day_pct, _ = live_data
                 day_sign = "+" if day_pct >= 0 else ""
-                day_str = f"{day_sign}{day_pct:.2f}%"
+                is_jump = day_pct >= PRICE_JUMP_THRESHOLD_PCT
+                day_str = f"⚡ {day_sign}{day_pct:.2f}%" if is_jump else f"{day_sign}{day_pct:.2f}%"
             else:
-                day_str = _fmt_pct(getattr(r, "return_1d_pct", None))
-            w_str = _fmt_pct(getattr(r, "return_1w_pct", None))
-            m_str = _fmt_pct(getattr(r, "return_1m_pct", None))
-            y_str = _fmt_pct(getattr(r, "return_1y_pct", None))
-            if r.trade_frequency_adv >= 1_000_000:
-                vol_str = f"{r.trade_frequency_adv / 1_000_000:.1f}M"
-            elif r.trade_frequency_adv >= 1_000:
-                vol_str = f"{r.trade_frequency_adv / 1_000:.0f}K"
+                raw_1d = getattr(r, "return_1d_pct", None)
+                is_jump = (raw_1d or 0) >= PRICE_JUMP_THRESHOLD_PCT
+                if raw_1d is not None:
+                    day_str = f"⚡ {'+' if raw_1d >= 0 else ''}{raw_1d:.2f}%" if is_jump else f"{'+' if raw_1d >= 0 else ''}{raw_1d:.2f}%"
+                else:
+                    day_str = "—"
+
+            tags = (base_tag, "price_jump") if is_jump else (base_tag,)
+
+            # Ticker display — ⚡ prefix if price jump
+            ticker_display = f"⚡ {r.ticker}" if is_jump else r.ticker
+
+            # Insiders column — human-readable list
+            insiders_str = r.notable_insiders if r.notable_insiders and r.notable_insiders != "N/A" else "—"
+
+            # Activity column — readable description
+            flags = r.flags
+            if total_buys > 0 and total_sells == 0:
+                activity = f"Buying — {total_buys} purchase{'s' if total_buys > 1 else ''} (pure buy)"
+            elif total_sells > 0 and total_buys == 0:
+                activity = f"Selling — {total_sells} sale{'s' if total_sells > 1 else ''}"
+            elif total_buys > 0 and total_sells > 0:
+                net_word = "net buy" if net > 0 else "net sell"
+                activity = f"Mixed — {total_buys}B / {total_sells}S ({net_word})"
             else:
-                vol_str = r.trade_frequency_label if r.trade_frequency_label != "—" else "—"
-            vol_trend_str = {"Up": "▲▲", "Down": "▼▼", "Flat": "──"}.get(r.volume_trend, "—")
-            val_str = r.valuation_verdict if r.valuation_verdict else "N/A"
-            fair_str = f"${r.fair_value:,.2f}" if r.fair_value is not None else "—"
-            st_verdict = getattr(r, "short_term_verdict", "") or "N/A"
-            st_verdict_display = {"Below short-term average": "Below", "Near short-term average": "Near", "Above short-term average": "Above"}.get(st_verdict.strip(), st_verdict[:8] if len(st_verdict) > 8 else st_verdict)
-            st_fair_str = f"${r.short_term_fv:,.2f}" if getattr(r, "short_term_fv", None) is not None else "—"
-            div_y = getattr(r, "dividend_yield", 0) or 0
-            try:
-                div_pct = float(div_y)
-                div_str = f"{div_pct:.2f}%" if div_pct > 0 else "—"
-            except (TypeError, ValueError):
-                div_str = "—"
-            # Action sign left of ticker: ▲ Buy, ▼ Short, — Mixed/Unknown
-            action_sign = "▲" if r.signal in ("STRONG BUY", "BUY") else ("▼" if r.signal in ("SELL", "STRONG SELL") else "—")
-            ticker_display = f"{action_sign} {r.ticker}"
-            signal_display = (r.signal if r.signal != "NEUTRAL" else "Mixed signals") + change_indicator
-            w12_str = batch_strategy_for_screener_row(r)
-            asset_type_display = getattr(r, "asset_type", "stock").capitalize()
-            tac_sc = getattr(r, "tactical_score", 0) or 0
-            tac_tr = getattr(r, "tactical_tier", "—") or "—"
-            atrp = getattr(r, "atr_pct", 0) or 0
-            rvol = getattr(r, "rvol", 1.0) or 1.0
-            dadv = getattr(r, "dollar_adv_millions", 0) or 0
-            dadv_str = f"${dadv:.1f}M" if dadv >= 0.1 else "—"
+                activity = "No recent trades"
+            if flags > 0:
+                activity += f"  ⚑ {flags} flag{'s' if flags > 1 else ''}"
+
+            # Since Buy %
+            sign = "+" if r.price_change_since >= 0 else ""
+            since_str = f"{sign}{r.price_change_since:.1f}%"
+
             self._screen_tree.insert("", "end", values=(
-                rank, signal_display, w12_str, ticker_display, r.company_name[:20], r.sector[:15],
-                f"${r.last_price:,.2f}", div_str, day_str, w_str, m_str, y_str, f"{r.combined_score:.0f}", f"{r.insider_score:.0f}",
-                f"{r.ml_bullish_pct:.0f}", r.total_buys, r.total_sells,
-                f"{'+' if r.net_insider >= 0 else ''}{r.net_insider}", r.notable_insiders[:25],
-                r.most_recent_trade, f"{sign}{r.price_change_since:.1f}%", vol_str, vol_trend_str,
-                val_str, fair_str, st_verdict_display, st_fair_str,
-                f"{tac_sc:.0f}", tac_tr, f"{atrp:.1f}%" if atrp > 0 else "—",
-                f"{rvol:.2f}" if rvol else "—", dadv_str,
-                r.flags if r.flags > 0 else "-", asset_type_display,
+                rank,
+                ticker_display,
+                r.company_name[:25],
+                r.sector[:18],
+                f"${r.last_price:,.2f}",
+                day_str,
+                f"{r.insider_score:.0f}",
+                insiders_str,
+                activity,
+                r.most_recent_trade,
+                since_str,
             ), tags=tags)
             self._screener_base_prices[r.ticker] = r.last_price
 
@@ -12277,7 +12576,7 @@ class StockPredictorApp(tk.Tk):
         self._apply_screener_show_limit()
 
     def _apply_screener_show_limit(self):
-        """When user changes Show N, filters, volume/TAC sort, or column sort — redraw table."""
+        """When user changes Show N or filters — redraw insider screener table."""
         if not getattr(self, "_live_results", None):
             return
         try:
@@ -12285,30 +12584,37 @@ class StockPredictorApp(tk.Tk):
         except (ValueError, TypeError):
             show_limit = 100
         show_limit = max(1, show_limit)
-        sorted_results = self._sort_screener_by_volume(list(self._live_results))
-        _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
-        price_sort = (self._screener_price_sort_var.get() or "No filter").strip()
-        if price_sort == "Lowest to highest":
-            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), r.last_price))
-        elif price_sort == "Highest to lowest":
-            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), -r.last_price))
-        filtered = list(sorted_results)
-        signal_tab = (self._screener_signal_tab_var.get() or "All").strip()
-        filtered = _filter_screener_results_by_action(filtered, signal_tab)
-        asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
-        filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
-        fv_filter = (self._screener_fair_value_filter_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter)
-        st_fv_filter = (self._screener_short_term_fv_filter_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter)
-        tac_filter = (self._screener_tactical_filter_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter)
-        perf = (self._screener_performance_var.get() or "No filter").strip()
-        tf = (self._screener_timeframe_var.get() or "Today").strip()
-        filtered = _filter_screener_results_by_performance(filtered, perf, tf)
-        vol_trend = (self._screener_volume_trend_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend)
-        filtered = self._sort_screener_by_tac_rating(filtered)
+        def _insider_sort_key(r):
+            if r.total_buys > 0 and r.total_sells == 0:
+                group = 0
+            elif r.total_sells > 0 and r.total_buys == 0:
+                group = 1
+            elif r.total_buys > 0 and r.total_sells > 0:
+                group = 2
+            else:
+                group = 3
+            return (group, -r.insider_score)
+        filtered = [r for r in sorted(self._live_results, key=_insider_sort_key)
+                    if r.total_buys + r.total_sells > 0]
+        # Min insider score filter
+        score_filter = (self._screener_insider_score_var.get() or "Any").strip()
+        score_min = {"30+": 30, "50+": 50, "70+": 70, "90+": 90}.get(score_filter, 0)
+        if score_min > 0:
+            filtered = [r for r in filtered if r.insider_score >= score_min]
+        # Activity filter
+        activity_filter = (self._screener_activity_var.get() or "All").strip()
+        if activity_filter == "Buying only":
+            filtered = [r for r in filtered if r.net_insider > 0]
+        elif activity_filter == "Selling only":
+            filtered = [r for r in filtered if r.net_insider < 0]
+        elif activity_filter == "Mixed":
+            filtered = [r for r in filtered if r.total_buys > 0 and r.total_sells > 0]
+        # Sector filter
+        sec_filter = (self._screener_sector_filter_var.get() or "All").strip()
+        if sec_filter != "All":
+            filtered = [r for r in filtered if (r.sector or "").strip() == sec_filter]
+        # Sort by insider score descending
+        filtered.sort(key=lambda r: -r.insider_score)
         ordered = self._ordered_screener_results_for_display(filtered)
         self._populate_screener_table(ordered[:show_limit])
 
@@ -12329,40 +12635,47 @@ class StockPredictorApp(tk.Tk):
                  f"{total_flags} insider trading signals found  |  "
                  f"{int(elapsed)}s  |  {timestamp}")
 
-        # Re-build table: volume/price sort, filters, TAC sort, optional column sort, show N
+        # Re-build table: insider-focused filters only
         try:
             show_limit = int(self._screen_show_count_var.get() or 100)
         except (ValueError, TypeError):
             show_limit = 100
         show_limit = max(1, show_limit)
-        sorted_results = self._sort_screener_by_volume(list(results))
-        _SG = {"STRONG BUY": 0, "BUY": 1, "NEUTRAL": 2, "SELL": 3, "STRONG SELL": 4}
-        price_sort = (self._screener_price_sort_var.get() or "No filter").strip()
-        if price_sort == "Lowest to highest":
-            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), r.last_price))
-        elif price_sort == "Highest to lowest":
-            sorted_results = sorted(sorted_results, key=lambda r: (_SG.get(r.signal, 2), -r.last_price))
-        filtered = list(sorted_results)
-        signal_tab = (self._screener_signal_tab_var.get() or "All").strip()
-        filtered = _filter_screener_results_by_action(filtered, signal_tab)
-        asset_tab = (self._screener_asset_tab_var.get() or "All").strip()
-        filtered = _filter_screener_results_by_asset_type(filtered, asset_tab)
-        fv_filter = (self._screener_fair_value_filter_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_fair_value(filtered, fv_filter)
-        st_fv_filter = (self._screener_short_term_fv_filter_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_short_term_fair_value(filtered, st_fv_filter)
-        tac_filter = (self._screener_tactical_filter_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_tactical_tier(filtered, tac_filter)
-        perf = (self._screener_performance_var.get() or "No filter").strip()
-        tf = (self._screener_timeframe_var.get() or "Today").strip()
-        filtered = _filter_screener_results_by_performance(filtered, perf, tf)
-        vol_trend = (self._screener_volume_trend_var.get() or "No filter").strip()
-        filtered = _filter_screener_results_by_volume_trend(filtered, vol_trend)
-        filtered = self._sort_screener_by_tac_rating(filtered)
+        def _insider_sort_key(r):
+            # Pure buyers first, pure sellers second, mixed third, no activity last
+            if r.total_buys > 0 and r.total_sells == 0:
+                group = 0
+            elif r.total_sells > 0 and r.total_buys == 0:
+                group = 1
+            elif r.total_buys > 0 and r.total_sells > 0:
+                group = 2
+            else:
+                group = 3
+            return (group, -r.insider_score)
+        sorted_results = sorted(results, key=_insider_sort_key)
+        # Only show stocks with actual recorded insider transactions
+        filtered = [r for r in sorted_results if r.total_buys + r.total_sells > 0]
+        score_filter = (self._screener_insider_score_var.get() or "Any").strip()
+        score_min = {"30+": 30, "50+": 50, "70+": 70, "90+": 90}.get(score_filter, 0)
+        if score_min > 0:
+            filtered = [r for r in filtered if r.insider_score >= score_min]
+        activity_filter = (self._screener_activity_var.get() or "All").strip()
+        if activity_filter == "Buying only":
+            filtered = [r for r in filtered if r.net_insider > 0]
+        elif activity_filter == "Selling only":
+            filtered = [r for r in filtered if r.net_insider < 0]
+        elif activity_filter == "Mixed":
+            filtered = [r for r in filtered if r.total_buys > 0 and r.total_sells > 0]
+        sec_filter = (self._screener_sector_filter_var.get() or "All").strip()
+        if sec_filter != "All":
+            filtered = [r for r in filtered if (r.sector or "").strip() == sec_filter]
         ordered_for_table = self._ordered_screener_results_for_display(filtered)
         results_to_show = ordered_for_table[:show_limit]
         self._populate_screener_table(results_to_show)
         self._update_screener_heading_sort_indicators()
+        # Populate sector dropdown with sectors from this scan
+        sectors = sorted({(r.sector or "").strip() for r in results if (r.sector or "").strip()})
+        self._scr_sector_cb["values"] = ["All"] + sectors
 
         # Save current results as "previous" for next scan's change tracking
         self._prev_screener = {r.ticker: r for r in results}
