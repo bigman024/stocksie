@@ -10220,6 +10220,21 @@ class StockPredictorApp(tk.Tk):
 
         ticker = (self._ticker or "").strip().upper()
         if not ticker:
+            live = getattr(self, "_live_results", [])
+            if live:
+                rows = live[:50]
+                lines = ["TICKER | Score | Signal | Price | Insider Score"]
+                for r in rows:
+                    lines.append(
+                        f"{r.ticker:<6} | {r.combined_score:>5.0f} | {r.signal:<12} | "
+                        f"${r.last_price:>7.2f} | {r.insider_score:.0f}"
+                    )
+                screener_block = (
+                    f"\n=== SCREENER DATA ({len(live)} stocks — use this to answer filter/query questions) ===\n"
+                    + "\n".join(lines)
+                    + "\n=== END SCREENER DATA ==="
+                )
+                return persona + screener_block
             return persona
 
         info = self._last_info or {}
@@ -10290,6 +10305,22 @@ class StockPredictorApp(tk.Tk):
         p_str = f"{p_score}/8" if p_score is not None else "N/A"
         a_str = f"{a_score:.1f} ({a_zone})" if a_score else a_zone
 
+        screener_block = ""
+        live = getattr(self, "_live_results", [])
+        if live:
+            rows = live[:50]
+            lines = ["TICKER | Score | Signal | Price | Insider Score"]
+            for r in rows:
+                lines.append(
+                    f"{r.ticker:<6} | {r.combined_score:>5.0f} | {r.signal:<12} | "
+                    f"${r.last_price:>7.2f} | {r.insider_score:.0f}"
+                )
+            screener_block = (
+                f"\n=== SCREENER DATA ({len(live)} stocks scanned — use this to answer filter/query questions) ===\n"
+                + "\n".join(lines)
+                + "\n=== END SCREENER DATA ==="
+            )
+
         return (
             f"{persona}\n"
             f"=== STOCK DATA (USE THESE EXACT VALUES — DO NOT CALCULATE OR GUESS) ===\n"
@@ -10305,6 +10336,7 @@ class StockPredictorApp(tk.Tk):
             f"Best ML Accuracy: {best_acc_str} | ROC AUC: {roc_str}\n"
             f"=== END STOCK DATA ===\n"
             f"{news_lines}"
+            f"{screener_block}"
         )
 
     def _chat_update_context_label(self):
