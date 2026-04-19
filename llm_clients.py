@@ -34,6 +34,16 @@ class BaseLLMClient(ABC):
     def chat(self, system_prompt: str, user_message: str) -> str:
         """Return the assistant's text response."""
 
+    def chat_messages(self, system_prompt: str, messages: list) -> str:
+        """Multi-turn chat. Default: flatten history to a single user message."""
+        history = "\n".join(
+            f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+            for m in messages[:-1]
+        )
+        last = messages[-1]["content"] if messages else ""
+        user_message = (f"{history}\nUser: {last}").strip() if history else last
+        return self.chat(system_prompt, user_message)
+
     def _normalize(self, content) -> str:
         """Flatten typed-content blocks to plain text."""
         if isinstance(content, str):
