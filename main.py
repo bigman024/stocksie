@@ -10077,11 +10077,10 @@ class StockPredictorApp(tk.Tk):
         # API key row
         key_row = tk.Frame(f, bg=BG, pady=4)
         key_row.pack(fill="x", padx=16)
-        tk.Label(key_row, text="Anthropic API Key:", font=("Segoe UI", 9),
+        tk.Label(key_row, text="OpenRouter API Key:", font=("Segoe UI", 9),
                  bg=BG, fg=DIM).pack(side="left")
         self._chat_apikey_var = tk.StringVar(
-            value=(getattr(self, "_ai_apikey_var", None) and self._ai_apikey_var.get()) or
-                  __import__("os").environ.get("ANTHROPIC_API_KEY", ""))
+            value=__import__("os").environ.get("OPENROUTER_API_KEY", ""))
         tk.Entry(key_row, textvariable=self._chat_apikey_var, show="*",
                  bg=BG_CARD, fg="#cdd6f4", font=("Segoe UI", 9),
                  relief="flat", bd=4, width=42).pack(side="left", padx=(6, 0), ipady=3)
@@ -10161,7 +10160,7 @@ class StockPredictorApp(tk.Tk):
         def _worker():
             try:
                 from llm_clients import create_llm_client
-                client = create_llm_client("anthropic", thinking="quick", max_tokens=600,
+                client = create_llm_client("openrouter_free", max_tokens=600,
                                            api_key=_api_key or None)
                 messages = self._chat_messages[:-1] + [{"role": "user", "content": user_text}]
                 response = client.chat_messages(system_prompt, messages)
