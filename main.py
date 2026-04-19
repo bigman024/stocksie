@@ -13487,6 +13487,13 @@ class StockPredictorApp(tk.Tk):
             confidence = float(confidence)
             self._last_combined_score = round(
                 confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
+            # Sync the real combined score back into _stock_db so DB stays accurate
+            _real_score = self._last_combined_score
+            _sync_ticker = ticker
+            for _r in self._stock_db:
+                if _r.ticker == _sync_ticker:
+                    _r.combined_score = _real_score
+                    break
             self._news_items = news_items
 
             self._multi_horizon_pending = True
