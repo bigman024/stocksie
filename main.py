@@ -1485,25 +1485,32 @@ class DataFetcher:
         """Return company metadata from Yahoo. Memory + disk cache per ticker."""
         now = time.time()
         key = (ticker or "").strip().upper()
+
+        def _info_complete(d: dict) -> bool:
+            """True when the cached entry has real sector/industry data worth using."""
+            return (d.get("sector") or "N/A") not in ("N/A", "", None) or \
+                   len((d.get("long_business_summary") or "").strip()) >= 50
+
         if key:
             entry = self._company_info_cache.get(key)
             if entry is not None and (now - entry[1]) < self._company_info_ttl:
                 out_m = entry[0].copy()
-                out_m["dividend_yield"] = normalize_dividend_yield_pct(out_m)
-                if len((out_m.get("long_business_summary") or "").strip()) < 50:
-                    alt = _try_google_business_summary(
-                        key,
-                        str(out_m.get("long_name") or out_m.get("name") or key),
-                        str(out_m.get("exchange") or "NASDAQ"),
-                    )
-                    if alt:
-                        out_m["long_business_summary"] = alt
-                        out_m["business_summary_source"] = "google"
-                        self._company_info_cache[key] = (out_m, now)
-                        self._save_info_disk(key, out_m)
-                return out_m
+                if _info_complete(out_m):
+                    out_m["dividend_yield"] = normalize_dividend_yield_pct(out_m)
+                    if len((out_m.get("long_business_summary") or "").strip()) < 50:
+                        alt = _try_google_business_summary(
+                            key,
+                            str(out_m.get("long_name") or out_m.get("name") or key),
+                            str(out_m.get("exchange") or "NASDAQ"),
+                        )
+                        if alt:
+                            out_m["long_business_summary"] = alt
+                            out_m["business_summary_source"] = "google"
+                            self._company_info_cache[key] = (out_m, now)
+                            self._save_info_disk(key, out_m)
+                    return out_m
             disk_info = self._try_load_info_disk(key)
-            if disk_info is not None:
+            if disk_info is not None and _info_complete(disk_info):
                 out_disk = dict(disk_info)
                 out_disk["dividend_yield"] = normalize_dividend_yield_pct(out_disk)
                 self._company_info_cache[key] = (out_disk, now)
@@ -1520,8 +1527,11 @@ class DataFetcher:
                         self._company_info_cache[key] = (out_disk, now)
                         self._save_info_disk(key, out_disk)
                 return out_disk
-        stock = yf.Ticker(ticker)
-        info = stock.info or {}
+        try:
+            stock = yf.Ticker(ticker)
+            info = stock.info or {}
+        except Exception:
+            info = {}
         dy = normalize_dividend_yield_pct(info)
         # Map Yahoo exchange to Google Finance exchange (required for quote URL to load)
         yahoo_ex = (info.get("exchange") or "").strip().upper()
@@ -1741,16 +1751,9 @@ def fetch_relationships(ticker: str) -> dict:
                         related_meta[sym] = {"name": sym, "industry": ""}
     except Exception:
         pass
-    if related_meta:
-        try:
-            raw = yf.Search(" ".join(related_meta.keys()), max_results=20, news_count=0).quotes
-            for q in raw:
-                sym = q.get("symbol", "")
-                if sym in related_meta:
-                    related_meta[sym]["name"] = q.get("longname") or q.get("shortname") or sym
-                    related_meta[sym]["industry"] = q.get("industryDisp") or q.get("industry") or ""
-        except Exception:
-            pass
+    # Yahoo recommendationsbysymbol uses co-viewing behavior, not business relationships,
+    # so it produces unrelated results (e.g. gaming stocks for an automaker). Cleared here.
+    related_meta = {}
 
     # SEC EDGAR: suppliers (companies that list us as their customer)
     _clean_name = re.sub(
@@ -5836,6 +5839,7 @@ def _set_readonly_scrolledtext(widget: Any, text: str) -> None:
         widget.delete("1.0", "end")
         widget.insert("1.0", text or "")
         widget.configure(state="disabled")
+        widget.yview_moveto(0)
     except Exception:
         pass
 
@@ -6076,6 +6080,7 @@ def _format_extended_company_overview(
     ml_direction: int = 0,
     ml_confidence: float = 0.0,
     insider_alert_count: int = 0,
+    ml_ready: bool = True,
 ) -> Tuple[str, str]:
     """
     Build a long-form dossier: business description, profile, reputation (news + external URLs),
@@ -6386,17 +6391,20 @@ def _format_extended_company_overview(
     )
     lines.append("")
     lines.append("━━ RECOMMENDED ACTION (ONE LINE — EDUCATIONAL ONLY) ━━")
-    overview_action_line = _overview_one_line_action(
-        ticker,
-        valuation,
-        news_items,
-        ml_direction,
-        ml_confidence,
-        chart_return_pct=chart_ret_for_action if isinstance(chart_ret_for_action, float) else None,
-        reputation_hits=rep_total,
-        reputation_legal_hits=rep_legal,
-        insider_alerts=int(insider_alert_count or 0),
-    )
+    if not ml_ready:
+        overview_action_line = "ML analysis in progress — action line updates when training completes."
+    else:
+        overview_action_line = _overview_one_line_action(
+            ticker,
+            valuation,
+            news_items,
+            ml_direction,
+            ml_confidence,
+            chart_return_pct=chart_ret_for_action if isinstance(chart_ret_for_action, float) else None,
+            reputation_hits=rep_total,
+            reputation_legal_hits=rep_legal,
+            insider_alerts=int(insider_alert_count or 0),
+        )
     lines.append(overview_action_line)
     return ("\n".join(lines).strip(), overview_action_line)
 
@@ -7814,8 +7822,6 @@ class StockPredictorApp(tk.Tk):
         self._build_models_dialog()
         self._build_alerts_dialog()
         self.after(500, lambda: threading.Thread(target=self._market_sentiment_worker, daemon=True).start())
-        # Start stock DB background scan after 45s (let app finish loading first)
-        self.after(3000, lambda: threading.Thread(target=self._stock_db_worker, daemon=True).start())
 
     # ── Tab builders ─────────────────────────────────────────────────
     def _build_dashboard(self):
@@ -9295,10 +9301,9 @@ class StockPredictorApp(tk.Tk):
                 for w in fr.winfo_children():
                     w.destroy()
                 sections = [
-                    ("SELLS TO",   rel.get("suppliers") or [], "#14532d", "#4ade80"),
-                    ("BUYS FROM",  rel.get("customers") or [], "#1e3a5f", "#60a5fa"),
+                    ("SELLS TO",   rel.get("customers") or [], "#14532d", "#4ade80"),
+                    ("BUYS FROM",  rel.get("suppliers") or [], "#1e3a5f", "#60a5fa"),
                     ("COMPETITOR", rel.get("peers")     or [], "#3f3f46", "#a1a1aa"),
-                    ("RELATED",    rel.get("partners")  or [], "#3b0764", "#c084fc"),
                 ]
                 any_data = False
                 for badge, items, bg_badge, fg_badge in sections:
@@ -9349,10 +9354,7 @@ class StockPredictorApp(tk.Tk):
         now = time.time()
         dash_running = self._run_btn.cget("state") == "disabled"
 
-        if (getattr(self, "_ticker", None) and not dash_running and not self._screener_running
-                and not getattr(self, "_analysis_in_progress", False)):
-            self._run_analysis()
-        elif (self._live_results
+        if (self._live_results
               and not self._screener_running
               and not dash_running
               and (now - self._last_screener_start) > 120):
@@ -10173,15 +10175,16 @@ class StockPredictorApp(tk.Tk):
         if len(self._chat_messages) > 20:
             self._chat_messages = self._chat_messages[-20:]
 
-        system_prompt = self._chat_build_system_prompt()
         _api_key = self._chat_apikey_var.get().strip()
+        _messages_snapshot = list(self._chat_messages)
 
         def _worker():
             try:
                 from llm_clients import create_llm_client
+                system_prompt = self._chat_build_system_prompt()
                 client = create_llm_client("openrouter_free", max_tokens=1500,
                                            api_key=_api_key or None)
-                messages = self._chat_messages[:-1] + [{"role": "user", "content": user_text}]
+                messages = _messages_snapshot[:-1] + [{"role": "user", "content": user_text}]
                 response = client.chat_messages(system_prompt, messages)
                 self._chat_messages.append({"role": "assistant", "content": response})
                 if len(self._chat_messages) > 20:
@@ -10274,10 +10277,10 @@ class StockPredictorApp(tk.Tk):
         verdict_str = "N/A"
         if self._valuation_result is not None:
             vr = self._valuation_result
-            fv = getattr(vr, "fair_value", None)
+            fv = getattr(vr, "composite_fair_value", None)
             if fv:
                 fv_str = f"${float(fv):,.2f}"
-            verdict_str = getattr(vr, "verdict", "N/A") or "N/A"
+            verdict_str = getattr(vr, "composite_verdict", "N/A") or "N/A"
             p_score = getattr(vr, "piotroski_score", None)
             a_score = getattr(vr, "altman_z_score", None)
             a_zone = getattr(vr, "altman_zone", None) or "N/A"
@@ -10410,7 +10413,7 @@ class StockPredictorApp(tk.Tk):
                   command=self._stock_db_manual_refresh).pack(side="left")
 
         # ── Status bar ──────────────────────────────────────────────
-        self._sdb_status_var = tk.StringVar(value="Waiting to scan… (starts 45s after launch)")
+        self._sdb_status_var = tk.StringVar(value="Click '↺ Refresh DB' to load the stock database.")
         tk.Label(f, textvariable=self._sdb_status_var, font=FONT_SM,
                  bg=BG, fg=DIM, anchor="w").pack(fill="x", padx=12, pady=(4, 0))
 
@@ -13609,6 +13612,7 @@ class StockPredictorApp(tk.Tk):
         valuation,
         ml_direction: int,
         ml_confidence: float,
+        ml_ready: bool = True,
     ):
         """
         Company overview, fair value, short-term/tactical, news stance, buy/sell targets.
@@ -13640,6 +13644,7 @@ class StockPredictorApp(tk.Tk):
             ml_direction=int(ml_direction),
             ml_confidence=float(ml_confidence),
             insider_alert_count=len(flags or []),
+            ml_ready=ml_ready,
         )
         if getattr(self, "_company_overview_text", None):
             _set_readonly_scrolledtext(self._company_overview_text, dossier)
@@ -13691,7 +13696,7 @@ class StockPredictorApp(tk.Tk):
                     text=f"{ticker}  →  {fv_verdict}", fg=fv_color)
                 self._fair_value_big.config(
                     text=f"Current price: ${v.current_price:,.2f}", fg=ACCENT)
-                self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
+                self._live_price_big.config(text=f"Last Close: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
                     text=(
@@ -13716,7 +13721,7 @@ class StockPredictorApp(tk.Tk):
                     text=f"{ticker}  →  {fv_verdict}", fg=fv_color)
                 self._fair_value_big.config(
                     text=f"Fair Value: ${v.composite_fair_value:,.2f}", fg=fv_color)
-                self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
+                self._live_price_big.config(text=f"Last Close: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
                     text=(f"Current: ${v.current_price:,.2f}   "
@@ -13731,7 +13736,7 @@ class StockPredictorApp(tk.Tk):
                     text=f"{ticker}  →  {fv_verdict}", fg=fv_color)
                 self._fair_value_big.config(
                     text=f"Fair Value: ${v.composite_fair_value:,.2f}", fg=fv_color)
-                self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
+                self._live_price_big.config(text=f"Last Close: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
                     text=(f"Current: ${v.current_price:,.2f}   "
@@ -13744,7 +13749,7 @@ class StockPredictorApp(tk.Tk):
                 text=f"{ticker}  →  {verdict} (from screener)", fg=ACCENT)
             self._fair_value_big.config(
                 text=f"Fair Value: ${fv:,.2f}", fg=ACCENT)
-            self._live_price_big.config(text=f"Live: ${last_p:,.2f}", fg=FG)
+            self._live_price_big.config(text=f"Last Close: ${last_p:,.2f}", fg=FG)
             self._fv_live_frame.pack(anchor="w", pady=(6, 0))
             self._fair_value_detail.config(
                 text=f"Current: ${last_p:,.2f}   From screener scan (full valuation unavailable during analysis).",
@@ -13761,7 +13766,7 @@ class StockPredictorApp(tk.Tk):
                     text=f"{ticker}  →  Current price (valuation data limited)", fg=DIM)
                 self._fair_value_big.config(
                     text=f"Current price: ${price_to_show:,.2f}", fg=ACCENT)
-                self._live_price_big.config(text=f"Live: ${last_price:,.2f}", fg=FG)
+                self._live_price_big.config(text=f"Last Close: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
                 self._fair_value_detail.config(
                     text=(
@@ -13912,6 +13917,7 @@ class StockPredictorApp(tk.Tk):
             valuation,
             ml_direction=0,
             ml_confidence=0.0,
+            ml_ready=False,
         )
         _idict_early = _score_insider_activity(
             insider_df if insider_df is not None else pd.DataFrame(),
