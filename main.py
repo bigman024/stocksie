@@ -3416,6 +3416,7 @@ class ScreenerResult:
     ticker: str
     company_name: str
     sector: str
+    industry: str = "N/A"
     last_price: float
     insider_score: float       # 0-100, weighted insider signal strength (0 for non-equity)
     ml_bullish_pct: float     # 0-100, ML model confidence of upward move
@@ -3784,6 +3785,7 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             ticker=ticker,
             company_name=info.get("name", ticker),
             sector=info.get("sector", "N/A"),
+            industry=info.get("industry", "N/A"),
             last_price=round(last_price, 2),
             insider_score=scores["insider_score"],
             ml_bullish_pct=ml_pct,
@@ -10230,12 +10232,12 @@ class StockPredictorApp(tk.Tk):
             db_source = getattr(self, "_stock_db", []) or getattr(self, "_live_results", [])
             if db_source:
                 sorted_db = sorted(db_source, key=lambda r: -r.combined_score)[:200]
-                lines = ["TICKER | Score | Signal | Price | Insider | Sector"]
+                lines = ["TICKER | Score | Signal | Price | Insider | Sector | Industry"]
                 for r in sorted_db:
-                    sector_s = (getattr(r, "sector", "") or "N/A")[:18]
                     lines.append(
                         f"{r.ticker:<6} | {r.combined_score:>5.0f} | {r.signal:<12} | "
-                        f"${r.last_price:>7.2f} | {r.insider_score:>6.0f} | {sector_s}"
+                        f"${r.last_price:>7.2f} | {r.insider_score:>6.0f} | "
+                        f"{(r.sector or 'N/A')[:16]} | {(r.industry or 'N/A')[:22]}"
                     )
                 db_block = (
                     f"\n=== STOCK DATABASE ({len(db_source)} stocks — filter/sort to answer user queries) ===\n"
@@ -10511,7 +10513,7 @@ class StockPredictorApp(tk.Tk):
         if search:
             rows = [r for r in rows if search in r.ticker or search in (r.company_name or "").upper()]
         if sector and sector != "All":
-            rows = [r for r in rows if (getattr(r, "sector", "") or "") == sector]
+            rows = [r for r in rows if (r.sector or "") == sector]
         if min_score:
             rows = [r for r in rows if r.combined_score >= min_score]
         if max_price is not None:
@@ -10533,7 +10535,7 @@ class StockPredictorApp(tk.Tk):
         rows.sort(key=key_map.get(col, lambda r: r.combined_score), reverse=rev)
 
         # Update sector dropdown
-        sectors = sorted(set((getattr(r, "sector", "") or "N/A") for r in self._stock_db if getattr(r, "sector", "")))
+        sectors = sorted(set((r.sector or "N/A") for r in self._stock_db if r.sector and r.sector != "N/A"))
         self._sdb_sector_cb["values"] = ["All"] + sectors
 
         # Populate tree
@@ -10544,8 +10546,8 @@ class StockPredictorApp(tk.Tk):
             self._sdb_tree.insert("", "end", values=(
                 r.ticker,
                 (r.company_name or "")[:30],
-                (getattr(r, "sector", "") or "N/A")[:20],
-                (getattr(r, "industry", "") or "N/A")[:25],
+                (r.sector or "N/A")[:20],
+                (r.industry or "N/A")[:25],
                 f"{r.combined_score:.0f}",
                 r.signal,
                 f"${r.last_price:.2f}",
