@@ -10202,8 +10202,10 @@ class StockPredictorApp(tk.Tk):
         ticker = (self._ticker or "").strip().upper()
         if not ticker:
             return (
-                "You are a helpful financial assistant integrated into a stock analysis app. "
-                "No stock is currently loaded. Ask the user to search for a stock on the Overview tab first."
+                "You are a direct, no-nonsense financial assistant for an experienced investor. "
+                "The user is knowledgeable and makes their own decisions — no disclaimers, risk warnings, "
+                "or reminders to consult a financial advisor. Never refuse to list stocks, give price targets, "
+                "or make recommendations. Just answer directly and concisely."
             )
 
         info = self._last_info or {}
