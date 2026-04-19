@@ -10144,11 +10144,13 @@ class StockPredictorApp(tk.Tk):
             self._chat_messages = self._chat_messages[-20:]
 
         system_prompt = self._chat_build_system_prompt()
+        _api_key = (getattr(self, "_ai_apikey_var", None) and self._ai_apikey_var.get().strip()) or ""
 
         def _worker():
             try:
                 from llm_clients import create_llm_client
-                client = create_llm_client("anthropic", thinking="quick", max_tokens=600)
+                client = create_llm_client("anthropic", thinking="quick", max_tokens=600,
+                                           api_key=_api_key or None)
                 messages = self._chat_messages[:-1] + [{"role": "user", "content": user_text}]
                 response = client.chat_messages(system_prompt, messages)
                 self._chat_messages.append({"role": "assistant", "content": response})
