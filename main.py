@@ -15165,6 +15165,12 @@ class StockPredictorApp(tk.Tk):
                 verdict_color = ACCENT
         else:
             display_verdict = v.composite_verdict
+        # Keep _valuation_result verdict in sync with what the UI displays so the
+        # chatbot always reports the same verdict the user sees.
+        try:
+            v.composite_verdict = display_verdict
+        except Exception:
+            pass
         if prem is None:        verdict_color = "#888"
         elif prem > 15:         verdict_color = RED_C
         elif prem > 5:          verdict_color = ORANGE_C
