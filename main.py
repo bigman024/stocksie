@@ -7302,8 +7302,12 @@ class StockPredictorApp(tk.Tk):
             v = (str(label or "")).strip().lower()
             if not v:
                 return ""
-            if v in ("underpriced", "overpriced", "accurately priced"):
-                return f" ({v.title()})"
+            if v == "above average":
+                return " (Above Avg)"
+            if v == "below average":
+                return " (Below Avg)"
+            if v == "near average":
+                return " (Near Avg)"
             return ""
 
         t = row.get("ticker", "") or ""
@@ -7409,11 +7413,11 @@ class StockPredictorApp(tk.Tk):
                 st_pr = ""
                 st_verdict = (getattr(r, "short_term_verdict", "") or "").strip()
                 if st_verdict == "Below short-term average":
-                    st_pr = "underpriced"
+                    st_pr = "below average"
                 elif st_verdict == "Above short-term average":
-                    st_pr = "overpriced"
+                    st_pr = "above average"
                 elif st_verdict == "Near short-term average":
-                    st_pr = "accurately priced"
+                    st_pr = "near average"
                 lt_pr = ""
                 lt_verdict = (getattr(r, "valuation_verdict", "") or "").strip()
                 if lt_verdict == "Undervalued":
@@ -7856,7 +7860,7 @@ class StockPredictorApp(tk.Tk):
             "name": "Name",
             "live": "Live $",
             "div": "Div %",
-            "st_fv": "ST fair $",
+            "st_fv": "10d avg $",
             "lt_fv": "LT fair $",
             "tac": "TAC",
             "tier": "Tier",
@@ -8085,7 +8089,7 @@ class StockPredictorApp(tk.Tk):
                                  border_color="#7c3aed", padx=16, pady=10,
                                  margin_x=16, margin_y=(2, 4))
         self._fair_value_verdict = tk.Label(
-            fv_card, text="Run a search to see if this stock is over- or underpriced.",
+            fv_card, text="Run a search to see the 10-day average for this stock.",
             font=("Segoe UI", 12, "bold"), bg=BG_CARD, fg=DIM)
         self._fair_value_verdict.pack(anchor="w")
         # Fair value and live price side by side, same size (22pt bold)
@@ -13256,7 +13260,7 @@ class StockPredictorApp(tk.Tk):
             if st["ok"]:
                 sign = "+" if (st["premium_pct"] or 0) >= 0 else ""
                 self._short_term_fv_label.config(
-                    text=f"Short-term (10d avg): ${st['short_term_fv']:,.2f}  —  {st['verdict']}",
+                    text=f"10 day average: ${st['short_term_fv']:,.2f}  —  {st['verdict']}",
                     fg=GREEN_C if (st["premium_pct"] or 0) < -3 else (RED_C if (st["premium_pct"] or 0) > 3 else DIM))
                 self._short_term_fv_detail.config(
                     text=f"Current price is {sign}{st['premium_pct']:.1f}% vs 10-day average. Use for short-term mean reversion context.",
