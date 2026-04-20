@@ -7594,12 +7594,14 @@ class StockPredictorApp(tk.Tk):
                 t = row.get("ticker") or ""
                 live = "—"
                 lp = self._live_prices.get(t)
+                tag = ()
                 if lp:
                     live = f"${lp[0]:,.2f}"
+                    tag = ("live_up",) if lp[1] >= 0 else ("live_down",)
                 vals = list(tv.item(iid, "values"))
                 if len(vals) >= 8:
                     vals[2] = live
-                    tv.item(iid, values=tuple(vals))
+                    tv.item(iid, values=tuple(vals), tags=tag)
         except Exception:
             pass
 
@@ -7969,6 +7971,8 @@ class StockPredictorApp(tk.Tk):
         self._watchlist_tree.bind("<Button-1>", self._watchlist_drag_start, add=True)
         self._watchlist_tree.bind("<ButtonRelease-1>", self._watchlist_drag_end, add=True)
         self._watchlist_tree.bind("<<TreeviewSelect>>", self._watchlist_on_select)
+        self._watchlist_tree.tag_configure("live_up",   foreground=GREEN_C)
+        self._watchlist_tree.tag_configure("live_down", foreground=RED_C)
         wl_btns = tk.Frame(wl_row, bg=BG_CARD)
         wl_btns.pack(side="left", padx=(8, 0), fill="y")
         tk.Button(
@@ -9003,11 +9007,12 @@ class StockPredictorApp(tk.Tk):
             new_day_str = f"{day_sign}{day_pct:.2f}%"
 
             # Only write to treeview if something changed (avoids flicker); Day % after Price, Div Yield
+            live_tag = "live_up" if day_pct >= 0 else "live_down"
             if new_price_str != old_price_str or new_day_str != str(vals[8]):
                 vals[6] = new_price_str
                 vals[8] = new_day_str
-                self._screen_tree.item(iid, values=vals)
                 updated_count += 1
+            self._screen_tree.item(iid, values=vals, tags=(live_tag,))
 
         # ── Update ticker tape (rotating window of ~8 stocks) ────────
         tracked = self._live_tracked_tickers
@@ -9069,11 +9074,13 @@ class StockPredictorApp(tk.Tk):
             is_jump = day_pct >= PRICE_JUMP_THRESHOLD_PCT
             new_day = f"⚡ {day_sign}{day_pct:.2f}%" if is_jump else f"{day_sign}{day_pct:.2f}%"
             new_ticker = f"⚡ {raw_ticker}" if is_jump else raw_ticker
+            live_tag = "live_up" if day_pct >= 0 else "live_down"
+            tags = ("price_jump", live_tag) if is_jump else (live_tag,)
             if str(vals[7]) != new_live or str(vals[8]) != new_day:
                 vals[1] = new_ticker
                 vals[7] = new_live
                 vals[8] = new_day
-                tree.item(iid, values=vals, tags=("price_jump",) if is_jump else ())
+            tree.item(iid, values=vals, tags=tags)
 
     # ── Buy & Sell Targets paint ────────────────────────────────────────
     def _paint_buy_sell_targets(self, targets: buy_sell_targets.BuySellTargets):
@@ -9503,6 +9510,8 @@ class StockPredictorApp(tk.Tk):
             )
             self._launch_rec_tree.column(c, width=_lw[c], anchor="w")
         self._launch_rec_tree.tag_configure("price_jump", foreground="#ffd700", background="#3d2800")
+        self._launch_rec_tree.tag_configure("live_up",   foreground=GREEN_C)
+        self._launch_rec_tree.tag_configure("live_down", foreground=RED_C)
         self._launch_rec_tree.pack(fill="x", pady=(6, 0))
         self._launch_rec_tree.bind("<Double-1>", self._on_launch_rec_double_click)
 
@@ -9711,6 +9720,8 @@ class StockPredictorApp(tk.Tk):
         self._screen_tree.tag_configure("mixed",     foreground="",        background="")
         self._screen_tree.tag_configure("hold",      foreground="#ffffff", background="")
         self._screen_tree.tag_configure("price_jump", foreground="#ffd700", background="#3d2800")
+        self._screen_tree.tag_configure("live_up",   foreground=GREEN_C)
+        self._screen_tree.tag_configure("live_down", foreground=RED_C)
 
         # ── Row interaction: click to select, double-click to analyze, right-click menu ─
         self._screen_tree.bind("<<TreeviewSelect>>", self._on_screener_select)
