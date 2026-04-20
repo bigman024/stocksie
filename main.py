@@ -8946,20 +8946,24 @@ class StockPredictorApp(tk.Tk):
 
         price, change_pct, ts = data
 
-        # Flash color: green if up, red if down vs last display
+        # Flash color and arrow: green/▲ if up, red/▼ if down vs last display
         if self._last_dash_price is not None:
             if price > self._last_dash_price:
                 color = GREEN_C
+                arrow = "▲"
             elif price < self._last_dash_price:
                 color = RED_C
+                arrow = "▼"
             else:
                 color = FG
+                arrow = ""
         else:
             color = FG
+            arrow = ""
         self._last_dash_price = price
 
         self._live_price_label.config(
-            text=f"  {ticker}  ${price:,.2f}", fg=color)
+            text=f"  {ticker}  {arrow} ${price:,.2f}", fg=color)
 
         sign = "+" if change_pct >= 0 else ""
         chg_color = GREEN_C if change_pct >= 0 else RED_C
@@ -8969,7 +8973,7 @@ class StockPredictorApp(tk.Tk):
             text=f"Last tick: {ts}", fg=DIM)
         # Update big "Live" price next to fair value on dashboard
         if getattr(self, "_live_price_big", None) and self._fv_live_frame.winfo_ismapped():
-            self._live_price_big.config(text=f"Live: ${price:,.2f}", fg=color)
+            self._live_price_big.config(text=f"Live: {arrow} ${price:,.2f}", fg=color)
 
     def _update_screener_live_prices(self):
         """Update screener table + ticker tape from cached live prices (called every second)."""
