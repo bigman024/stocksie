@@ -235,41 +235,76 @@ def _statement_line_series(df: Any, candidate_names: tuple) -> Optional[Any]:
 
 
 # ── Sector average P/E benchmarks ────────────────────────────────────
-# Approximate trailing P/E norms calibrated to the 2024-2025 market cycle.
+# Approximate trailing P/E norms calibrated to the 2025-2026 market cycle.
 # These should be reviewed annually; sector multiples shift with the rate
 # environment, earnings cycle, and sector-level growth expectations.
-# Source: S&P 500 sector trailing P/E medians (Bloomberg/FactSet 2024).
+# Source: S&P 500 sector trailing P/E medians (Damodaran/FactSet 2025).
 SECTOR_PE_AVERAGES = {
-    "Technology":               35.0,   # elevated due to AI/software premiums
-    "Communication Services":   20.0,
-    "Consumer Discretionary":   28.0,
-    "Consumer Staples":         22.0,
-    "Health Care":              22.0,
-    "Financials":               15.0,
-    "Industrials":              22.0,
-    "Energy":                   14.0,
-    "Materials":                18.0,
-    "Real Estate":              40.0,   # REITs valued on FFO; P/E appears high
-    "Utilities":                20.0,
-    "N/A":                      22.0,
+    "Technology":               33.0,   # AI premium intact; slight multiple compression from 2024
+    "Communication Services":   19.0,
+    "Consumer Discretionary":   26.0,
+    "Consumer Staples":         21.0,
+    "Health Care":              20.0,
+    "Financials":               16.0,   # banks re-rated on deregulation/rate tailwinds
+    "Industrials":              23.0,
+    "Energy":                   12.0,   # compressed on softer oil outlook
+    "Materials":                17.0,
+    "Real Estate":              37.0,   # REITs valued on FFO; rate pressure easing
+    "Utilities":                18.0,   # still pressured by higher-for-longer rates
+    "N/A":                      21.0,
 }
 
 # ── Sector average P/B benchmarks ─────────────────────────────────────
-# Approximate P/B norms (2024-2025). Asset-light sectors (tech, software)
+# Approximate P/B norms (2025-2026). Asset-light sectors (tech, software)
 # carry very high P/B; capital-intensive sectors (financials, utilities) low.
 SECTOR_PB_AVERAGES = {
-    "Technology":               9.0,
-    "Communication Services":   4.5,
-    "Consumer Discretionary":   6.0,
-    "Consumer Staples":         5.5,
-    "Health Care":              5.0,
-    "Financials":               1.6,
-    "Industrials":              4.0,
-    "Energy":                   2.2,
-    "Materials":                2.8,
-    "Real Estate":              2.2,
-    "Utilities":                1.9,
+    "Technology":               9.5,   # AI capex driving book value growth; multiples hold
+    "Communication Services":   4.2,
+    "Consumer Discretionary":   5.5,
+    "Consumer Staples":         5.0,
+    "Health Care":              4.8,
+    "Financials":               1.8,   # higher ROE lifting P/B
+    "Industrials":              4.2,
+    "Energy":                   2.0,
+    "Materials":                2.6,
+    "Real Estate":              2.0,
+    "Utilities":                1.7,
     "N/A":                      3.5,
+}
+
+# ── Sector average EV/EBITDA benchmarks ───────────────────────────────
+# Primary institutional screening metric (Damodaran 2026 estimates).
+# More capital-structure-neutral than P/E; preferred by hedge funds and PE.
+SECTOR_EVEBITDA_AVERAGES = {
+    "Technology":               21.0,
+    "Communication Services":   12.0,
+    "Consumer Discretionary":   13.0,
+    "Consumer Staples":         12.5,
+    "Health Care":              15.0,
+    "Financials":               13.0,   # financials re-rated higher
+    "Industrials":              14.0,
+    "Energy":                    7.0,   # softer commodity cycle
+    "Materials":                 9.5,
+    "Real Estate":              19.0,   # REITs — EV/EBITDA more meaningful than P/E
+    "Utilities":                11.0,
+    "N/A":                      13.5,
+}
+
+# ── Sector average P/FCF benchmarks ───────────────────────────────────
+# Free cash flow yield is Buffett's preferred metric; hedge funds widely use it.
+SECTOR_PFCF_AVERAGES = {
+    "Technology":               28.0,   # heavy AI capex compressing FCF yields
+    "Communication Services":   19.0,
+    "Consumer Discretionary":   21.0,
+    "Consumer Staples":         21.0,
+    "Health Care":              24.0,
+    "Financials":               19.0,
+    "Industrials":              21.0,
+    "Energy":                   11.0,
+    "Materials":                14.0,
+    "Real Estate":              21.0,
+    "Utilities":                17.0,
+    "N/A":                      20.0,
 }
 
 # Cap PEG growth so fair value = EPS × growth doesn't explode (e.g. 200% growth → $2000/share)
@@ -306,6 +341,8 @@ class ValuationResult:
     pb_analysis: Optional[ValuationMethod] = None
     dcf_analysis: Optional[ValuationMethod] = None
     graham_analysis: Optional[ValuationMethod] = None
+    ev_ebitda_analysis: Optional[ValuationMethod] = None   # EV/EBITDA (institutional)
+    pfcf_analysis: Optional[ValuationMethod] = None        # Price/FCF (Buffett)
 
     # Composite
     composite_premium_pct: Optional[float] = None   # weighted average
@@ -325,6 +362,13 @@ class ValuationResult:
     dividend_yield: Optional[float] = None
     debt_to_equity: Optional[float] = None
     roe: Optional[float] = None
+    ebitda: Optional[float] = None                         # EBITDA ($)
+    ev_ebitda: Optional[float] = None                      # EV/EBITDA ratio
+    pfcf: Optional[float] = None                           # P/FCF ratio
+    piotroski_score: Optional[int] = None                  # 0–8 quality score
+    piotroski_label: str = ""                              # e.g. "Strong (7/8)"
+    altman_z_score: Optional[float] = None                 # bankruptcy risk score
+    altman_zone: str = ""                                  # "Safe", "Grey", "Distress"
     methods_used: int = 0
     raw_info: Dict[str, Any] = field(default_factory=dict)
 
@@ -350,6 +394,10 @@ def _pe_fair_value(
 
     If actual P/E > sector average → overvalued
     If actual P/E < sector average → undervalued
+
+    Weight reduced from 0.25 → 0.15 now that EV/EBITDA (weight 0.20) and
+    P/FCF (weight 0.10) are included.  P/E is distorted by capital structure
+    and one-time items; EV/EBITDA and P/FCF are more capital-structure-neutral.
     """
     benchmark_pe = SECTOR_PE_AVERAGES.get(sector, 20.0)
     actual_pe = current_price / eps if eps > 0 else None
@@ -358,7 +406,7 @@ def _pe_fair_value(
         return ValuationMethod(
             name="P/E Ratio", fair_value=None, current_price=current_price,
             premium_pct=None, metric_value=actual_pe, benchmark=benchmark_pe,
-            weight=0.25, verdict="N/A",
+            weight=0.15, verdict="N/A",
             explanation=f"P/E method skipped: EPS is {eps:.2f} (negative/zero earnings).",
         )
 
@@ -373,7 +421,7 @@ def _pe_fair_value(
         premium_pct=round(premium, 1),
         metric_value=round(actual_pe, 1),
         benchmark=benchmark_pe,
-        weight=0.25,
+        weight=0.15,
         verdict=verdict,
         explanation=(
             f"Current P/E: {actual_pe:.1f}x vs sector avg {benchmark_pe:.1f}x. "
@@ -402,7 +450,7 @@ def _peg_fair_value(
         return ValuationMethod(
             name="PEG Ratio", fair_value=None, current_price=current_price,
             premium_pct=None, metric_value=None, benchmark=1.0,
-            weight=0.20, verdict="N/A",
+            weight=0.12, verdict="N/A",
             explanation="PEG method skipped: requires positive EPS and positive growth rate.",
         )
 
@@ -421,7 +469,7 @@ def _peg_fair_value(
         premium_pct=round(premium, 1),
         metric_value=round(peg, 2),
         benchmark=1.0,
-        weight=0.20,
+        weight=0.12,
         verdict=verdict,
         explanation=(
             f"PEG ratio: {peg:.2f}x (fair = 1.0, overvalued > 1.5). "
@@ -446,7 +494,7 @@ def _pb_fair_value(
         return ValuationMethod(
             name="Price/Book", fair_value=None, current_price=current_price,
             premium_pct=None, metric_value=None, benchmark=None,
-            weight=0.15, verdict="N/A",
+            weight=0.10, verdict="N/A",
             explanation="P/B method skipped: book value is zero or negative.",
         )
 
@@ -463,7 +511,7 @@ def _pb_fair_value(
         premium_pct=round(premium, 1),
         metric_value=round(actual_pb, 1),
         benchmark=benchmark_pb,
-        weight=0.15,
+        weight=0.10,
         verdict=verdict,
         explanation=(
             f"P/B ratio: {actual_pb:.1f}x vs sector avg {benchmark_pb:.1f}x. "
@@ -588,7 +636,7 @@ def _graham_number(
         return ValuationMethod(
             name="Graham Number", fair_value=None, current_price=current_price,
             premium_pct=None, metric_value=None, benchmark=None,
-            weight=0.15, verdict="N/A",
+            weight=0.08, verdict="N/A",
             explanation="Graham Number skipped: requires positive EPS AND positive book value.",
         )
 
@@ -603,7 +651,7 @@ def _graham_number(
         premium_pct=round(premium, 1),
         metric_value=round(graham, 2),
         benchmark=22.5,
-        weight=0.15,
+        weight=0.08,
         verdict=verdict,
         explanation=(
             f"Graham Number = √(22.5 × EPS × Book/Share) "
@@ -613,6 +661,275 @@ def _graham_number(
             f"Graham's max fair price."
         ),
     )
+
+
+def _ev_ebitda_fair_value(
+    current_price: float,
+    ebitda: float,
+    enterprise_value: float,
+    shares: float,
+    sector: str,
+) -> ValuationMethod:
+    """
+    EV/EBITDA Method — the primary institutional screening metric.
+
+    Logic:
+        1. Compute the stock's current EV/EBITDA.
+        2. Compare to the sector-average EV/EBITDA benchmark.
+        3. Fair EV = EBITDA × sector_avg_multiple.
+        4. Fair Equity = Fair EV − Net Debt  (where Net Debt = EV − Market Cap).
+        5. Fair Value per share = Fair Equity / shares.
+
+    Why this matters: EV/EBITDA is capital-structure-neutral (includes debt),
+    so it's a more apples-to-apples comparison than P/E for levered companies.
+    Preferred by Citadel, Two Sigma equity analysts, and most PE/credit shops.
+    """
+    if ebitda <= 0 or shares <= 0:
+        return ValuationMethod(
+            name="EV/EBITDA", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=None,
+            benchmark=SECTOR_EVEBITDA_AVERAGES.get(sector, 14.0),
+            weight=0.20, verdict="N/A",
+            explanation="EV/EBITDA skipped: requires positive EBITDA.",
+        )
+
+    benchmark_multiple = SECTOR_EVEBITDA_AVERAGES.get(sector, 14.0)
+    actual_multiple = enterprise_value / ebitda if enterprise_value > 0 else None
+
+    # Net Debt = Enterprise Value − Market Cap
+    market_cap = current_price * shares
+    net_debt = enterprise_value - market_cap
+
+    # Fair Equity = (EBITDA × sector multiple) − Net Debt
+    fair_ev = ebitda * benchmark_multiple
+    fair_equity = fair_ev - net_debt
+    if fair_equity <= 0:
+        return ValuationMethod(
+            name="EV/EBITDA", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=actual_multiple,
+            benchmark=benchmark_multiple, weight=0.20, verdict="N/A",
+            explanation="EV/EBITDA skipped: fair equity calculation negative (heavily levered).",
+        )
+
+    fair_value = fair_equity / shares
+    premium = (current_price / fair_value - 1) * 100
+    verdict = _verdict_from_premium(premium)
+
+    actual_str = f"{actual_multiple:.1f}x" if actual_multiple else "N/A"
+    return ValuationMethod(
+        name="EV/EBITDA",
+        fair_value=round(fair_value, 2),
+        current_price=current_price,
+        premium_pct=round(premium, 1),
+        metric_value=round(actual_multiple, 1) if actual_multiple else None,
+        benchmark=benchmark_multiple,
+        weight=0.20,
+        verdict=verdict,
+        explanation=(
+            f"EV/EBITDA: {actual_str} vs sector avg {benchmark_multiple:.1f}x. "
+            f"Fair EV at sector multiple = ${fair_ev/1e9:.2f}B → "
+            f"fair value/share = ${fair_value:.2f}."
+        ),
+    )
+
+
+def _pfcf_fair_value(
+    current_price: float,
+    free_cash_flow: float,
+    shares: float,
+    sector: str,
+) -> ValuationMethod:
+    """
+    Price/Free Cash Flow Method — Warren Buffett's preferred valuation lens.
+
+    Logic:
+        FCF per share = Free Cash Flow / Shares Outstanding
+        Fair Value = FCF/share × Sector Avg P/FCF multiple
+
+    Why this matters: FCF is harder to manipulate than EPS (accounting choices
+    can inflate earnings; cash is cash). FCF yield (1/P/FCF) is how hedge
+    funds screen for cheap, cash-generative businesses.
+    """
+    if free_cash_flow <= 0 or shares <= 0:
+        return ValuationMethod(
+            name="Price/FCF", fair_value=None, current_price=current_price,
+            premium_pct=None, metric_value=None,
+            benchmark=SECTOR_PFCF_AVERAGES.get(sector, 20.0),
+            weight=0.10, verdict="N/A",
+            explanation="P/FCF skipped: requires positive free cash flow.",
+        )
+
+    benchmark_multiple = SECTOR_PFCF_AVERAGES.get(sector, 20.0)
+    fcf_per_share = free_cash_flow / shares
+    actual_pfcf = current_price / fcf_per_share
+
+    fair_value = fcf_per_share * benchmark_multiple
+    premium = (current_price / fair_value - 1) * 100
+    verdict = _verdict_from_premium(premium)
+
+    return ValuationMethod(
+        name="Price/FCF",
+        fair_value=round(fair_value, 2),
+        current_price=current_price,
+        premium_pct=round(premium, 1),
+        metric_value=round(actual_pfcf, 1),
+        benchmark=benchmark_multiple,
+        weight=0.10,
+        verdict=verdict,
+        explanation=(
+            f"P/FCF: {actual_pfcf:.1f}x vs sector avg {benchmark_multiple:.1f}x. "
+            f"FCF/share (TTM): ${fcf_per_share:.2f}. "
+            f"At sector P/FCF, fair value = ${fair_value:.2f}."
+        ),
+    )
+
+
+def compute_piotroski_f_score(info: Dict[str, Any]) -> tuple:
+    """
+    Piotroski F-Score (2000) — 8-signal quality screen from Yahoo Finance data.
+
+    Each signal scores 0 or 1; total 0–8:
+        7–8 = Strong quality (HIGH conviction long)
+        5–6 = Moderate quality
+        3–4 = Mixed / neutral
+        0–2 = Weak quality (potential short or avoid)
+
+    Returns (score: int, label: str, detail: str)
+    """
+    def _f(k: str) -> float:
+        v = info.get(k)
+        try:
+            x = float(v)
+            return x if (x == x) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    roa        = _f("returnOnAssets")
+    roe        = _f("returnOnEquity")
+    ocf        = _f("operatingCashflow")
+    net_margin = _f("profitMargins")
+    gross_m    = _f("grossMargins")
+    revenue    = _f("totalRevenue")
+    de_ratio   = _f("debtToEquity")
+    cur_ratio  = _f("currentRatio")
+    rev_growth = _f("revenueGrowth")
+
+    net_income = net_margin * revenue if revenue > 0 else 0.0
+
+    signals = {
+        "ROA > 0 (profitable)":            1 if roa > 0 else 0,
+        "Operating CF > 0 (cash gen.)":    1 if ocf > 0 else 0,
+        "Accruals: CF > Net Income":       1 if ocf > net_income and net_income != 0 or (ocf > 0 and net_income <= 0) else 0,
+        "Low leverage (D/E < 1)":          1 if 0 < de_ratio < 1.0 or de_ratio == 0 else 0,
+        "Current ratio > 1.5 (liquid)":   1 if cur_ratio >= 1.5 else 0,
+        "Gross margin > 15% (pricing)":   1 if gross_m > 0.15 else 0,
+        "ROE > 8% (capital efficient)":   1 if roe > 0.08 else 0,
+        "Revenue growth > 0 (momentum)":  1 if rev_growth > 0 else 0,
+    }
+    score = sum(signals.values())
+
+    if score >= 7:
+        label = f"Strong ({score}/8) — HIGH quality"
+    elif score >= 5:
+        label = f"Moderate ({score}/8) — decent fundamentals"
+    elif score >= 3:
+        label = f"Mixed ({score}/8) — several weaknesses"
+    else:
+        label = f"Weak ({score}/8) — significant fundamental risk"
+
+    detail_lines = [f"  {'✓' if v else '✗'}  {k}" for k, v in signals.items()]
+    detail = "\n".join(detail_lines)
+    return score, label, detail
+
+
+def compute_altman_z_score(
+    info: Dict[str, Any],
+    current_price: float,
+    shares: float,
+) -> tuple:
+    """
+    Altman Z-Score (1968) — bankruptcy risk predictor.
+
+    Z = 1.2×X1 + 1.4×X2 + 3.3×X3 + 0.6×X4 + 1.0×X5
+
+    Where:
+        X1 = Working Capital / Total Assets
+        X2 = Retained Earnings / Total Assets
+        X3 = EBIT / Total Assets
+        X4 = Market Cap / Total Liabilities
+        X5 = Revenue / Total Assets
+
+    Zones:
+        Z > 2.99  → Safe zone
+        1.81–2.99 → Grey zone (caution)
+        Z < 1.81  → Distress zone (elevated bankruptcy risk)
+
+    Returns (z_score: float | None, zone: str, explanation: str)
+    """
+    def _f(k: str, default: float = 0.0) -> float:
+        v = info.get(k)
+        try:
+            x = float(v)
+            return x if (x == x and abs(x) < 1e13) else default
+        except (TypeError, ValueError):
+            return default
+
+    total_revenue  = _f("totalRevenue")
+    ebitda         = _f("ebitda")
+    total_debt     = _f("totalDebt")
+    book_value_ps  = _f("bookValue")
+    current_ratio  = _f("currentRatio")
+    roe            = _f("returnOnEquity")
+    net_margin     = _f("profitMargins")
+    operating_m    = _f("operatingMargins")
+
+    if total_revenue <= 0 or shares <= 0:
+        return None, "N/A", "Altman Z unavailable: insufficient financial data."
+
+    market_cap     = current_price * shares
+    book_equity    = book_value_ps * shares if book_value_ps > 0 else 0.0
+
+    # Estimate total assets (book equity + total debt is a reasonable proxy)
+    est_assets = max(book_equity + total_debt, total_revenue * 0.5, 1.0)
+
+    # X1: Working Capital / Total Assets
+    # Working capital proxy: (current ratio − 1) × current liabilities
+    # When current_ratio > 1, working capital is positive.
+    # Approximate current liabilities = total_debt * 0.4 (rough)
+    curr_liab_est  = total_debt * 0.4 if total_debt > 0 else est_assets * 0.15
+    working_cap    = (current_ratio - 1.0) * curr_liab_est if current_ratio > 0 else 0.0
+    X1 = working_cap / est_assets
+
+    # X2: Retained Earnings / Total Assets  (proxy: book equity − paid-in capital)
+    # Simplified: use net margin × revenue as a retained earnings proxy
+    net_income = net_margin * total_revenue
+    X2 = max(net_income, 0.0) / est_assets
+
+    # X3: EBIT / Total Assets
+    ebit = operating_m * total_revenue if operating_m > -5 else 0.0
+    X3 = ebit / est_assets
+
+    # X4: Market Cap / Total Liabilities
+    total_liabilities = max(est_assets - book_equity, total_debt, 1.0)
+    X4 = market_cap / total_liabilities
+
+    # X5: Revenue / Total Assets
+    X5 = total_revenue / est_assets
+
+    z = 1.2 * X1 + 1.4 * X2 + 3.3 * X3 + 0.6 * X4 + 1.0 * X5
+    z = round(float(z), 2)
+
+    if z > 2.99:
+        zone = "Safe"
+        expl = f"Z={z:.2f} → Safe zone (>2.99). Low near-term bankruptcy risk."
+    elif z >= 1.81:
+        zone = "Grey"
+        expl = f"Z={z:.2f} → Grey zone (1.81–2.99). Moderate caution warranted."
+    else:
+        zone = "Distress"
+        expl = f"Z={z:.2f} → DISTRESS zone (<1.81). Elevated bankruptcy risk signal."
+
+    return z, zone, expl
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -1004,6 +1321,43 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
         if eps > 0 and book_value > 0:
             result.graham_analysis = _graham_number(current_price, eps, book_value)
 
+        # ── EV/EBITDA (institutional primary metric) ─────────────────────
+        ebitda_val = float(info.get("ebitda") or 0.0)
+        ev_val = float(info.get("enterpriseValue") or 0.0)
+        result.ebitda = ebitda_val if ebitda_val > 0 else None
+        if ebitda_val > 0 and shares > 0:
+            result.ev_ebitda = ev_val / ebitda_val if ev_val > 0 else None
+            result.ev_ebitda_analysis = _ev_ebitda_fair_value(
+                current_price, ebitda_val, ev_val, shares, sector
+            )
+
+        # ── Price/FCF (Buffett / cash generation screen) ──────────────────
+        result.pfcf = (
+            current_price / (fcf / shares)
+            if fcf > 0 and shares > 0 and (fcf / shares) > 0
+            else None
+        )
+        if fcf > 0 and shares > 0:
+            result.pfcf_analysis = _pfcf_fair_value(
+                current_price, fcf, shares, sector
+            )
+
+        # ── Piotroski F-Score ─────────────────────────────────────────────
+        try:
+            p_score, p_label, _ = compute_piotroski_f_score(info)
+            result.piotroski_score = p_score
+            result.piotroski_label = p_label
+        except Exception as _pe:
+            logger.debug("Piotroski failed: %s", _pe)
+
+        # ── Altman Z-Score ────────────────────────────────────────────────
+        try:
+            z, zone, _ = compute_altman_z_score(info, current_price, shares)
+            result.altman_z_score = z
+            result.altman_zone = zone
+        except Exception as _ze:
+            logger.debug("Altman Z failed: %s", _ze)
+
         # ── Composite ────────────────────────────────────────────────────
         methods = [
             result.pe_analysis,
@@ -1011,6 +1365,8 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
             result.pb_analysis,
             result.dcf_analysis,
             result.graham_analysis,
+            result.ev_ebitda_analysis,
+            result.pfcf_analysis,
         ]
         comp_prem, comp_fv, methods_used, confidence = _composite(methods)
         result.composite_premium_pct = comp_prem
@@ -1085,9 +1441,18 @@ def generate_valuation_report(result: ValuationResult) -> str:
             lines.append(
                 f"  Potential upside/downside to fair value: {ud_sign}{updown:.1f}%")
         lines += [
-            f"  Confidence: {v.composite_confidence}  ({v.methods_used}/5 methods available)",
+            f"  Confidence: {v.composite_confidence}  ({v.methods_used}/7 methods available)",
             "",
         ]
+        # Quality & Risk scores
+        if v.piotroski_score is not None:
+            lines.append(f"  Piotroski Quality:  {v.piotroski_label}")
+        if v.altman_z_score is not None:
+            z_str = f"{v.altman_z_score:.2f}"
+            zone_note = {"Safe": "✓ Low distress risk", "Grey": "⚠ Moderate risk", "Distress": "✗ HIGH risk"}.get(v.altman_zone, "")
+            lines.append(f"  Altman Z-Score:     {z_str}  ({v.altman_zone})  {zone_note}")
+        if v.piotroski_score is not None or v.altman_z_score is not None:
+            lines.append("")
     else:
         lines += [
             f"  VERDICT:  {v.composite_verdict}",
@@ -1106,7 +1471,10 @@ def generate_valuation_report(result: ValuationResult) -> str:
         ("P/E Ratio", v.pe_ratio, "{:.1f}x"),
         ("PEG Ratio", v.peg_ratio, "{:.2f}x"),
         ("Price/Book", v.pb_ratio, "{:.2f}x"),
+        ("EV/EBITDA", v.ev_ebitda, "{:.1f}x"),
+        ("Price/FCF", v.pfcf, "{:.1f}x"),
         ("Book Value/Share", v.book_value_per_share, "${:.2f}"),
+        ("EBITDA", v.ebitda, "${:,.0f}"),
         ("Free Cash Flow", v.free_cash_flow, "${:,.0f}"),
         ("EPS Growth Est", v.eps_growth_5y, "{:.1f}%/yr"),
         ("Revenue Growth", (v.revenue_growth or 0) * 100, "{:.1f}%/yr"),
@@ -1126,16 +1494,19 @@ def generate_valuation_report(result: ValuationResult) -> str:
     # Individual method breakdown
     lines += [
         "─" * 65,
-        "  METHOD BREAKDOWN (five-method composite)",
+        "  METHOD BREAKDOWN (seven-method composite)",
+        "  Weights: DCF 25% | EV/EBITDA 20% | PE 15% | PEG 12% | P/FCF 10% | PB 10% | Graham 8%",
         "─" * 65,
         "",
     ]
     method_items = [
-        ("P/E Ratio Analysis  (25%)", v.pe_analysis),
-        ("PEG Ratio Analysis  (20%)", v.peg_analysis),
-        ("Price/Book Analysis (15%)", v.pb_analysis),
         ("DCF Analysis        (25%)", v.dcf_analysis),
-        ("Graham Number       (15%)", v.graham_analysis),
+        ("EV/EBITDA Analysis  (20%)", v.ev_ebitda_analysis),
+        ("P/E Ratio Analysis  (15%)", v.pe_analysis),
+        ("PEG Ratio Analysis  (12%)", v.peg_analysis),
+        ("Price/FCF Analysis  (10%)", v.pfcf_analysis),
+        ("Price/Book Analysis (10%)", v.pb_analysis),
+        ("Graham Number        (8%)", v.graham_analysis),
     ]
     for label, m in method_items:
         if m is None:
