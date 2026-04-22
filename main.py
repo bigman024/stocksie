@@ -3699,10 +3699,36 @@ def _composite_signal(
     return _classify_signal(score)
 
 
-_valuation_cache: Dict[str, Tuple[Any, float]] = {}
+import cache as _cache_mod
+
 _VALUATION_CACHE_TTL = 300.0
-# Latest composite_verdict per ticker (watchlist LT "Limited" uses this; DATA LIMITED is not cached in _valuation_cache)
+# Latest composite_verdict per ticker (watchlist LT "Limited" uses this; DATA LIMITED is not cached)
 _valuation_verdict_snapshot: Dict[str, str] = {}
+
+
+class _ValuationCacheShim:
+    """Back-compat shim so existing `_valuation_cache[key] = (val, ts)` writes
+    land in the shared SQLite cache. Reads return (value, ts) tuples or None.
+    TTL is enforced by the cache module itself; ts returned is 'now' since
+    cache.get only returns non-expired entries."""
+
+    def get(self, key):
+        v = _cache_mod.get("valuation", key)
+        return (v, time.time()) if v is not None else None
+
+    def __setitem__(self, key, pair):
+        val, _ts = pair
+        _cache_mod.set("valuation", key, val, _VALUATION_CACHE_TTL)
+
+    def pop(self, key, default=None):
+        _cache_mod.delete("valuation", key)
+        return default
+
+
+_valuation_cache = _ValuationCacheShim()
+
+
+_SCREENER_CACHE_TTL = 15 * 60  # 15min — rows go stale quickly; see cache.py
 
 
 def screen_single_stock(ticker: str, progress_callback=None) -> Optional[ScreenerResult]:
@@ -3710,6 +3736,10 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
     Analyze one asset (stock, crypto, forex, commodity, ETF, bond, CD) for the screener.
     Returns ScreenerResult or None on failure. Non-equity assets use ML-only score and no insider/valuation.
     """
+    _screener_key = ticker.strip().upper()
+    _cached_row = _cache_mod.get("screener", _screener_key)
+    if _cached_row is not None:
+        return _cached_row
     try:
         asset_type = _get_asset_type(ticker)
 
@@ -3840,7 +3870,7 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             expert_signal, _ = _get_data_fetcher().fetch_analyst_signal(ticker)
         signal_display = _composite_signal(combined, valuation_verdict, expert_signal)
 
-        return ScreenerResult(
+        _result = ScreenerResult(
             ticker=ticker,
             company_name=info.get("name", ticker),
             sector=info.get("sector", "N/A"),
@@ -3879,6 +3909,8 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
             altman_zone=altman_zone,
             ev_ebitda=ev_ebitda_ratio,
         )
+        _cache_mod.set("screener", _screener_key, _result, _SCREENER_CACHE_TTL)
+        return _result
     except Exception as exc:
         logger.warning("Screener failed for %s: %s", ticker, exc)
         return None

@@ -37,8 +37,13 @@ from main import MLPipeline, analyze_insider_activity, _empty_insider_df
 from valuation_engine import run_valuation, generate_valuation_report, ValuationResult
 import market_news
 from backtest import run_walk_forward_backtest, format_backtest_report, WalkForwardConfig
+import cache
 
 logger = logging.getLogger("api")
+
+# TTLs (seconds)
+_DASHBOARD_CACHE_TTL = 6 * 3600   # 6h — dashboard result keyed by ticker+date
+_SCREENER_CACHE_TTL = 15 * 60     # 15min — per-ticker screener row
 
 app = FastAPI(title="Stock Predictor API", version="1.0.0")
 
@@ -136,6 +141,20 @@ def _run_screener_scan(task_id: str) -> None:
     _latest_screener_ts = time.time()
 
 
+@app.get("/api/cache/stats")
+async def cache_stats():
+    return cache.stats()
+
+
+@app.post("/api/cache/clear")
+async def cache_clear(namespace: Optional[str] = None):
+    if namespace:
+        n = cache.delete(namespace)
+    else:
+        n = sum(cache.delete(ns) for ns in ("dashboard", "screener", "valuation"))
+    return {"deleted": n}
+
+
 @app.get("/api/screener/start")
 async def screener_start():
     """Start a full screener scan. Returns task_id for SSE stream."""
@@ -183,8 +202,17 @@ async def screener_results():
 
 
 # ─── Dashboard: full analysis for one ticker ──────────────────────────
+def _dashboard_cache_key(ticker: str) -> str:
+    # Key includes UTC date so cache invalidates at midnight.
+    return f"{ticker.strip().upper()}:{time.strftime('%Y-%m-%d', time.gmtime())}"
+
+
 def _run_dashboard_analysis(ticker: str) -> dict:
     """Run full dashboard pipeline (price, insider, ML, valuation, news). Returns JSON-serializable dict."""
+    cache_key = _dashboard_cache_key(ticker)
+    cached = cache.get("dashboard", cache_key)
+    if cached is not None:
+        return cached
     fetcher = _get_data_fetcher()
     pipeline = MLPipeline()
     period = "2y"
@@ -267,7 +295,7 @@ def _run_dashboard_analysis(ticker: str) -> dict:
         for f in flags
     ]
 
-    return {
+    result = {
         "ticker": ticker,
         "company_name": info.get("name", ticker),
         "sector": info.get("sector", "N/A"),
@@ -284,6 +312,8 @@ def _run_dashboard_analysis(ticker: str) -> dict:
         "news_count": len(news_items),
         "news_items": [{"title": n.get("title"), "summary": n.get("summary"), "link": n.get("link")} for n in news_items[:10]],
     }
+    cache.set("dashboard", cache_key, result, _DASHBOARD_CACHE_TTL)
+    return result
 
 
 def _val_method_to_dict(m) -> Optional[dict]:
