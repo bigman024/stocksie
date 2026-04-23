@@ -98,6 +98,18 @@ def _init_db_schema():
                     updated_at TIMESTAMP DEFAULT NOW()
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS stocks (
+                    ticker TEXT PRIMARY KEY,
+                    company_name TEXT,
+                    sector TEXT,
+                    industry TEXT,
+                    asset_type TEXT,
+                    last_price REAL,
+                    market_cap REAL,
+                    updated_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
         conn.commit()
         logger.info("DB schema ready")
     except Exception as exc:
@@ -105,6 +117,105 @@ def _init_db_schema():
         conn.rollback()
     finally:
         pool.putconn(conn)
+
+
+def _upsert_stocks(results: list):
+    """Upsert lightweight price/sector data into the stocks table."""
+    pool = _get_db_pool()
+    if not pool or not results:
+        return
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            for r in results:
+                cur.execute("""
+                    INSERT INTO stocks (ticker, company_name, sector, industry, asset_type,
+                        last_price, market_cap, updated_at)
+                    VALUES (%(ticker)s, %(company_name)s, %(sector)s, %(industry)s, %(asset_type)s,
+                        %(last_price)s, %(market_cap)s, NOW())
+                    ON CONFLICT (ticker) DO UPDATE SET
+                        company_name = EXCLUDED.company_name,
+                        sector = EXCLUDED.sector,
+                        industry = EXCLUDED.industry,
+                        last_price = EXCLUDED.last_price,
+                        market_cap = EXCLUDED.market_cap,
+                        updated_at = NOW()
+                """, r)
+        conn.commit()
+    except Exception as exc:
+        logger.warning("stocks upsert failed: %s", exc)
+        conn.rollback()
+    finally:
+        pool.putconn(conn)
+
+
+def _refresh_prices():
+    """Fetch fast_info for all universe tickers and upsert to stocks table."""
+    import yfinance as yf
+    import concurrent.futures as _cf
+    universe = _load_index_universe()
+
+    def _fetch_one(ticker):
+        try:
+            t = yf.Ticker(ticker)
+            fi = t.fast_info
+            info = t.info or {}
+            price = getattr(fi, "last_price", None) or getattr(fi, "regularMarketPrice", None)
+            if not price:
+                return None
+            return {
+                "ticker": ticker,
+                "company_name": info.get("longName") or info.get("shortName") or ticker,
+                "sector": info.get("sector") or "",
+                "industry": info.get("industry") or "",
+                "asset_type": "stock",
+                "last_price": float(price),
+                "market_cap": getattr(fi, "market_cap", None),
+            }
+        except Exception:
+            return None
+
+    with _cf.ThreadPoolExecutor(max_workers=20) as ex:
+        rows = [r for r in ex.map(_fetch_one, universe) if r]
+    _upsert_stocks(rows)
+    logger.info("Price refresh: upserted %d tickers", len(rows))
+
+
+def _start_price_refresh_loop():
+    def _loop():
+        while True:
+            try:
+                _refresh_prices()
+            except Exception as exc:
+                logger.warning("Price refresh loop error: %s", exc)
+            time.sleep(60)
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+def _query_stocks_by_sector(sectors: list, limit: int = 12) -> list:
+    """Return tickers from the stocks table matching given sectors/industries."""
+    pool = _get_db_pool()
+    if pool and sectors:
+        conn = pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                placeholders = " OR ".join(
+                    ["(sector ILIKE %s OR industry ILIKE %s)"] * len(sectors)
+                )
+                params = [p for s in sectors for p in (f"%{s}%", f"%{s}%")] + [limit]
+                cur.execute(
+                    f"SELECT ticker FROM stocks WHERE {placeholders} "
+                    f"ORDER BY market_cap DESC NULLS LAST LIMIT %s",
+                    params,
+                )
+                return [row[0] for row in cur.fetchall()]
+        except Exception as exc:
+            logger.warning("stocks sector query failed: %s", exc)
+        finally:
+            pool.putconn(conn)
+    # fallback: filter universe by name heuristic
+    universe = _load_index_universe()
+    return universe[:limit]
 
 
 def _upsert_screener_results(results: List[Dict[str, Any]]):
@@ -181,6 +292,7 @@ def _upsert_screener_results(results: List[Dict[str, Any]]):
 @app.on_event("startup")
 async def _startup():
     _get_db_pool()
+    threading.Thread(target=_start_price_refresh_loop, daemon=True).start()
 
 
 app.add_middleware(
@@ -1056,14 +1168,17 @@ async def backtest_ticker(
 # ─── Scenario-aware chat ──────────────────────────────────────────────
 
 def _run_chat(message: str, history: list, api_key: str) -> dict:
-    """2-step LLM chain: extract sectors → query DB → answer with real stocks."""
+    """3-step chain: extract sectors → query live stocks DB → on-demand deep analysis → answer."""
     from llm_clients import create_llm_client
     import re
+    import concurrent.futures as _cf
+
+    start_t = time.time()
 
     try:
         client = create_llm_client("openrouter_free", max_tokens=300, api_key=api_key or None)
     except Exception as exc:
-        return {"response": f"[LLM client error: {exc}]", "stocks_used": 0}
+        return {"response": f"[LLM client error: {exc}]", "stocks_used": 0, "elapsed_seconds": 0}
 
     # ── Step 1: identify affected sectors ─────────────────────────────
     sector_system = (
@@ -1081,64 +1196,52 @@ def _run_chat(message: str, history: list, api_key: str) -> dict:
     except Exception:
         sectors = []
 
-    # ── Step 2: query DB for affected stocks ──────────────────────────
-    rows: List[Dict[str, Any]] = []
-    pool = _get_db_pool()
-
-    if pool and sectors:
-        conn = pool.getconn()
-        try:
-            with conn.cursor() as cur:
-                placeholders = " OR ".join(
-                    ["(sector ILIKE %s OR industry ILIKE %s)"] * len(sectors)
-                )
-                params = [p for s in sectors for p in (f"%{s}%", f"%{s}%")]
-                cur.execute(
-                    f"SELECT ticker, company_name, sector, industry, last_price, "
-                    f"combined_score, signal, insider_score, fair_value, valuation_verdict "
-                    f"FROM screener_results WHERE {placeholders} "
-                    f"ORDER BY combined_score DESC NULLS LAST LIMIT 100",
-                    params,
-                )
-                cols = [d[0] for d in cur.description]
-                rows = [dict(zip(cols, row)) for row in cur.fetchall()]
-        except Exception as exc:
-            logger.warning("Chat DB query failed: %s", exc)
-        finally:
-            pool.putconn(conn)
-    elif sectors:
-        # Fallback: filter in-memory results
-        rows = [
-            r for r in _latest_screener_results
-            if any(
-                s.lower() in (r.get("sector") or "").lower()
-                or s.lower() in (r.get("industry") or "").lower()
-                for s in sectors
-            )
-        ]
-        rows = sorted(rows, key=lambda r: -(r.get("combined_score") or 0))[:100]
-
-    # If no sector match, fall back to top stocks overall
-    if not rows:
+    # ── Step 2: find matching tickers from live stocks table ───────────
+    tickers = _query_stocks_by_sector(sectors, limit=12) if sectors else []
+    if not tickers:
+        # No sector match — pick top tickers by market cap from stocks table
+        pool = _get_db_pool()
         if pool:
             conn = pool.getconn()
             try:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT ticker, company_name, sector, industry, last_price, "
-                        "combined_score, signal, insider_score, fair_value, valuation_verdict "
-                        "FROM screener_results ORDER BY combined_score DESC NULLS LAST LIMIT 50"
+                        "SELECT ticker FROM stocks ORDER BY market_cap DESC NULLS LAST LIMIT 12"
                     )
-                    cols = [d[0] for d in cur.description]
-                    rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+                    tickers = [row[0] for row in cur.fetchall()]
             except Exception:
                 pass
             finally:
                 pool.putconn(conn)
-        else:
-            rows = sorted(_latest_screener_results, key=lambda r: -(r.get("combined_score") or 0))[:50]
+        if not tickers:
+            tickers = _load_index_universe()[:12]
 
-    # ── Step 3: build stock table and answer ──────────────────────────
+    # ── Step 3: on-demand deep analysis for matched tickers ────────────
+    with _cf.ThreadPoolExecutor(max_workers=10) as ex:
+        raw_results = list(ex.map(screen_single_stock, tickers))
+    rows = [_screener_result_to_dict(r) for r in raw_results if r is not None]
+
+    # Cache results back to screener_results for /api/db/stocks
+    if rows:
+        threading.Thread(target=_upsert_screener_results, args=(rows,), daemon=True).start()
+
+    elapsed = round(time.time() - start_t, 1)
+
+    # ── Step 4: build answer ───────────────────────────────────────────
+    if not rows:
+        answer_system = (
+            "You are a direct, no-nonsense financial assistant. "
+            "Live data is temporarily unavailable. Answer from your general financial knowledge. "
+            "Be specific: name real tickers with reasons. Note once that live scores are unavailable. "
+            "Organize into BENEFITS and SUFFERS sections. End with '**Summary:**'."
+        )
+        messages = list(history[-6:]) + [{"role": "user", "content": message}]
+        try:
+            response = client.chat_messages(answer_system, messages)
+        except Exception as exc:
+            response = f"[LLM error: {exc}]"
+        return {"response": response, "stocks_used": 0, "sectors": sectors, "elapsed_seconds": elapsed}
+
     table_lines = ["TICKER | Score | Signal | Price | Sector | Industry | Fair Value | Verdict"]
     for r in rows:
         table_lines.append(
@@ -1149,48 +1252,27 @@ def _run_chat(message: str, history: list, api_key: str) -> dict:
             f"{r.get('valuation_verdict') or 'N/A'}"
         )
     stock_table = "\n".join(table_lines)
-
-    sector_note = f"Identified sectors: {sectors}" if sectors else "No specific sectors identified — showing top stocks."
+    sector_note = f"Identified sectors: {sectors}" if sectors else "Showing top stocks by market cap."
     enriched_message = (
-        f"{message}\n\n"
-        f"[{sector_note}]\n\n"
-        f"=== STOCK DATABASE ({len(rows)} stocks) ===\n"
-        f"{stock_table}\n"
-        f"=== END STOCK DATABASE ==="
+        f"{message}\n\n[{sector_note}]\n\n"
+        f"=== LIVE STOCK DATA ({len(rows)} stocks, freshly computed) ===\n"
+        f"{stock_table}\n=== END STOCK DATA ==="
     )
-
-    if not rows:
-        answer_system = (
-            "You are a direct, no-nonsense financial assistant. "
-            "The live stock database has not been populated yet — no screener scan has run. "
-            "Answer from your general financial knowledge. Be specific: name real tickers with reasons. "
-            "Note ONCE at the top that scores/signals are unavailable until a scan runs. "
-            "Organize into BENEFITS and SUFFERS sections. "
-            "At the end add a short '**Summary:**' paragraph."
-        )
-        messages = list(history[-6:]) + [{"role": "user", "content": message}]
-        try:
-            response = client.chat_messages(answer_system, messages)
-        except Exception as exc:
-            response = f"[LLM error: {exc}]"
-        return {"response": response, "stocks_used": 0, "sectors": sectors}
 
     answer_system = (
         "You are a direct, no-nonsense financial assistant. "
-        "Use ONLY the stocks listed in the STOCK DATABASE section to answer the user's question. "
-        "Organize your answer into BENEFITS (stocks that gain) and SUFFERS (stocks that lose) sections. "
-        "For each stock include: ticker, score, signal, and a one-line reason. "
-        "Never invent ticker symbols not in the database. "
-        "At the end add a short '**Summary:**' paragraph."
+        "Use ONLY the stocks in the LIVE STOCK DATA section — these scores were just computed live. "
+        "Organize into BENEFITS (stocks that gain) and SUFFERS (stocks that lose) sections. "
+        "For each stock include: ticker, combined score, signal, and a one-line reason. "
+        "Never invent tickers not in the data. End with '**Summary:**'."
     )
-
     try:
         messages = list(history[-6:]) + [{"role": "user", "content": enriched_message}]
         response = client.chat_messages(answer_system, messages)
     except Exception as exc:
         response = f"[LLM error: {exc}]"
 
-    return {"response": response, "stocks_used": len(rows), "sectors": sectors}
+    return {"response": response, "stocks_used": len(rows), "sectors": sectors, "elapsed_seconds": elapsed}
 
 
 @app.post("/api/chat")

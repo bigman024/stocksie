@@ -10347,6 +10347,7 @@ class StockPredictorApp(tk.Tk):
                 if _render_url:
                     import urllib.request as _ur
                     import json as _json
+                    import time as _time
                     payload = _json.dumps({
                         "message": user_text,
                         "history": _messages_snapshot[-6:],
@@ -10358,9 +10359,12 @@ class StockPredictorApp(tk.Tk):
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
+                    _t0 = _time.time()
                     with _ur.urlopen(req, timeout=90) as resp:
                         data = _json.loads(resp.read())
+                    _elapsed = round(_time.time() - _t0, 1)
                     response = data.get("response") or "[No response from API]"
+                    response += f"\n\n_(Response time: {_elapsed}s)_"
                 else:
                     from llm_clients import create_llm_client
                     system_prompt = self._chat_build_system_prompt()
