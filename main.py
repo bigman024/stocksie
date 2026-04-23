@@ -3752,6 +3752,43 @@ _valuation_cache = _ValuationCacheShim()
 _SCREENER_CACHE_TTL = 15 * 60  # 15min — rows go stale quickly; see cache.py
 
 
+def screen_single_stock_fast(ticker: str) -> Optional[dict]:
+    """Lightweight chatbot version: price + ML score only. No insider/valuation/SEC. ~5-10s per ticker."""
+    try:
+        import yfinance as yf
+        t = yf.Ticker(ticker)
+        fi = t.fast_info
+        price = getattr(fi, "last_price", None)
+        if not price:
+            return None
+        info = {}
+        try:
+            info = t.info or {}
+        except Exception:
+            pass
+        # ML score from 6-month price history
+        ml_pct = 50.0
+        try:
+            price_df = fetch_stock_data(ticker, period="6mo")
+            if price_df is not None and len(price_df) >= 30:
+                empty_insider = _empty_insider_df()
+                feature_df = build_feature_matrix(price_df, empty_insider, target_horizon=5)
+                _, _, direction, confidence = MLPipeline().train_and_predict(feature_df, fast=True)
+                ml_pct = round(confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
+        except Exception:
+            pass
+        return {
+            "ticker": ticker,
+            "company_name": info.get("longName") or info.get("shortName") or ticker,
+            "sector": info.get("sector") or "N/A",
+            "current_price": price,
+            "combined_score": ml_pct,
+            "ml_signal": "Bullish" if ml_pct >= 55 else "Bearish" if ml_pct <= 45 else "Neutral",
+        }
+    except Exception:
+        return None
+
+
 def screen_single_stock(ticker: str, progress_callback=None) -> Optional[ScreenerResult]:
     """
     Analyze one asset (stock, crypto, forex, commodity, ETF, bond, CD) for the screener.
@@ -10405,19 +10442,20 @@ class StockPredictorApp(tk.Tk):
                         except Exception:
                             tickers = []
 
-                    # Step 2: run screen_single_stock() in parallel with per-ticker timeout
+                    # Step 2: fast parallel fetch (price + ML only, no insider/valuation)
                     stock_rows = []
                     if tickers:
                         with _cf.ThreadPoolExecutor(max_workers=10) as ex:
-                            futures = {ex.submit(screen_single_stock, t): t for t in tickers}
-                            for fut in _cf.as_completed(futures, timeout=120):
+                            futures = {ex.submit(screen_single_stock_fast, t): t for t in tickers}
+                            for fut in _cf.as_completed(futures, timeout=90):
                                 try:
-                                    r = fut.result(timeout=30)
+                                    r = fut.result(timeout=60)
                                     if r is not None:
                                         stock_rows.append(
-                                            f"{r.ticker} ({r.company_name}): price=${r.current_price:.2f}, "
-                                            f"score={r.combined_score:.1f}, signal={r.ml_signal}, "
-                                            f"sector={r.sector}"
+                                            f"{r['ticker']} ({r['company_name']}): "
+                                            f"price=${r['current_price']:.2f}, "
+                                            f"score={r['combined_score']:.1f}, "
+                                            f"signal={r['ml_signal']}, sector={r['sector']}"
                                         )
                                 except Exception:
                                     pass
