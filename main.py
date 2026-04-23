@@ -3753,7 +3753,7 @@ _SCREENER_CACHE_TTL = 15 * 60  # 15min — rows go stale quickly; see cache.py
 
 
 def screen_single_stock_fast(ticker: str) -> Optional[dict]:
-    """Lightweight chatbot version: price + ML score only. No insider/valuation/SEC. ~5-10s per ticker."""
+    """Instant chatbot fetch: fast_info + 5-day momentum score. No ML, no SEC, no valuation."""
     try:
         import yfinance as yf
         t = yf.Ticker(ticker)
@@ -3761,29 +3761,25 @@ def screen_single_stock_fast(ticker: str) -> Optional[dict]:
         price = getattr(fi, "last_price", None)
         if not price:
             return None
-        info = {}
+        # Simple momentum score from 5-day closes (no full history download)
+        score = 50.0
+        signal = "Neutral"
         try:
-            info = t.info or {}
+            hist = t.history(period="5d", interval="1d")
+            if len(hist) >= 2:
+                pct = (hist["Close"].iloc[-1] / hist["Close"].iloc[0] - 1) * 100
+                score = round(min(max(50 + pct * 5, 0), 100), 1)
+                signal = "Bullish" if score >= 55 else "Bearish" if score <= 45 else "Neutral"
         except Exception:
             pass
-        # ML score from 6-month price history
-        ml_pct = 50.0
-        try:
-            price_df = fetch_stock_data(ticker, period="6mo")
-            if price_df is not None and len(price_df) >= 30:
-                empty_insider = _empty_insider_df()
-                feature_df = build_feature_matrix(price_df, empty_insider, target_horizon=5)
-                _, _, direction, confidence = MLPipeline().train_and_predict(feature_df, fast=True)
-                ml_pct = round(confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
-        except Exception:
-            pass
+        info = getattr(fi, "__dict__", {})
         return {
             "ticker": ticker,
-            "company_name": info.get("longName") or info.get("shortName") or ticker,
-            "sector": info.get("sector") or "N/A",
-            "current_price": price,
-            "combined_score": ml_pct,
-            "ml_signal": "Bullish" if ml_pct >= 55 else "Bearish" if ml_pct <= 45 else "Neutral",
+            "company_name": getattr(fi, "display_name", None) or ticker,
+            "sector": "N/A",
+            "current_price": float(price),
+            "combined_score": score,
+            "ml_signal": signal,
         }
     except Exception:
         return None
