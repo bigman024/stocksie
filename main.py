@@ -10374,35 +10374,53 @@ class StockPredictorApp(tk.Tk):
                     client = create_llm_client("openrouter_free", max_tokens=400,
                                                api_key=_api_key or None)
 
-                    # Step 1: ask LLM to pick relevant tickers for this scenario
-                    ticker_prompt = (
-                        "You are a stock market expert. Given the following scenario or question, "
-                        "return ONLY a JSON array of 12 relevant US stock ticker symbols from the "
-                        "S&P 500, Nasdaq, or Dow Jones. No explanation, just the JSON array.\n\n"
-                        f"Scenario: {user_text}"
+                    # Detect if this is a new scenario query or a follow-up
+                    _SCENARIO_KEYWORDS = {
+                        "stock", "market", "sector", "war", "crash", "oil", "rate", "inflation",
+                        "interest", "bond", "trade", "tariff", "sanction", "price", "earning",
+                        "benefit", "suffer", "rise", "fall", "impact", "affect", "recession",
+                        "find", "list", "show", "which", "what", "give", "fetch", "get",
+                        "energy", "tech", "defense", "finance", "health", "crypto", "ev",
+                    }
+                    _is_scenario = (
+                        any(w in user_text.lower().split() for w in _SCENARIO_KEYWORDS)
+                        and len(user_text.split()) > 4
                     )
-                    try:
-                        raw_tickers = client.chat_messages("You output only valid JSON.", [{"role": "user", "content": ticker_prompt}])
-                        start = raw_tickers.find("[")
-                        end = raw_tickers.rfind("]") + 1
-                        tickers = _json.loads(raw_tickers[start:end]) if start != -1 else []
-                        tickers = [str(t).upper().strip() for t in tickers if t][:12]
-                    except Exception:
-                        tickers = []
 
-                    # Step 2: run screen_single_stock() in parallel for matched tickers
+                    # Step 1: ask LLM to pick relevant tickers for this scenario
+                    tickers = []
+                    if _is_scenario:
+                        ticker_prompt = (
+                            "You are a stock market expert. Given the following scenario or question, "
+                            "return ONLY a JSON array of 12 relevant US stock ticker symbols from the "
+                            "S&P 500, Nasdaq, or Dow Jones. No explanation, just the JSON array.\n\n"
+                            f"Scenario: {user_text}"
+                        )
+                        try:
+                            raw_tickers = client.chat_messages("You output only valid JSON.", [{"role": "user", "content": ticker_prompt}])
+                            start = raw_tickers.find("[")
+                            end = raw_tickers.rfind("]") + 1
+                            tickers = _json.loads(raw_tickers[start:end]) if start != -1 else []
+                            tickers = [str(t).upper().strip() for t in tickers if t][:12]
+                        except Exception:
+                            tickers = []
+
+                    # Step 2: run screen_single_stock() in parallel with per-ticker timeout
                     stock_rows = []
                     if tickers:
                         with _cf.ThreadPoolExecutor(max_workers=10) as ex:
-                            results = list(ex.map(screen_single_stock, tickers))
-                        for r in results:
-                            if r is None:
-                                continue
-                            stock_rows.append(
-                                f"{r.ticker} ({r.company_name}): price=${r.current_price:.2f}, "
-                                f"score={r.combined_score:.1f}, signal={r.ml_signal}, "
-                                f"sector={r.sector}"
-                            )
+                            futures = {ex.submit(screen_single_stock, t): t for t in tickers}
+                            for fut in _cf.as_completed(futures, timeout=120):
+                                try:
+                                    r = fut.result(timeout=30)
+                                    if r is not None:
+                                        stock_rows.append(
+                                            f"{r.ticker} ({r.company_name}): price=${r.current_price:.2f}, "
+                                            f"score={r.combined_score:.1f}, signal={r.ml_signal}, "
+                                            f"sector={r.sector}"
+                                        )
+                                except Exception:
+                                    pass
 
                     # Step 3: answer with real data
                     client2 = create_llm_client("openrouter_free", max_tokens=1500,
