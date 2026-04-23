@@ -1,5 +1,12 @@
 # Render.com Blueprint — Stock Predictor API
 # https://render.com/docs/blueprint-spec
+databases:
+  - name: stock-predictor-db
+    plan: starter
+    region: oregon
+    databaseName: stock_predictor
+    user: stock_predictor
+
 services:
   - type: web
     name: stock-predictor-api
@@ -11,4 +18,8 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
+      - key: DATABASE_URL
+        fromDatabase:
+          name: stock-predictor-db
+          property: connectionString
     healthCheckPath: /

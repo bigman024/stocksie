@@ -47,6 +47,142 @@ _SCREENER_CACHE_TTL = 15 * 60     # 15min — per-ticker screener row
 
 app = FastAPI(title="Stock Predictor API", version="1.0.0")
 
+# ─── PostgreSQL connection pool ────────────────────────────────────────
+_db_pool = None
+
+def _get_db_pool():
+    global _db_pool
+    if _db_pool is not None:
+        return _db_pool
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        return None
+    try:
+        import psycopg2.pool
+        _db_pool = psycopg2.pool.ThreadedConnectionPool(1, 10, db_url)
+        logger.info("PostgreSQL pool created")
+        _init_db_schema()
+    except Exception as exc:
+        logger.warning("DB pool creation failed: %s", exc)
+    return _db_pool
+
+
+def _init_db_schema():
+    pool = _get_db_pool()
+    if not pool:
+        return
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS screener_results (
+                    ticker TEXT PRIMARY KEY,
+                    company_name TEXT,
+                    sector TEXT,
+                    industry TEXT,
+                    asset_type TEXT,
+                    last_price REAL,
+                    combined_score REAL,
+                    signal TEXT,
+                    insider_score REAL,
+                    ml_bullish_pct REAL,
+                    fair_value REAL,
+                    valuation_verdict TEXT,
+                    return_1d_pct REAL,
+                    return_1w_pct REAL,
+                    return_1m_pct REAL,
+                    return_1y_pct REAL,
+                    dividend_yield REAL,
+                    flags INTEGER,
+                    net_insider REAL,
+                    updated_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
+        conn.commit()
+        logger.info("DB schema ready")
+    except Exception as exc:
+        logger.warning("DB schema init failed: %s", exc)
+        conn.rollback()
+    finally:
+        pool.putconn(conn)
+
+
+def _upsert_screener_results(results: List[Dict[str, Any]]):
+    pool = _get_db_pool()
+    if not pool:
+        return
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            for r in results:
+                cur.execute("""
+                    INSERT INTO screener_results (
+                        ticker, company_name, sector, industry, asset_type,
+                        last_price, combined_score, signal, insider_score, ml_bullish_pct,
+                        fair_value, valuation_verdict,
+                        return_1d_pct, return_1w_pct, return_1m_pct, return_1y_pct,
+                        dividend_yield, flags, net_insider, updated_at
+                    ) VALUES (
+                        %(ticker)s, %(company_name)s, %(sector)s, %(industry)s, %(asset_type)s,
+                        %(last_price)s, %(combined_score)s, %(signal)s, %(insider_score)s, %(ml_bullish_pct)s,
+                        %(fair_value)s, %(valuation_verdict)s,
+                        %(return_1d_pct)s, %(return_1w_pct)s, %(return_1m_pct)s, %(return_1y_pct)s,
+                        %(dividend_yield)s, %(flags)s, %(net_insider)s, NOW()
+                    )
+                    ON CONFLICT (ticker) DO UPDATE SET
+                        company_name = EXCLUDED.company_name,
+                        sector = EXCLUDED.sector,
+                        industry = EXCLUDED.industry,
+                        asset_type = EXCLUDED.asset_type,
+                        last_price = EXCLUDED.last_price,
+                        combined_score = EXCLUDED.combined_score,
+                        signal = EXCLUDED.signal,
+                        insider_score = EXCLUDED.insider_score,
+                        ml_bullish_pct = EXCLUDED.ml_bullish_pct,
+                        fair_value = EXCLUDED.fair_value,
+                        valuation_verdict = EXCLUDED.valuation_verdict,
+                        return_1d_pct = EXCLUDED.return_1d_pct,
+                        return_1w_pct = EXCLUDED.return_1w_pct,
+                        return_1m_pct = EXCLUDED.return_1m_pct,
+                        return_1y_pct = EXCLUDED.return_1y_pct,
+                        dividend_yield = EXCLUDED.dividend_yield,
+                        flags = EXCLUDED.flags,
+                        net_insider = EXCLUDED.net_insider,
+                        updated_at = NOW()
+                """, {
+                    "ticker": r.get("ticker"),
+                    "company_name": r.get("company_name"),
+                    "sector": r.get("sector"),
+                    "industry": r.get("industry"),
+                    "asset_type": r.get("asset_type"),
+                    "last_price": r.get("last_price"),
+                    "combined_score": r.get("combined_score"),
+                    "signal": r.get("signal"),
+                    "insider_score": r.get("insider_score"),
+                    "ml_bullish_pct": r.get("ml_bullish_pct"),
+                    "fair_value": r.get("fair_value"),
+                    "valuation_verdict": r.get("valuation_verdict"),
+                    "return_1d_pct": r.get("return_1d_pct"),
+                    "return_1w_pct": r.get("return_1w_pct"),
+                    "return_1m_pct": r.get("return_1m_pct"),
+                    "return_1y_pct": r.get("return_1y_pct"),
+                    "dividend_yield": r.get("dividend_yield"),
+                    "flags": r.get("flags", 0),
+                    "net_insider": r.get("net_insider"),
+                })
+        conn.commit()
+        logger.info("Upserted %d screener results to DB", len(results))
+    except Exception as exc:
+        logger.warning("DB upsert failed: %s", exc)
+        conn.rollback()
+    finally:
+        pool.putconn(conn)
+
+@app.on_event("startup")
+async def _startup():
+    _get_db_pool()
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -139,6 +275,7 @@ def _run_screener_scan(task_id: str) -> None:
         )
     _latest_screener_results = [_screener_result_to_dict(r) for r in results]
     _latest_screener_ts = time.time()
+    threading.Thread(target=_upsert_screener_results, args=(_latest_screener_results,), daemon=True).start()
 
 
 @app.get("/api/cache/stats")
@@ -199,6 +336,70 @@ async def screener_stream(task_id: str):
 async def screener_results():
     """Latest cached screener results (e.g. after page reload)."""
     return {"results": _latest_screener_results, "timestamp": _latest_screener_ts}
+
+
+# ─── Database: persistent screener results ────────────────────────────
+@app.get("/api/db/stocks")
+async def db_stocks(
+    q: str = "",
+    sector: str = "",
+    signal: str = "",
+    min_score: float = 0,
+    limit: int = 200,
+):
+    """Query persisted screener results from PostgreSQL."""
+    pool = _get_db_pool()
+    if not pool:
+        # Fall back to latest in-memory results if DB not configured
+        results = _latest_screener_results
+        if q:
+            q_up = q.upper()
+            results = [r for r in results if q_up in (r.get("ticker") or "") or q_up in (r.get("company_name") or "").upper()]
+        if sector:
+            results = [r for r in results if (r.get("sector") or "") == sector]
+        if signal:
+            results = [r for r in results if (r.get("signal") or "") == signal.upper()]
+        if min_score:
+            results = [r for r in results if (r.get("combined_score") or 0) >= min_score]
+        return {"source": "memory", "count": len(results[:limit]), "stocks": results[:limit]}
+
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            where, params = ["1=1"], []
+            if q:
+                where.append("(ticker ILIKE %s OR company_name ILIKE %s)")
+                params += [f"%{q}%", f"%{q}%"]
+            if sector:
+                where.append("sector = %s")
+                params.append(sector)
+            if signal:
+                where.append("signal = %s")
+                params.append(signal.upper())
+            if min_score:
+                where.append("combined_score >= %s")
+                params.append(min_score)
+            params.append(limit)
+            cur.execute(
+                f"SELECT ticker, company_name, sector, industry, asset_type, "
+                f"last_price, combined_score, signal, insider_score, ml_bullish_pct, "
+                f"fair_value, valuation_verdict, return_1d_pct, return_1w_pct, "
+                f"return_1m_pct, return_1y_pct, dividend_yield, flags, net_insider, updated_at "
+                f"FROM screener_results WHERE {' AND '.join(where)} "
+                f"ORDER BY combined_score DESC NULLS LAST LIMIT %s",
+                params,
+            )
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+            for row in rows:
+                if row.get("updated_at"):
+                    row["updated_at"] = row["updated_at"].isoformat()
+        return {"source": "database", "count": len(rows), "stocks": rows}
+    except Exception as exc:
+        logger.warning("DB query failed: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        pool.putconn(conn)
 
 
 # ─── Dashboard: full analysis for one ticker ──────────────────────────

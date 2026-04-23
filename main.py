@@ -7254,8 +7254,6 @@ class StockPredictorApp(tk.Tk):
         self._screener_scan_count = 0         # how many scans completed
         self._current_universe = _load_index_universe()  # S&P 500 + Dow 30 + Nasdaq 100 at load
         self._live_results = []
-        self._stock_db: list = []       # full-universe light scan results for chat
-        self._stock_db_running = False
         self._real_scores: dict = {}    # ticker -> real combined score from full analysis
         self._valuation_result = None   # latest ValuationResult
 
@@ -7889,14 +7887,12 @@ class StockPredictorApp(tk.Tk):
         self._tab_industry = tk.Frame(self._nb, bg=BG)
         self._tab_ai = tk.Frame(self._nb, bg=BG)
         self._tab_chat = tk.Frame(self._nb, bg=BG)
-        self._tab_stockdb = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_movers, text="  Movers  ")
         self._nb.add(self._tab_industry, text="  Sector Search  ")
         self._nb.add(self._tab_ai, text="  AI Analyst  ")
         self._nb.add(self._tab_chat, text="  Chat  ")
-        self._nb.add(self._tab_stockdb, text="  Stock DB  ")
 
         self._build_screener()
         self._build_market_sectors()  # inits index vars only (Market tab removed)
@@ -7905,7 +7901,6 @@ class StockPredictorApp(tk.Tk):
         self._build_industry_search()
         self._build_ai_analyst()
         self._build_chat()
-        self._build_stock_db_tab()
         # Insider report + detailed valuation live on Overview (scroll below summary).
         self._build_insider(self._dash_inner)
         self._build_valuation(self._dash_inner)
@@ -10212,6 +10207,19 @@ class StockPredictorApp(tk.Tk):
                  text='  Type "activate outside information" or "deactivate outside information" to toggle web search.',
                  font=("Segoe UI", 8), bg=BG, fg=DIM).pack(side="left", padx=(10, 0))
 
+        # Render API URL row
+        api_row = tk.Frame(f, bg=BG, pady=2)
+        api_row.pack(fill="x", padx=16)
+        tk.Label(api_row, text="Render API URL:", font=("Segoe UI", 9),
+                 bg=BG, fg=DIM).pack(side="left")
+        self._render_api_url_var = tk.StringVar(
+            value=__import__("os").environ.get("RENDER_API_URL", ""))
+        tk.Entry(api_row, textvariable=self._render_api_url_var,
+                 bg=BG_CARD, fg="#cdd6f4", font=("Segoe UI", 9),
+                 relief="flat", bd=4, width=50).pack(side="left", padx=(6, 0), ipady=3)
+        tk.Label(api_row, text="  (e.g. https://stock-predictor-api.onrender.com)",
+                 font=("Segoe UI", 8), bg=BG, fg=DIM).pack(side="left", padx=(6, 0))
+
         # Separator
         tk.Frame(f, bg=BG_CARD_BORDER, height=1).pack(fill="x")
 
@@ -10371,6 +10379,22 @@ class StockPredictorApp(tk.Tk):
         self._chat_history.delete("1.0", "end")
         self._chat_history.config(state="disabled")
 
+    def _fetch_render_db_stocks(self) -> list:
+        """Fetch stock data from the Render API database. Returns list of dicts, or [] on failure."""
+        url = getattr(self, "_render_api_url_var", None)
+        base = url.get().strip() if url else ""
+        if not base:
+            return []
+        try:
+            import urllib.request as _ur
+            import json as _json
+            endpoint = base.rstrip("/") + "/api/db/stocks?limit=200"
+            with _ur.urlopen(endpoint, timeout=8) as resp:
+                data = _json.loads(resp.read())
+            return data.get("stocks") or []
+        except Exception:
+            return []
+
     def _chat_build_system_prompt(self) -> str:
         """Build a system prompt from the currently loaded stock data."""
         persona = (
@@ -10392,16 +10416,26 @@ class StockPredictorApp(tk.Tk):
 
         ticker = (self._ticker or "").strip().upper()
         if not ticker:
-            db_source = getattr(self, "_stock_db", []) or getattr(self, "_live_results", [])
+            db_source = self._fetch_render_db_stocks() or list(self._live_results)
             if db_source:
-                sorted_db = sorted(db_source, key=lambda r: -r.combined_score)[:200]
+                sorted_db = sorted(db_source, key=lambda r: (
+                    -r.get("combined_score", 0) if isinstance(r, dict) else -r.combined_score
+                ))[:200]
                 lines = ["TICKER | Score | Signal | Price | Insider | Sector | Industry"]
                 for r in sorted_db:
-                    lines.append(
-                        f"{r.ticker:<6} | {r.combined_score:>5.0f} | {r.signal:<12} | "
-                        f"${r.last_price:>7.2f} | {r.insider_score:>6.0f} | "
-                        f"{(r.sector or 'N/A')[:16]} | {(r.industry or 'N/A')[:22]}"
-                    )
+                    if isinstance(r, dict):
+                        lines.append(
+                            f"{(r.get('ticker') or ''):<6} | {(r.get('combined_score') or 0):>5.0f} | "
+                            f"{(r.get('signal') or ''):<12} | ${(r.get('last_price') or 0):>7.2f} | "
+                            f"{(r.get('insider_score') or 0):>6.0f} | "
+                            f"{(r.get('sector') or 'N/A')[:16]} | {(r.get('industry') or 'N/A')[:22]}"
+                        )
+                    else:
+                        lines.append(
+                            f"{r.ticker:<6} | {r.combined_score:>5.0f} | {r.signal:<12} | "
+                            f"${r.last_price:>7.2f} | {r.insider_score:>6.0f} | "
+                            f"{(r.sector or 'N/A')[:16]} | {(r.industry or 'N/A')[:22]}"
+                        )
                 db_block = (
                     f"\n=== STOCK DATABASE ({len(db_source)} stocks — filter/sort to answer user queries) ===\n"
                     + "\n".join(lines)
@@ -10478,18 +10512,27 @@ class StockPredictorApp(tk.Tk):
         p_str = f"{p_score}/8" if p_score is not None else "N/A"
         a_str = f"{a_score:.1f} ({a_zone})" if a_score else a_zone
 
-        # Prefer full Stock DB over screener results; fall back to screener if DB not ready
-        db_source = getattr(self, "_stock_db", []) or getattr(self, "_live_results", [])
+        db_source = self._fetch_render_db_stocks() or list(self._live_results)
         screener_block = ""
         if db_source:
-            sorted_db = sorted(db_source, key=lambda r: -r.combined_score)[:50]
-            lines = ["TICKER | Score | Signal | Price | Insider | Sector"]
-            for r in sorted_db:
-                sector_s = (getattr(r, "sector", "") or "N/A")[:18]
-                lines.append(
-                    f"{r.ticker:<6} | {r.combined_score:>5.0f} | {r.signal:<12} | "
-                    f"${r.last_price:>7.2f} | {r.insider_score:>6.0f} | {sector_s}"
-                )
+            if isinstance(db_source[0], dict):
+                sorted_db = sorted(db_source, key=lambda r: -(r.get("combined_score") or 0))[:50]
+                lines = ["TICKER | Score | Signal | Price | Insider | Sector"]
+                for r in sorted_db:
+                    lines.append(
+                        f"{(r.get('ticker') or ''):<6} | {(r.get('combined_score') or 0):>5.0f} | "
+                        f"{(r.get('signal') or ''):<12} | ${(r.get('last_price') or 0):>7.2f} | "
+                        f"{(r.get('insider_score') or 0):>6.0f} | {(r.get('sector') or 'N/A')[:18]}"
+                    )
+            else:
+                sorted_db = sorted(db_source, key=lambda r: -r.combined_score)[:50]
+                lines = ["TICKER | Score | Signal | Price | Insider | Sector"]
+                for r in sorted_db:
+                    sector_s = (getattr(r, "sector", "") or "N/A")[:18]
+                    lines.append(
+                        f"{r.ticker:<6} | {r.combined_score:>5.0f} | {r.signal:<12} | "
+                        f"${r.last_price:>7.2f} | {r.insider_score:>6.0f} | {sector_s}"
+                    )
             screener_block = (
                 f"\n=== STOCK DATABASE ({len(db_source)} stocks — filter/sort to answer user queries) ===\n"
                 + "\n".join(lines)
@@ -10527,219 +10570,6 @@ class StockPredictorApp(tk.Tk):
         name = info.get("name") or info.get("longName") or ticker
         self._chat_context_label.config(
             text=f"Chatting about: {ticker}  —  {name}", fg=ACCENT)
-
-    # ══════════════════════════════════════════════════════════════════
-    #  STOCK DB TAB  — full-universe light scan for chat queries
-    # ══════════════════════════════════════════════════════════════════
-
-    def _build_stock_db_tab(self):
-        f = self._tab_stockdb
-
-        # ── Controls row ────────────────────────────────────────────
-        ctrl = tk.Frame(f, bg=BG_CARD, pady=8)
-        ctrl.pack(fill="x", padx=8, pady=(8, 0))
-
-        tk.Label(ctrl, text="Search:", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left", padx=(8, 2))
-        self._sdb_search_var = tk.StringVar()
-        tk.Entry(ctrl, textvariable=self._sdb_search_var, font=FONT_SM, bg=BG_SECTION,
-                 fg=ACCENT, insertbackground=ACCENT, relief="flat", width=12
-                 ).pack(side="left", padx=(0, 12), ipady=3)
-
-        tk.Label(ctrl, text="Sector:", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 2))
-        self._sdb_sector_var = tk.StringVar(value="All")
-        self._sdb_sector_cb = ttk.Combobox(ctrl, textvariable=self._sdb_sector_var,
-                                            values=["All"], width=18, state="readonly", font=FONT_SM)
-        self._sdb_sector_cb.pack(side="left", padx=(0, 12))
-
-        tk.Label(ctrl, text="Min Score:", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 2))
-        self._sdb_min_score_var = tk.IntVar(value=0)
-        tk.Spinbox(ctrl, from_=0, to=100, textvariable=self._sdb_min_score_var,
-                   width=4, font=FONT_SM, bg=BG_SECTION, fg=FG,
-                   buttonbackground=BG_CARD, relief="flat").pack(side="left", padx=(0, 12))
-
-        tk.Label(ctrl, text="Max Price:", font=FONT_SM, bg=BG_CARD, fg=FG).pack(side="left", padx=(0, 2))
-        self._sdb_max_price_var = tk.StringVar(value="")
-        tk.Entry(ctrl, textvariable=self._sdb_max_price_var, font=FONT_SM, bg=BG_SECTION,
-                 fg=FG, insertbackground=ACCENT, relief="flat", width=8
-                 ).pack(side="left", padx=(0, 12), ipady=3)
-
-        tk.Button(ctrl, text="Filter", font=FONT_SM, bg=ACCENT, fg="#000",
-                  relief="flat", padx=10, pady=3, cursor="hand2",
-                  command=self._update_stock_db_table).pack(side="left", padx=(0, 8))
-
-        tk.Button(ctrl, text="↺ Refresh DB", font=FONT_SM, bg=BG_SECTION, fg=GREEN_C,
-                  relief="flat", padx=10, pady=3, cursor="hand2",
-                  command=self._stock_db_manual_refresh).pack(side="left")
-
-        # ── Status bar ──────────────────────────────────────────────
-        self._sdb_status_var = tk.StringVar(value="Click '↺ Refresh DB' to load the stock database.")
-        tk.Label(f, textvariable=self._sdb_status_var, font=FONT_SM,
-                 bg=BG, fg=DIM, anchor="w").pack(fill="x", padx=12, pady=(4, 0))
-
-        tk.Frame(f, bg=BG_CARD_BORDER, height=1).pack(fill="x", padx=8, pady=(4, 0))
-
-        # ── Treeview table ──────────────────────────────────────────
-        cols = ("ticker", "company", "sector", "industry", "score", "signal", "price", "insider")
-        tree_frame = tk.Frame(f, bg=BG)
-        tree_frame.pack(fill="both", expand=True, padx=8, pady=4)
-
-        vsb = ttk.Scrollbar(tree_frame, orient="vertical")
-        hsb = ttk.Scrollbar(tree_frame, orient="horizontal")
-        self._sdb_tree = ttk.Treeview(
-            tree_frame, columns=cols, show="headings",
-            yscrollcommand=vsb.set, xscrollcommand=hsb.set, selectmode="browse")
-        vsb.config(command=self._sdb_tree.yview)
-        hsb.config(command=self._sdb_tree.xview)
-        vsb.pack(side="right", fill="y")
-        hsb.pack(side="bottom", fill="x")
-        self._sdb_tree.pack(fill="both", expand=True)
-
-        hdrs = [("ticker","Ticker",60), ("company","Company",180), ("sector","Sector",130),
-                ("industry","Industry",160), ("score","Score",60), ("signal","Signal",110),
-                ("price","Price",75), ("insider","Insider",70)]
-        for col, text, w in hdrs:
-            self._sdb_tree.heading(col, text=text,
-                command=lambda c=col: self._sdb_sort(c))
-            self._sdb_tree.column(col, width=w, minwidth=40, anchor="center" if col not in ("company","sector","industry") else "w")
-
-        self._sdb_sort_col = "score"
-        self._sdb_sort_asc = False
-
-        self._sdb_tree.bind("<Double-1>", self._on_sdb_double_click)
-        self._sdb_tree.bind("<Return>", self._on_sdb_double_click)
-
-    def _on_sdb_double_click(self, event=None):
-        sel = self._sdb_tree.selection()
-        if not sel:
-            return
-        ticker = self._sdb_tree.set(sel[0], "ticker")
-        if not ticker:
-            return
-        self._ticker_var.set(ticker)
-        self._nb.select(0)
-        self._run_analysis()
-
-    def _sdb_sort(self, col):
-        if self._sdb_sort_col == col:
-            self._sdb_sort_asc = not self._sdb_sort_asc
-        else:
-            self._sdb_sort_col = col
-            self._sdb_sort_asc = col not in ("score", "insider", "price")
-        self._update_stock_db_table()
-
-    def _stock_db_manual_refresh(self):
-        if self._stock_db_running:
-            self._sdb_status_var.set("Scan already running…")
-            return
-        threading.Thread(target=self._stock_db_worker, daemon=True).start()
-
-    def _stock_db_worker(self):
-        if self._stock_db_running:
-            return
-        self._stock_db_running = True
-        try:
-            universe = list(self._current_universe or [])
-            if not universe:
-                self.after(0, lambda: self._sdb_status_var.set(
-                    "Stock DB: universe empty — check internet connection and restart"))
-                return
-            total = len(universe)
-            self.after(0, lambda: self._sdb_status_var.set(
-                f"Scanning {total} stocks… 0/{total} complete"))
-            results = []
-            completed = 0
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                futs = {ex.submit(screen_single_stock, t): t for t in universe}
-                for fut in concurrent.futures.as_completed(futs):
-                    completed += 1
-                    try:
-                        r = fut.result(timeout=60)
-                        if r:
-                            results.append(r)
-                    except Exception:
-                        pass
-                    if completed % 20 == 0 or completed == total:
-                        _done, _tot, _got = completed, total, len(results)
-                        self.after(0, lambda d=_done, t=_tot, g=_got: self._sdb_status_var.set(
-                            f"Scanning… {d}/{t} complete ({g} succeeded)"))
-
-            import datetime as _dt
-            ts = _dt.datetime.now().strftime("%H:%M")
-            self._stock_db = results
-            self.after(0, lambda: self._sdb_status_var.set(
-                f"{len(results)} stocks in DB  |  Last updated: {ts}  |  "
-                f"Chat can now query across all of them"))
-            self.after(0, self._update_stock_db_table)
-            # Auto-refresh every 3 hours
-            self.after(3 * 60 * 60 * 1000,
-                       lambda: threading.Thread(target=self._stock_db_worker, daemon=True).start())
-        except Exception as exc:
-            logger.exception("Stock DB worker failed")
-            self.after(0, lambda e=str(exc): self._sdb_status_var.set(f"Stock DB error: {e}"))
-        finally:
-            self._stock_db_running = False
-
-    def _update_stock_db_table(self):
-        if not hasattr(self, "_sdb_tree"):
-            return
-        rows = list(self._stock_db)
-
-        # Apply filters
-        search = self._sdb_search_var.get().strip().upper()
-        sector = self._sdb_sector_var.get()
-        try:
-            min_score = int(self._sdb_min_score_var.get())
-        except Exception:
-            min_score = 0
-        try:
-            max_price = float(self._sdb_max_price_var.get()) if self._sdb_max_price_var.get().strip() else None
-        except Exception:
-            max_price = None
-
-        if search:
-            rows = [r for r in rows if search in r.ticker or search in (r.company_name or "").upper()]
-        if sector and sector != "All":
-            rows = [r for r in rows if (r.sector or "") == sector]
-        if min_score:
-            rows = [r for r in rows if r.combined_score >= min_score]
-        if max_price is not None:
-            rows = [r for r in rows if r.last_price <= max_price]
-
-        # Sort
-        col = self._sdb_sort_col
-        rev = not self._sdb_sort_asc
-        key_map = {
-            "ticker": lambda r: r.ticker,
-            "company": lambda r: (r.company_name or ""),
-            "sector": lambda r: (getattr(r, "sector", "") or ""),
-            "industry": lambda r: (getattr(r, "industry", "") or ""),
-            "score": lambda r: r.combined_score,
-            "signal": lambda r: r.signal,
-            "price": lambda r: r.last_price,
-            "insider": lambda r: r.insider_score,
-        }
-        rows.sort(key=key_map.get(col, lambda r: r.combined_score), reverse=rev)
-
-        # Update sector dropdown
-        sectors = sorted(set((r.sector or "N/A") for r in self._stock_db if r.sector and r.sector != "N/A"))
-        self._sdb_sector_cb["values"] = ["All"] + sectors
-
-        # Populate tree
-        self._sdb_tree.delete(*self._sdb_tree.get_children())
-        sig_colors = {"STRONG BUY": GREEN_C, "BUY": "#66bb6a",
-                      "NEUTRAL": ACCENT, "SELL": ORANGE_C, "STRONG SELL": RED_C}
-        for r in rows:
-            score = self._real_scores.get(r.ticker, r.combined_score)
-            self._sdb_tree.insert("", "end", values=(
-                r.ticker,
-                (r.company_name or "")[:30],
-                (r.sector or "N/A")[:20],
-                (r.industry or "N/A")[:25],
-                f"{score:.0f}",
-                r.signal,
-                f"${r.last_price:.2f}",
-                f"{r.insider_score:.0f}",
-            ))
 
     # ══════════════════════════════════════════════════════════════════
     #  AI ANALYST TAB  (multi-agent LLM analysis + Kronos forecasting)
@@ -13658,7 +13488,6 @@ class StockPredictorApp(tk.Tk):
             self._last_combined_score = round(
                 confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
             self._real_scores[ticker] = self._last_combined_score
-            self.after(0, self._update_stock_db_table)
             self._news_items = news_items
 
             self._multi_horizon_pending = True
