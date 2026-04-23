@@ -10366,31 +10366,68 @@ class StockPredictorApp(tk.Tk):
                     response = data.get("response") or "[No response from API]"
                     response += f"\n\n_(Response time: {_elapsed}s)_"
                 else:
+                    import time as _time
+                    import concurrent.futures as _cf
+                    import json as _json
                     from llm_clients import create_llm_client
-                    system_prompt = self._chat_build_system_prompt()
-                    system_prompt += (
-                        "\n\nIMPORTANT: At the end of every response, add a short 1-3 sentence "
-                        "summary starting with '**Summary:**'."
-                    )
-                    final_user_text = user_text
-                    if _web_enabled_snapshot:
-                        ticker = (self._ticker or "").strip().upper()
-                        web_ctx = _chat_web_search(user_text, ticker)
-                        if web_ctx:
-                            final_user_text = (
-                                user_text
-                                + "\n\n[WEB SEARCH RESULTS — use these to answer]\n"
-                                + web_ctx
-                            )
-                            system_prompt += (
-                                "\n\nOutside information is active. "
-                                "Web search results are appended to the user's message — use them freely."
-                            )
-                    client = create_llm_client("openrouter_free", max_tokens=1500,
+                    _t0 = _time.time()
+                    client = create_llm_client("openrouter_free", max_tokens=400,
                                                api_key=_api_key or None)
+
+                    # Step 1: ask LLM to pick relevant tickers for this scenario
+                    ticker_prompt = (
+                        "You are a stock market expert. Given the following scenario or question, "
+                        "return ONLY a JSON array of 12 relevant US stock ticker symbols from the "
+                        "S&P 500, Nasdaq, or Dow Jones. No explanation, just the JSON array.\n\n"
+                        f"Scenario: {user_text}"
+                    )
+                    try:
+                        raw_tickers = client.chat_messages("You output only valid JSON.", [{"role": "user", "content": ticker_prompt}])
+                        start = raw_tickers.find("[")
+                        end = raw_tickers.rfind("]") + 1
+                        tickers = _json.loads(raw_tickers[start:end]) if start != -1 else []
+                        tickers = [str(t).upper().strip() for t in tickers if t][:12]
+                    except Exception:
+                        tickers = []
+
+                    # Step 2: run screen_single_stock() in parallel for matched tickers
+                    stock_rows = []
+                    if tickers:
+                        with _cf.ThreadPoolExecutor(max_workers=10) as ex:
+                            results = list(ex.map(screen_single_stock, tickers))
+                        for r in results:
+                            if r is None:
+                                continue
+                            stock_rows.append(
+                                f"{r.ticker} ({r.company_name}): price=${r.current_price:.2f}, "
+                                f"score={r.combined_score:.1f}, signal={r.ml_signal}, "
+                                f"sector={r.sector}"
+                            )
+
+                    # Step 3: answer with real data
+                    client2 = create_llm_client("openrouter_free", max_tokens=1500,
+                                                api_key=_api_key or None)
+                    stock_context = (
+                        "LIVE STOCK DATA (fetched right now from Yahoo Finance):\n"
+                        + "\n".join(stock_rows)
+                    ) if stock_rows else "No live stock data could be fetched for this query."
+
+                    system_prompt = (
+                        "You are an expert stock market analyst. Use the live stock data provided "
+                        "to answer the user's scenario question with specific tickers, prices, and "
+                        "scores. At the end add a short '**Summary:**' (1-3 sentences).\n\n"
+                        + stock_context
+                    )
+                    if _web_enabled_snapshot:
+                        ticker_ctx = (self._ticker or "").strip().upper()
+                        web_ctx = _chat_web_search(user_text, ticker_ctx)
+                        if web_ctx:
+                            system_prompt += "\n\n[WEB SEARCH RESULTS]\n" + web_ctx
                     history = _messages_snapshot[:-1][-4:]
-                    messages = history + [{"role": "user", "content": final_user_text}]
-                    response = client.chat_messages(system_prompt, messages)
+                    messages = history + [{"role": "user", "content": user_text}]
+                    response = client2.chat_messages(system_prompt, messages)
+                    _elapsed = round(_time.time() - _t0, 1)
+                    response += f"\n\n_(Response time: {_elapsed}s)_"
 
                 self._chat_messages.append({"role": "assistant", "content": response})
                 if len(self._chat_messages) > 20:
