@@ -10320,33 +10320,53 @@ class StockPredictorApp(tk.Tk):
 
         def _worker():
             try:
-                from llm_clients import create_llm_client
-                system_prompt = self._chat_build_system_prompt()
-                system_prompt += (
-                    "\n\nIMPORTANT: At the end of every response, add a short 1-3 sentence "
-                    "summary starting with '**Summary:**'."
-                )
+                _render_base = getattr(self, "_render_api_url_var", None)
+                _render_url = _render_base.get().strip() if _render_base else ""
 
-                final_user_text = user_text
-                if _web_enabled_snapshot:
-                    ticker = (self._ticker or "").strip().upper()
-                    web_ctx = _chat_web_search(user_text, ticker)
-                    if web_ctx:
-                        final_user_text = (
-                            user_text
-                            + "\n\n[WEB SEARCH RESULTS — use these to answer]\n"
-                            + web_ctx
-                        )
-                        system_prompt += (
-                            "\n\nOutside information is active. "
-                            "Web search results are appended to the user's message — use them freely."
-                        )
+                if _render_url:
+                    import urllib.request as _ur
+                    import json as _json
+                    payload = _json.dumps({
+                        "message": user_text,
+                        "history": _messages_snapshot[-6:],
+                        "api_key": _api_key,
+                    }).encode()
+                    req = _ur.Request(
+                        _render_url.rstrip("/") + "/api/chat",
+                        data=payload,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with _ur.urlopen(req, timeout=30) as resp:
+                        data = _json.loads(resp.read())
+                    response = data.get("response") or "[No response from API]"
+                else:
+                    from llm_clients import create_llm_client
+                    system_prompt = self._chat_build_system_prompt()
+                    system_prompt += (
+                        "\n\nIMPORTANT: At the end of every response, add a short 1-3 sentence "
+                        "summary starting with '**Summary:**'."
+                    )
+                    final_user_text = user_text
+                    if _web_enabled_snapshot:
+                        ticker = (self._ticker or "").strip().upper()
+                        web_ctx = _chat_web_search(user_text, ticker)
+                        if web_ctx:
+                            final_user_text = (
+                                user_text
+                                + "\n\n[WEB SEARCH RESULTS — use these to answer]\n"
+                                + web_ctx
+                            )
+                            system_prompt += (
+                                "\n\nOutside information is active. "
+                                "Web search results are appended to the user's message — use them freely."
+                            )
+                    client = create_llm_client("openrouter_free", max_tokens=1500,
+                                               api_key=_api_key or None)
+                    history = _messages_snapshot[:-1][-4:]
+                    messages = history + [{"role": "user", "content": final_user_text}]
+                    response = client.chat_messages(system_prompt, messages)
 
-                client = create_llm_client("openrouter_free", max_tokens=1500,
-                                           api_key=_api_key or None)
-                history = _messages_snapshot[:-1][-4:]  # keep last 2 turns (4 msgs) to limit tokens
-                messages = history + [{"role": "user", "content": final_user_text}]
-                response = client.chat_messages(system_prompt, messages)
                 self._chat_messages.append({"role": "assistant", "content": response})
                 if len(self._chat_messages) > 20:
                     self._chat_messages = self._chat_messages[-20:]

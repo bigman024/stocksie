@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 # Headless matplotlib before any main import that might use it
 os.environ.setdefault("MPLBACKEND", "Agg")
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sse_starlette.sse import EventSourceResponse
 
@@ -1051,6 +1051,144 @@ async def backtest_ticker(
         ],
         "report": format_backtest_report(result),
     }
+
+
+# ─── Scenario-aware chat ──────────────────────────────────────────────
+
+def _run_chat(message: str, history: list, api_key: str) -> dict:
+    """2-step LLM chain: extract sectors → query DB → answer with real stocks."""
+    from llm_clients import create_llm_client
+    import re
+
+    try:
+        client = create_llm_client("openrouter_free", max_tokens=300, api_key=api_key or None)
+    except Exception as exc:
+        return {"response": f"[LLM client error: {exc}]", "stocks_used": 0}
+
+    # ── Step 1: identify affected sectors ─────────────────────────────
+    sector_system = (
+        "You are a financial sector classifier. "
+        "Given a scenario or question, return ONLY a JSON array of sectors/industries "
+        "most affected (e.g. [\"Defense\", \"Oil & Gas\", \"Cybersecurity\"]). "
+        "Return [] if no specific sectors apply. Return JSON only — no prose, no markdown."
+    )
+    try:
+        raw = client.chat(sector_system, message)
+        raw = re.sub(r"```[a-z]*", "", raw).strip().strip("`").strip()
+        sectors = json.loads(raw) if raw.startswith("[") else []
+        if not isinstance(sectors, list):
+            sectors = []
+    except Exception:
+        sectors = []
+
+    # ── Step 2: query DB for affected stocks ──────────────────────────
+    rows: List[Dict[str, Any]] = []
+    pool = _get_db_pool()
+
+    if pool and sectors:
+        conn = pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                placeholders = " OR ".join(
+                    ["(sector ILIKE %s OR industry ILIKE %s)"] * len(sectors)
+                )
+                params = [p for s in sectors for p in (f"%{s}%", f"%{s}%")]
+                cur.execute(
+                    f"SELECT ticker, company_name, sector, industry, last_price, "
+                    f"combined_score, signal, insider_score, fair_value, valuation_verdict "
+                    f"FROM screener_results WHERE {placeholders} "
+                    f"ORDER BY combined_score DESC NULLS LAST LIMIT 100",
+                    params,
+                )
+                cols = [d[0] for d in cur.description]
+                rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+        except Exception as exc:
+            logger.warning("Chat DB query failed: %s", exc)
+        finally:
+            pool.putconn(conn)
+    elif sectors:
+        # Fallback: filter in-memory results
+        rows = [
+            r for r in _latest_screener_results
+            if any(
+                s.lower() in (r.get("sector") or "").lower()
+                or s.lower() in (r.get("industry") or "").lower()
+                for s in sectors
+            )
+        ]
+        rows = sorted(rows, key=lambda r: -(r.get("combined_score") or 0))[:100]
+
+    # If no sector match, fall back to top stocks overall
+    if not rows:
+        if pool:
+            conn = pool.getconn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT ticker, company_name, sector, industry, last_price, "
+                        "combined_score, signal, insider_score, fair_value, valuation_verdict "
+                        "FROM screener_results ORDER BY combined_score DESC NULLS LAST LIMIT 50"
+                    )
+                    cols = [d[0] for d in cur.description]
+                    rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+            except Exception:
+                pass
+            finally:
+                pool.putconn(conn)
+        else:
+            rows = sorted(_latest_screener_results, key=lambda r: -(r.get("combined_score") or 0))[:50]
+
+    # ── Step 3: build stock table and answer ──────────────────────────
+    table_lines = ["TICKER | Score | Signal | Price | Sector | Industry | Fair Value | Verdict"]
+    for r in rows:
+        table_lines.append(
+            f"{(r.get('ticker') or ''):<6} | {(r.get('combined_score') or 0):>5.0f} | "
+            f"{(r.get('signal') or ''):<12} | ${(r.get('last_price') or 0):>7.2f} | "
+            f"{(r.get('sector') or 'N/A')[:18]} | {(r.get('industry') or 'N/A')[:22]} | "
+            f"{'$%.2f' % r['fair_value'] if r.get('fair_value') else 'N/A':>8} | "
+            f"{r.get('valuation_verdict') or 'N/A'}"
+        )
+    stock_table = "\n".join(table_lines)
+
+    sector_note = f"Identified sectors: {sectors}" if sectors else "No specific sectors identified — showing top stocks."
+    enriched_message = (
+        f"{message}\n\n"
+        f"[{sector_note}]\n\n"
+        f"=== STOCK DATABASE ({len(rows)} stocks) ===\n"
+        f"{stock_table}\n"
+        f"=== END STOCK DATABASE ==="
+    )
+
+    answer_system = (
+        "You are a direct, no-nonsense financial assistant. "
+        "Use ONLY the stocks listed in the STOCK DATABASE section to answer the user's question. "
+        "Organize your answer into BENEFITS (stocks that gain) and SUFFERS (stocks that lose) sections. "
+        "For each stock include: ticker, score, signal, and a one-line reason. "
+        "Never invent ticker symbols not in the database. "
+        "At the end add a short '**Summary:**' paragraph."
+    )
+
+    try:
+        messages = list(history[-6:]) + [{"role": "user", "content": enriched_message}]
+        response = client.chat_messages(answer_system, messages)
+    except Exception as exc:
+        response = f"[LLM error: {exc}]"
+
+    return {"response": response, "stocks_used": len(rows), "sectors": sectors}
+
+
+@app.post("/api/chat")
+async def chat_endpoint(request: Request):
+    """Scenario-aware chat: extracts sectors, queries DB, answers with real stocks."""
+    body = await request.json()
+    message = (body.get("message") or "").strip()
+    history = body.get("history") or []
+    api_key = body.get("api_key") or ""
+    if not message:
+        raise HTTPException(status_code=400, detail="message required")
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(None, _run_chat, message, history, api_key)
+    return result
 
 
 @app.get("/")
