@@ -3151,34 +3151,55 @@ SCREENER_LOOKBACK_DAYS = 90  # Research-backed: 90-day window
 
 def _load_index_universe() -> List[str]:
     """
-    Load the default screener universe: all S&P 500 + Dow 30 + Nasdaq 100 (unique).
-    Fetches S&P 500 from Wikipedia; falls back to SP_500_TICKERS if fetch fails.
+    Curated ~150-ticker universe covering all major sectors.
+    Designed for fast scans (2-3 min) while giving broad market coverage.
     """
-    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-    sp500 = list(SP_500_TICKERS)  # fallback
-    try:
-        # Fetch HTML with requests (supports timeout); older pandas read_html() may not support timeout
-        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0 (compatible; StockPredictor/1.0)"})
-        resp.raise_for_status()
-        tables = pd.read_html(StringIO(resp.text))
-        if tables and not tables[0].empty and "Symbol" in tables[0].columns:
-            sp500 = (
-                tables[0]["Symbol"]
-                .astype(str)
-                .str.replace(".", "-", regex=False)
-                .str.strip()
-                .tolist()
-            )
-            sp500 = [t for t in sp500 if 1 <= len(t) <= 6 and t != "nan"]
-    except Exception as exc:
-        logger.warning("Could not fetch S&P 500 list from Wikipedia: %s", exc)
-    if len(sp500) < 400:
-        sp500 = list(SP_500_TICKERS)  # use embedded list if fetch returned too few
-    universe = sorted(set(sp500) | set(DOW_JONES_30) | set(NASDAQ_100))
-    logger.info(
-        "Index universe loaded: %d tickers (S&P 500 + Dow 30 + Nasdaq 100)",
-        len(universe),
-    )
+    universe = sorted(set([
+        # ── Mega-cap tech & AI ──────────────────────────────────────
+        "AAPL", "MSFT", "NVDA", "GOOGL", "GOOG", "META", "AMZN", "TSLA",
+        "AMD", "INTC", "QCOM", "AVGO", "MU", "AMAT", "ORCL", "CRM", "NOW",
+        "SNOW", "PLTR", "DDOG", "NET", "PANW", "CRWD", "ZS", "OKTA",
+        # ── Semiconductors ──────────────────────────────────────────
+        "TSM", "ASML", "LRCX", "KLAC", "TXN", "MRVL", "NXPI", "ON",
+        # ── Defense & Aerospace ─────────────────────────────────────
+        "LMT", "RTX", "NOC", "GD", "BA", "HEI", "TDG", "KTOS", "AXON",
+        "LDOS", "CACI", "AVAV", "L3H",
+        # ── Energy & Oil & Gas ──────────────────────────────────────
+        "XOM", "CVX", "COP", "EOG", "OXY", "SLB", "HAL", "MPC", "PSX",
+        "VLO", "DVN", "FANG", "BKR", "WMB", "KMI",
+        # ── Nuclear & Utilities ─────────────────────────────────────
+        "CEG", "VST", "ETR", "NEE", "DUK", "SO", "AEP", "PCG",
+        # ── Uranium ─────────────────────────────────────────────────
+        "CCJ", "UEC",
+        # ── Financials & Banks ──────────────────────────────────────
+        "JPM", "BAC", "GS", "MS", "WFC", "C", "BLK", "SCHW", "AXP",
+        "V", "MA", "PYPL", "COF",
+        # ── Healthcare & Pharma ─────────────────────────────────────
+        "JNJ", "UNH", "PFE", "ABBV", "MRK", "LLY", "TMO", "ABT",
+        "MDT", "ISRG", "CVS", "HCA", "AMGN", "GILD", "BIIB", "MRNA",
+        # ── Consumer & Retail ───────────────────────────────────────
+        "WMT", "COST", "HD", "TGT", "NKE", "SBUX", "MCD", "YUM",
+        "AMZN", "BABA", "SHOP",
+        # ── Industrials & Manufacturing ─────────────────────────────
+        "GE", "CAT", "HON", "MMM", "DE", "EMR", "ROK", "ETN", "PH",
+        # ── Transportation & Logistics ──────────────────────────────
+        "UPS", "FDX", "DAL", "UAL", "AAL", "LUV",
+        # ── Commodities & Materials ─────────────────────────────────
+        "FCX", "NEM", "GOLD", "AA", "CLF",
+        # ── Real Estate ─────────────────────────────────────────────
+        "AMT", "PLD", "EQIX", "CCI", "SPG", "O",
+        # ── Media & Telecom ─────────────────────────────────────────
+        "NFLX", "DIS", "GOOGL", "T", "VZ", "TMUS", "CMCSA",
+        # ── EV & Clean Energy ───────────────────────────────────────
+        "TSLA", "RIVN", "NIO", "ENPH", "FSLR", "PLUG",
+        # ── Crypto & Fintech ────────────────────────────────────────
+        "COIN", "MSTR", "RIOT", "MARA", "SQ", "HOOD", "SOFI",
+        # ── Biotech ─────────────────────────────────────────────────
+        "VRTX", "REGN", "CRSP", "BEAM", "RXRX",
+        # ── Space & Satellites ──────────────────────────────────────
+        "RKLB", "ASTS", "LUNR",
+    ]))
+    logger.info("Index universe loaded: %d tickers (curated fast-scan list)", len(universe))
     return universe
 
 

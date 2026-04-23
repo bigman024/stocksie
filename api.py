@@ -230,7 +230,7 @@ def _run_screener_scan(task_id: str) -> None:
     total = len(universe)
     results: List[ScreenerResult] = []
     start_time = time.time()
-    max_workers = min(8, total)
+    max_workers = min(20, total)
 
     import concurrent.futures
 
