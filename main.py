@@ -10400,84 +10400,24 @@ class StockPredictorApp(tk.Tk):
                     response += f"\n\n_(Response time: {_elapsed}s)_"
                 else:
                     import time as _time
-                    import concurrent.futures as _cf
-                    import json as _json
                     from llm_clients import create_llm_client
                     _t0 = _time.time()
-                    client = create_llm_client("openrouter_free", max_tokens=400,
+                    client = create_llm_client("openrouter_free", max_tokens=1500,
                                                api_key=_api_key or None)
-
-                    # Detect if this is a new scenario query or a follow-up
-                    _SCENARIO_KEYWORDS = {
-                        "stock", "market", "sector", "war", "crash", "oil", "rate", "inflation",
-                        "interest", "bond", "trade", "tariff", "sanction", "price", "earning",
-                        "benefit", "suffer", "rise", "fall", "impact", "affect", "recession",
-                        "find", "list", "show", "which", "what", "give", "fetch", "get",
-                        "energy", "tech", "defense", "finance", "health", "crypto", "ev",
-                    }
-                    _is_scenario = (
-                        any(w in user_text.lower().split() for w in _SCENARIO_KEYWORDS)
-                        and len(user_text.split()) > 4
-                    )
-
-                    # Step 1: ask LLM to pick relevant tickers for this scenario
-                    tickers = []
-                    if _is_scenario:
-                        ticker_prompt = (
-                            "You are a stock market expert. Given the following scenario or question, "
-                            "return ONLY a JSON array of 12 relevant US stock ticker symbols from the "
-                            "S&P 500, Nasdaq, or Dow Jones. No explanation, just the JSON array.\n\n"
-                            f"Scenario: {user_text}"
-                        )
-                        try:
-                            raw_tickers = client.chat_messages("You output only valid JSON.", [{"role": "user", "content": ticker_prompt}])
-                            start = raw_tickers.find("[")
-                            end = raw_tickers.rfind("]") + 1
-                            tickers = _json.loads(raw_tickers[start:end]) if start != -1 else []
-                            tickers = [str(t).upper().strip() for t in tickers if t][:12]
-                        except Exception:
-                            tickers = []
-
-                    # Step 2: fast parallel fetch (price + ML only, no insider/valuation)
-                    stock_rows = []
-                    if tickers:
-                        with _cf.ThreadPoolExecutor(max_workers=10) as ex:
-                            futures = {ex.submit(screen_single_stock_fast, t): t for t in tickers}
-                            for fut in _cf.as_completed(futures, timeout=90):
-                                try:
-                                    r = fut.result(timeout=60)
-                                    if r is not None:
-                                        stock_rows.append(
-                                            f"{r['ticker']} ({r['company_name']}): "
-                                            f"price=${r['current_price']:.2f}, "
-                                            f"score={r['combined_score']:.1f}, "
-                                            f"signal={r['ml_signal']}, sector={r['sector']}"
-                                        )
-                                except Exception:
-                                    pass
-
-                    # Step 3: answer with real data
-                    client2 = create_llm_client("openrouter_free", max_tokens=1500,
-                                                api_key=_api_key or None)
-                    stock_context = (
-                        "LIVE STOCK DATA (fetched right now from Yahoo Finance):\n"
-                        + "\n".join(stock_rows)
-                    ) if stock_rows else "No live stock data could be fetched for this query."
-
                     system_prompt = (
-                        "You are an expert stock market analyst. Use the live stock data provided "
-                        "to answer the user's scenario question with specific tickers, prices, and "
-                        "scores. At the end add a short '**Summary:**' (1-3 sentences).\n\n"
-                        + stock_context
+                        "You are an expert stock market analyst and financial advisor. "
+                        "Recommend specific stocks, ETFs, or sectors based on your knowledge. "
+                        "Always include ticker symbols. Be concise and actionable. "
+                        "At the end add a short '**Summary:**' (1-3 sentences)."
                     )
                     if _web_enabled_snapshot:
                         ticker_ctx = (self._ticker or "").strip().upper()
                         web_ctx = _chat_web_search(user_text, ticker_ctx)
                         if web_ctx:
-                            system_prompt += "\n\n[WEB SEARCH RESULTS]\n" + web_ctx
+                            system_prompt += "\n\n[WEB SEARCH RESULTS — use these to inform your answer]\n" + web_ctx
                     history = _messages_snapshot[:-1][-4:]
                     messages = history + [{"role": "user", "content": user_text}]
-                    response = client2.chat_messages(system_prompt, messages)
+                    response = client.chat_messages(system_prompt, messages)
                     _elapsed = round(_time.time() - _t0, 1)
                     response += f"\n\n_(Response time: {_elapsed}s)_"
 
