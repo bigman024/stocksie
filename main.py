@@ -10337,7 +10337,7 @@ class StockPredictorApp(tk.Tk):
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
-                    with _ur.urlopen(req, timeout=30) as resp:
+                    with _ur.urlopen(req, timeout=90) as resp:
                         data = _json.loads(resp.read())
                     response = data.get("response") or "[No response from API]"
                 else:
