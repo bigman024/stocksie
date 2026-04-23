@@ -1159,6 +1159,22 @@ def _run_chat(message: str, history: list, api_key: str) -> dict:
         f"=== END STOCK DATABASE ==="
     )
 
+    if not rows:
+        answer_system = (
+            "You are a direct, no-nonsense financial assistant. "
+            "The live stock database has not been populated yet — no screener scan has run. "
+            "Answer from your general financial knowledge. Be specific: name real tickers with reasons. "
+            "Note ONCE at the top that scores/signals are unavailable until a scan runs. "
+            "Organize into BENEFITS and SUFFERS sections. "
+            "At the end add a short '**Summary:**' paragraph."
+        )
+        messages = list(history[-6:]) + [{"role": "user", "content": message}]
+        try:
+            response = client.chat_messages(answer_system, messages)
+        except Exception as exc:
+            response = f"[LLM error: {exc}]"
+        return {"response": response, "stocks_used": 0, "sectors": sectors}
+
     answer_system = (
         "You are a direct, no-nonsense financial assistant. "
         "Use ONLY the stocks listed in the STOCK DATABASE section to answer the user's question. "
