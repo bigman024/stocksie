@@ -4709,6 +4709,45 @@ def fetch_news(ticker: str, company_name: str = "") -> List[dict]:
     return _get_data_fetcher().fetch_news(ticker, company_name)
 
 
+def _investor_stance_for_ticker(ticker: str, pct: float, thesis: str, strategy: str) -> tuple:
+    """
+    Derive an investor's likely stance on a stock from their portfolio weight and known thesis.
+    Returns (stance_label, color).
+    """
+    combined = (thesis + " " + strategy).lower()
+    ticker_l = ticker.lower()
+
+    # Check for explicit short/bearish signals
+    short_keywords = ["short", "bearish on", "will be disrupted", "replaced by ai", "declining"]
+    for kw in short_keywords:
+        if kw in combined and ticker_l in combined:
+            return "SHORT SELL — Bearish on this name", RED_C
+
+    # Determine holding conviction from portfolio weight
+    if pct >= 10:
+        conviction = "HIGH CONVICTION"
+        base_color = GREEN_C
+    elif pct >= 5:
+        conviction = "SIGNIFICANT"
+        base_color = GREEN_C
+    elif pct >= 1:
+        conviction = "MODERATE"
+        base_color = ACCENT
+    else:
+        conviction = "SMALL POSITION"
+        base_color = DIM
+
+    # Look for long-term signals in thesis
+    long_term_keywords = ["long-term", "long term", "hold", "multi-year", "decade", "infrastructure",
+                          "bottleneck", "agi", "superintelligence", "buildout", "years"]
+    is_long_term = any(kw in combined for kw in long_term_keywords)
+
+    if is_long_term:
+        return f"{conviction} — LONG-TERM HOLD  ({pct:.1f}% of portfolio)", base_color
+    else:
+        return f"{conviction} — HOLDS LONG  ({pct:.1f}% of portfolio)", base_color
+
+
 def _simple_sentiment(text: str) -> str:
     """Very basic keyword-based sentiment classification."""
     text_lower = text.lower()
@@ -14994,6 +15033,9 @@ class StockPredictorApp(tk.Tk):
 
         self._chat_update_context_label()
 
+        # ── Investor recommendations popup ────────────────────────────
+        self.after(800, lambda t=ticker: self._show_investor_recommendations(t))
+
         # ── Switch to Overview so user sees the stock analysis page ──
         # Don't redirect if user is actively in the Chat tab (index 5)
         if self._nb.index(self._nb.select()) not in (5, 6):
@@ -15009,6 +15051,113 @@ class StockPredictorApp(tk.Tk):
                 fg=GREEN_C)
             for b in (self._sel_dash_btn, self._sel_details_btn):
                 b.pack(side="left", padx=2)
+
+    def _show_investor_recommendations(self, ticker: str):
+        """
+        After a stock loads, check saved investors' 13F holdings for this ticker.
+        Shows a popup only if at least one saved investor holds the stock.
+        """
+        investors = investor_tracker.load_all_investors()
+        if not investors:
+            return
+
+        matches = []
+        ticker_upper = ticker.upper()
+        for inv in investors:
+            holdings = inv.get("holdings", [])
+            for h in holdings:
+                h_ticker = (h.get("ticker") or "").upper().strip()
+                h_company = (h.get("company") or "").upper()
+                # Match by ticker or by company name containing ticker
+                if h_ticker == ticker_upper or (len(ticker_upper) >= 3 and ticker_upper in h_company):
+                    matches.append({
+                        "name": inv.get("name", "Unknown"),
+                        "fund": inv.get("fund_name", ""),
+                        "pct": h.get("pct_portfolio", 0.0),
+                        "value_usd": h.get("value_usd", 0),
+                        "shares": h.get("shares", 0),
+                        "thesis": inv.get("thesis", ""),
+                        "strategy": inv.get("strategy_summary", ""),
+                    })
+                    break  # one match per investor is enough
+
+        if not matches:
+            return
+
+        win = tk.Toplevel(self)
+        win.title(f"Investor Insights — {ticker}")
+        win.configure(bg=BG)
+        win.resizable(True, True)
+        win.attributes("-topmost", True)
+        win.after(200, lambda: win.attributes("-topmost", False))
+
+        # Header
+        hdr = tk.Frame(win, bg=ACCENT, pady=8, padx=16)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text=f"  Investor Insights for {ticker}",
+                 font=("Segoe UI", 13, "bold"), bg=ACCENT, fg="#000").pack(side="left")
+        tk.Button(hdr, text="✕", font=FONT_SM, bg=ACCENT, fg="#000",
+                  relief="flat", padx=8, cursor="hand2",
+                  command=win.destroy).pack(side="right")
+
+        body = tk.Frame(win, bg=BG, padx=16, pady=12)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(body,
+                 text=f"{len(matches)} saved investor(s) hold {ticker} in their 13F portfolio:",
+                 font=FONT_SM, bg=BG, fg=DIM, anchor="w").pack(fill="x", pady=(0, 8))
+
+        for m in matches:
+            card = tk.Frame(body, bg=BG_CARD, padx=12, pady=10,
+                            highlightthickness=1, highlightbackground=BG_CARD_BORDER)
+            card.pack(fill="x", pady=4)
+
+            # Name + fund
+            name_line = m["name"]
+            if m["fund"] and m["fund"] != m["name"]:
+                name_line += f"  ({m['fund']})"
+            tk.Label(card, text=name_line, font=("Segoe UI", 11, "bold"),
+                     bg=BG_CARD, fg=ACCENT, anchor="w").pack(fill="x")
+
+            # Position size
+            val = m["value_usd"]
+            val_str = f"${val/1e9:.2f}B" if val >= 1e9 else f"${val/1e6:.1f}M" if val >= 1e6 else f"${val:,.0f}"
+            shares_str = f"{m['shares']:,}" if m["shares"] else "—"
+            pos_text = f"Position: {val_str}  ({m['pct']:.1f}% of portfolio)  |  Shares: {shares_str}"
+            tk.Label(card, text=pos_text, font=FONT_SM, bg=BG_CARD, fg=FG, anchor="w").pack(fill="x", pady=(2, 4))
+
+            # Stance — derive from pct and thesis keywords
+            stance, stance_color = _investor_stance_for_ticker(ticker, m["pct"], m["thesis"], m["strategy"])
+            tk.Label(card, text=f"Stance:  {stance}", font=("Segoe UI", 10, "bold"),
+                     bg=BG_CARD, fg=stance_color, anchor="w").pack(fill="x")
+
+            # One-line thesis excerpt if available
+            thesis = m["thesis"]
+            if thesis:
+                # Show first sentence only
+                first = thesis.split(".")[0].strip()
+                if first:
+                    tk.Label(card, text=f'"{first}."', font=FONT_XS,
+                             bg=BG_CARD, fg=DIM, anchor="w", wraplength=480,
+                             justify="left").pack(fill="x", pady=(4, 0))
+
+        # Footer buttons
+        foot = tk.Frame(win, bg=BG, padx=16, pady=8)
+        foot.pack(fill="x")
+        tk.Button(foot, text="View Investors Tab", font=FONT_SM,
+                  bg=BG_SECTION, fg=ACCENT, relief="flat", padx=10, pady=4,
+                  cursor="hand2",
+                  command=lambda: (win.destroy(), self._nb.select(6))).pack(side="left")
+        tk.Button(foot, text="Dismiss", font=FONT_SM,
+                  bg=BG_SECTION, fg=DIM, relief="flat", padx=10, pady=4,
+                  cursor="hand2", command=win.destroy).pack(side="right")
+
+        # Size and position near top-right of main window
+        win.update_idletasks()
+        w, h = 520, min(160 + len(matches) * 160, 600)
+        mx, my = self.winfo_x(), self.winfo_y()
+        mw = self.winfo_width()
+        win.geometry(f"{w}x{h}+{mx + mw - w - 20}+{my + 60}")
 
     def _on_error(self, msg):
         self._analysis_in_progress = False
