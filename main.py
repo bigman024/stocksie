@@ -11112,20 +11112,27 @@ class StockPredictorApp(tk.Tk):
         threading.Thread(target=_do_refresh, daemon=True).start()
 
     def _preload_leopold(self):
-        """Background: ensure Leopold Aschenbrenner is in the saved investors list."""
+        """Background: ensure Leopold Aschenbrenner has fresh, correct holdings data."""
         try:
             investors = investor_tracker.load_all_investors()
-            if any(inv.get("name") == investor_tracker.LEOPOLD_NAME for inv in investors):
-                # Already saved — just refresh the UI list
+            existing = next((inv for inv in investors
+                             if inv.get("name") == investor_tracker.LEOPOLD_NAME), None)
+            # Re-fetch if missing or if any ticker looks name-derived (>5 chars = bad)
+            needs_refresh = existing is None or any(
+                len(h.get("ticker", "")) > 5
+                for h in (existing.get("holdings") or [])
+            )
+            if needs_refresh:
+                profile = investor_tracker.preload_leopold()
+                if profile:
+                    self.after(0, self._inv_refresh_list)
+                    if existing is None:
+                        self.after(0, lambda: self._inv_status_var.set(
+                            "Leopold Aschenbrenner (Situational Awareness LP) loaded. "
+                            "Click his name in the saved list to view."
+                        ))
+            else:
                 self.after(0, self._inv_refresh_list)
-                return
-            profile = investor_tracker.preload_leopold()
-            if profile:
-                self.after(0, self._inv_refresh_list)
-                self.after(0, lambda: self._inv_status_var.set(
-                    "Leopold Aschenbrenner (Situational Awareness LP) loaded. "
-                    "Click his name in the saved list to view."
-                ))
         except Exception as e:
             import logging
             logging.getLogger(__name__).warning("Leopold preload error: %s", e)

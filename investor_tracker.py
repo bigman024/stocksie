@@ -630,13 +630,41 @@ Be factual. Only use publicly known information."""
 
 # ── Persistence ───────────────────────────────────────────────────────────────
 
+def _fix_stale_tickers(investors: List[Dict]) -> tuple:
+    """
+    Re-resolve tickers for any holding whose ticker looks name-derived (>5 chars).
+    Uses only the in-memory known-CUSIP map — no network calls.
+    Returns (fixed_investors, any_changed: bool).
+    """
+    changed = False
+    for inv in investors:
+        for h in inv.get("holdings", []):
+            cusip = (h.get("cusip") or "").upper()
+            ticker = h.get("ticker", "")
+            if cusip in _CUSIP_KNOWN:
+                correct = _CUSIP_KNOWN[cusip]
+                if ticker != correct:
+                    h["ticker"] = correct
+                    changed = True
+            elif cusip in _cusip_ticker_cache:
+                correct = _cusip_ticker_cache[cusip]
+                if ticker != correct:
+                    h["ticker"] = correct
+                    changed = True
+    return investors, changed
+
+
 def load_all_investors() -> List[Dict]:
-    """Load all saved investors from investors.json."""
+    """Load all saved investors from investors.json, fixing any stale tickers."""
     try:
         if os.path.exists(INVESTORS_FILE):
             with open(INVESTORS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                return data.get("investors", [])
+            investors = data.get("investors", [])
+            investors, changed = _fix_stale_tickers(investors)
+            if changed:
+                _write_investors(investors)
+            return investors
     except Exception as e:
         logger.warning("Could not load investors.json: %s", e)
     return []
