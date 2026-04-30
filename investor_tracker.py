@@ -288,6 +288,15 @@ _CUSIP_KNOWN: Dict[str, str] = {
     "74834L100": "DGX",    # Quest Diagnostics
     "174610105": "CFG",    # Citizens Financial Group
     "G96115103": "WFRD",   # Weatherford International / WhiteFiber
+    # ── Berkshire Hathaway additional holdings ─────────────────────────
+    "060505104": "BAC",     # Bank of America
+    "674599105": "OXY",     # Occidental Petroleum
+    "02005N100": "ALLY",    # Ally Financial
+    "422806208": "HEI",     # HEICO Corp
+    "531229755": "FWONK",   # Liberty Media (Formula One)
+    "16119P108": "CHTR",    # Charter Communications
+    "512816109": "LAMR",    # Lamar Advertising
+    "047726302": "BATRK",   # Atlanta Braves Holdings
     # ── Other frequently seen holdings ─────────────────────────────────
     "055622104": "BMO",    # Bank of Montreal
     "064159109": "BNS",    # Bank of Nova Scotia
@@ -699,6 +708,11 @@ def generate_strategy_profile(
     Uses LLM if available, otherwise derives from holdings data.
     """
     if llm_client is None:
+        name_lower = name.lower()
+        if "buffett" in name_lower or "berkshire" in name_lower:
+            return WARREN_BUFFETT_STRATEGY, WARREN_BUFFETT_THESIS
+        if "leopold" in name_lower or "aschenbrenner" in name_lower or "situational" in name_lower:
+            return LEOPOLD_STRATEGY, LEOPOLD_THESIS
         summary = _derive_strategy_from_holdings(name, holdings)
         return summary, ""
 
@@ -839,6 +853,30 @@ NOTABLE PUBLIC STATEMENTS
 "The bottleneck won't be the model — it'll be the electricity and the compute." Aschenbrenner's 165-page manifesto 'Situational Awareness' (2024) laid out this thesis in detail, arguing for a government-scale Apollo-program-level effort on AGI. Fund AUM grew from ~$254M (Q4 2024) to ~$5.5B (Q4 2025) as AI infrastructure stocks rallied."""
 
 LEOPOLD_THESIS = "AGI by 2027; superintelligence by 2028–2030 — therefore invest in the infrastructure bottlenecks: power generation, GPU compute, and Bitcoin miners pivoting to AI workloads."
+
+WARREN_BUFFETT_STRATEGY = """CORE THESIS
+Warren Buffett buys wonderful businesses at fair prices and holds them indefinitely. His approach centers on companies with durable competitive moats — strong brand loyalty, pricing power, and high returns on capital — that can compound earnings for decades without requiring constant reinvestment.
+
+SECTOR FOCUS
+- Consumer staples & brands: Coca-Cola, Kraft Heinz — businesses people buy habitually regardless of economic conditions.
+- Financial services: American Express, Bank of America, Wells Fargo — companies that benefit from long-term credit expansion and consumer spending.
+- Technology (selective): Apple is Berkshire's largest position, held not as a tech bet but as a consumer franchise with extraordinary brand loyalty and capital returns.
+- Energy: Chevron and Occidental Petroleum reflect a view that fossil fuel demand remains durable over Buffett's investment horizon.
+- Insurance float: Berkshire's wholly-owned insurance subsidiaries (GEICO, Gen Re) generate investable float — essentially interest-free capital that funds equity purchases.
+
+INVESTMENT STYLE
+Deep value with a quality bias. Buffett ignores short-term price movements and macro forecasts. He looks for businesses he can understand, managed by honest and capable people, available at a reasonable price. Concentration is intentional: the top 5 positions typically represent 60-70% of the public equity portfolio. Patience is structural — average holding period is measured in decades.
+
+KEY RISKS ACCEPTED
+- Concentration risk: heavy bets on a handful of names.
+- Inflation sensitivity: consumer staples margins compress when input costs rise faster than pricing.
+- Regulatory risk: large financial-sector exposure is sensitive to capital requirements and interest rate policy.
+- Technology disruption: deliberately avoids most high-growth tech, accepting the risk of underperformance in secular tech bull markets.
+
+NOTABLE PUBLIC STATEMENTS
+"It's far better to buy a wonderful company at a fair price than a fair company at a wonderful price." Buffett has stated that Berkshire's goal is to own businesses with durable economic moats and to hold them as long as the moat remains intact. He has described Apple as "probably the best business I know in the world" and treats it as a consumer products company, not a technology stock."""
+
+WARREN_BUFFETT_THESIS = "Buy wonderful businesses with durable moats at fair prices and hold indefinitely — letting compounding do the work over decades rather than trading on macro forecasts or short-term price movements."
 
 
 def preload_leopold(llm_client=None) -> Optional[InvestorProfile]:
