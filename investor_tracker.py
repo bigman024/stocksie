@@ -29,13 +29,70 @@ EDGAR_COMPANY_SEARCH = (
     "https://efts.sec.gov/LATEST/search-index?q={query}&forms=13F-HR"
     "&dateRange=custom&startdt=2020-01-01"
 )
+EDGAR_COMPANY_BROWSE = (
+    "https://www.sec.gov/cgi-bin/browse-edgar?company={query}&CIK=&type=13F-HR"
+    "&dateb=&owner=include&count=10&search_text=&action=getcompany&output=atom"
+)
 EDGAR_SUBMISSIONS = "https://data.sec.gov/submissions/CIK{cik}.json"
 EDGAR_ARCHIVES = "https://www.sec.gov/Archives/edgar/data/{cik}/{accession}/"
 EDGAR_COMPANY_TICKERS = "https://www.sec.gov/files/company_tickers.json"
+OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
 
 SEC_HEADERS = {
-    "User-Agent": "stock-predictor-app contact@example.com",
+    "User-Agent": "stock-predictor-app alexpriedkalns@gmail.com",
     "Accept-Encoding": "gzip, deflate",
+}
+
+# ── Well-known investor → fund name aliases ───────────────────────────────────
+# Maps common names people type to the legal entity name filed with SEC.
+INVESTOR_ALIASES: Dict[str, str] = {
+    "warren buffett": "Berkshire Hathaway",
+    "buffett": "Berkshire Hathaway",
+    "berkshire": "Berkshire Hathaway",
+    "bill ackman": "Pershing Square",
+    "ackman": "Pershing Square",
+    "david tepper": "Appaloosa",
+    "tepper": "Appaloosa",
+    "ray dalio": "Bridgewater",
+    "dalio": "Bridgewater",
+    "george soros": "Soros Fund Management",
+    "soros": "Soros Fund Management",
+    "ken griffin": "Citadel",
+    "griffin": "Citadel",
+    "steve cohen": "Point72",
+    "cohen": "Point72",
+    "carl icahn": "Icahn Capital",
+    "icahn": "Icahn Capital",
+    "stanley druckenmiller": "Duquesne",
+    "druckenmiller": "Duquesne",
+    "cathie wood": "ARK Investment",
+    "cathie": "ARK Investment",
+    "ark": "ARK Investment",
+    "michael burry": "Scion Asset",
+    "burry": "Scion Asset",
+    "bill gates": "Cascade Investment",
+    "david einhorn": "Greenlight Capital",
+    "einhorn": "Greenlight Capital",
+    "chase coleman": "Tiger Global",
+    "tiger global": "Tiger Global",
+    "dan loeb": "Third Point",
+    "loeb": "Third Point",
+    "paul singer": "Elliott",
+    "nelson peltz": "Trian",
+    "peltz": "Trian",
+    "jeff yass": "Susquehanna",
+    "yass": "Susquehanna",
+    "jim simons": "Renaissance Technologies",
+    "simons": "Renaissance",
+    "renaissance": "Renaissance Technologies",
+    "leon cooperman": "Omega Advisors",
+    "cooperman": "Omega",
+    "seth klarman": "Baupost",
+    "klarman": "Baupost",
+    "howard marks": "Oaktree",
+    "marks": "Oaktree",
+    "leopold aschenbrenner": "Situational Awareness",
+    "aschenbrenner": "Situational Awareness",
 }
 
 # Hardcoded CIK for Situational Awareness LP (Leopold Aschenbrenner's fund)
@@ -110,65 +167,203 @@ def _load_cusip_map() -> Dict[str, str]:
     return _cusip_to_ticker
 
 
+# In-process CUSIP → ticker cache (persists for the lifetime of the process)
+_cusip_ticker_cache: Dict[str, str] = {}
+
+# Hardcoded mappings for very common stocks to avoid API calls
+_CUSIP_KNOWN: Dict[str, str] = {
+    # ── Situational Awareness LP (Leopold Aschenbrenner) holdings ──────
+    "093712107": "BE",     # Bloom Energy
+    "21873S108": "CRWV",   # CoreWeave
+    "458140100": "INTC",   # Intel
+    "55024U109": "LUMN",   # Lumentum Holdings
+    "21874A106": "CORZ",   # Core Scientific
+    "038169207": "APLD",   # Applied Digital
+    "80004C200": "SNDK",   # SanDisk
+    "17253J106": "CIFR",   # Cipher Mining
+    "09173B107": "BITF",   # Bitfarms
+    "09162X106": "BITF",   # Bitfarms alt
+    "G11448100": "BTDR",   # Bitdeer Technologies
+    "767292107": "RIOT",   # Riot Platforms
+    "44791T100": "HUT",    # Hut 8
+    "17467X109": "CLSK",   # CleanSpark
+    "92840M102": "VST",    # Vistra Energy
+    "210518109": "CEG",    # Constellation Energy
+    "09075V102": "BE",     # Bloom Energy (alt CUSIP)
+    "21871X109": "CRWV",   # CoreWeave (alt CUSIP)
+    "21935N107": "CORZ",   # Core Scientific (alt CUSIP)
+    "549271104": "LUMN",   # Lumentum (alt CUSIP)
+    # ── Mega-cap / frequently traded ───────────────────────────────────
+    "67106M107": "NVDA",   # NVIDIA
+    "02079K107": "GOOG",   # Alphabet C
+    "02079K305": "GOOGL",  # Alphabet A
+    "38259P706": "GOOG",   # Alphabet C (alt CUSIP)
+    "38259P508": "GOOGL",  # Alphabet A (alt CUSIP)
+    "594918104": "MSFT",   # Microsoft
+    "037833100": "AAPL",   # Apple
+    "023135106": "AMZN",   # Amazon
+    "30303M102": "META",   # Meta
+    "88160R101": "TSLA",   # Tesla
+    "46625H100": "JPM",    # JPMorgan
+    "172967424": "BRK-B",  # Berkshire B
+    "172967101": "BRK-A",  # Berkshire A
+    "084670702": "BRK-B",  # Berkshire B (alt CUSIP in some filings)
+    "084670108": "BRK-A",  # Berkshire A (alt CUSIP)
+    "931142103": "WMT",    # Walmart
+    "38141G104": "GS",     # Goldman Sachs
+    "025816109": "AXP",    # American Express
+    "191216100": "KO",     # Coca-Cola
+    "718172109": "PFE",    # Pfizer
+    "742718109": "PG",     # Procter & Gamble
+    "097023105": "BA",     # Boeing
+    "035240100": "ANET",   # Arista Networks
+    "20825C104": "COST",   # Costco
+    "345370860": "F",      # Ford
+    "369604103": "GE",     # GE Aerospace
+    "531229409": "LLY",    # Eli Lilly
+    "58933Y105": "MRK",    # Merck
+    "437076102": "HD",     # Home Depot
+    "654106103": "NKE",    # Nike
+    "11135F101": "AVGO",   # Broadcom
+    "22788C105": "CRWD",   # CrowdStrike
+    "88339J105": "TMUS",   # T-Mobile
+    "11284V105": "BABA",   # Alibaba
+    "857477103": "STLA",   # Stellantis
+    "68389X105": "ORCL",   # Oracle
+    "46090E103": "IBM",    # IBM
+    "00724F101": "ADBE",   # Adobe
+    "14040H105": "CAT",    # Caterpillar
+    "166764100": "CVX",    # Chevron
+    "25243Q205": "DIS",    # Disney
+    "29250N105": "EMR",    # Emerson Electric
+    "78409V104": "S",      # SentinelOne
+    "46625H100": "JPM",    # JPMorgan
+    "38141G104": "GS",     # Goldman Sachs
+    "17275R102": "CSCO",   # Cisco
+    "44919PAB5": "HUM",    # Humana (note: bond CUSIP, may not resolve)
+    "111320106": "MO",     # Altria
+    "46980L405": "JNJ",    # J&J
+    "110122108": "BMY",    # Bristol-Myers
+}
+
+
+def resolve_cusips_via_openfigi(cusips: List[str]) -> Dict[str, str]:
+    """
+    Batch-resolve a list of CUSIPs to tickers using the free OpenFIGI API.
+    Returns {cusip: ticker} for successful lookups.
+    """
+    result: Dict[str, str] = {}
+    # Deduplicate and filter to unknown CUSIPs only
+    seen: set = set()
+    to_fetch = []
+    for c in cusips:
+        if c in seen or c in _cusip_ticker_cache or c in _CUSIP_KNOWN:
+            continue
+        # Basic validity: CUSIPs are 9 chars alphanumeric
+        if len(c) == 9 and c.replace("/", "").isalnum():
+            seen.add(c)
+            to_fetch.append(c)
+    if not to_fetch:
+        return result
+
+    # OpenFIGI allows 100 items per request (free tier)
+    try:
+        payload = [{"idType": "ID_CUSIP", "idValue": c} for c in to_fetch[:100]]
+        resp = requests.post(
+            OPENFIGI_URL,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            for cusip, item in zip(to_fetch, data):
+                figi_list = item.get("data", [])
+                for figi in figi_list:
+                    # Prefer exchange-traded equities with a ticker
+                    ticker = figi.get("ticker", "")
+                    market = figi.get("marketSector", "")
+                    if ticker and market == "Equity":
+                        _cusip_ticker_cache[cusip] = ticker
+                        result[cusip] = ticker
+                        break
+        else:
+            logger.debug("OpenFIGI returned %s", resp.status_code)
+    except Exception as e:
+        logger.debug("OpenFIGI lookup failed: %s", e)
+
+    return result
+
+
 def _cusip_to_ticker_symbol(cusip: str, issuer_name: str) -> str:
     """
-    Best-effort CUSIP → ticker. EDGAR 13F doesn't include tickers natively.
-    We derive the ticker from the issuer name as a fallback.
+    CUSIP → ticker using hardcoded map, process cache, then issuer name derivation.
+    Call resolve_cusips_via_openfigi() before this for best results.
     """
-    # Common known mappings for frequently held stocks
-    _known: Dict[str, str] = {
-        "21935N107": "CORZ",   # Core Scientific
-        "09075V102": "BE",     # Bloom Energy
-        "21871X109": "CRWV",   # CoreWeave
-        "549271104": "LUMN",   # Lumentum
-        "458140100": "INTC",   # Intel
-        "11135F101": "AVGO",   # Broadcom
-        "92840M102": "VST",    # Vistra Energy
-        "210518109": "CEG",    # Constellation Energy
-        "767292107": "RIOT",   # Riot Platforms
-        "44791T100": "HUT",    # Hut 8
-        "17467X109": "CLSK",   # CleanSpark
-        "09162X106": "BITF",   # Bitfarms
-        "125269100": "CDNS",   # Cadence Design
-        "67106M107": "NVDA",   # NVIDIA
-        "02079K107": "GOOG",   # Alphabet
-        "594918104": "MSFT",   # Microsoft
-        "037833100": "AAPL",   # Apple
-    }
-    if cusip in _known:
-        return _known[cusip]
-    # Derive from issuer name — strip common words and abbreviate
+    if cusip in _CUSIP_KNOWN:
+        return _CUSIP_KNOWN[cusip]
+    if cusip in _cusip_ticker_cache:
+        return _cusip_ticker_cache[cusip]
+    # Last resort: derive a rough ticker from the issuer name
     name = issuer_name.upper()
-    for remove in [" INC", " CORP", " LTD", " CO ", " PLC", " LLC", " LP", ".", ","]:
-        name = name.replace(remove, "")
-    # Return first ~5 chars as a rough approximation
-    return name.strip().split()[0][:5] if name.strip() else cusip[:6]
+    for remove in [" INC", " CORP", " LTD", " CO ", " PLC", " LLC", " LP",
+                   " NEW", " COM", " ORD", ".", ",", "&"]:
+        name = name.replace(remove, " ")
+    words = name.strip().split()
+    return words[0][:5] if words else cusip[:6]
 
 
 # ── SEC EDGAR Fetching ────────────────────────────────────────────────────────
 
+def _resolve_search_name(name: str) -> str:
+    """Map a human name to the fund's legal entity name using the alias table."""
+    return INVESTOR_ALIASES.get(name.lower().strip(), name)
+
+
+def _cik_from_browse(query: str) -> Optional[str]:
+    """Search EDGAR company browse (returns CIK directly) for a fund name."""
+    try:
+        url = EDGAR_COMPANY_BROWSE.format(query=quote_plus(query))
+        resp = requests.get(url, headers=SEC_HEADERS, timeout=15)
+        resp.raise_for_status()
+        # Atom XML: extract CIK from <company-info><cik> or href containing CIK=
+        cik_match = re.search(r'CIK=0*(\d+)', resp.text)
+        if cik_match:
+            return cik_match.group(1).zfill(10)
+    except Exception as e:
+        logger.warning("EDGAR browse failed for '%s': %s", query, e)
+    return None
+
+
 def search_sec_for_fund(name: str) -> Optional[str]:
     """
     Search EDGAR for a fund/investor by name and return their CIK, or None if not found.
+    Applies alias resolution so common names like 'Warren Buffett' map to 'Berkshire Hathaway'.
     """
-    try:
-        url = EDGAR_COMPANY_SEARCH.format(query=quote_plus(f'"{name}"'))
-        resp = requests.get(url, headers=SEC_HEADERS, timeout=15)
-        resp.raise_for_status()
-        hits = resp.json().get("hits", {}).get("hits", [])
-        for hit in hits:
-            src = hit.get("_source", {})
-            entity = src.get("entity_name", "")
-            cik = src.get("file_num", "")
-            # Try to extract CIK from _id or entity fields
-            doc_id = hit.get("_id", "")
-            # _id format: "0001234567-24-000001"
-            if doc_id:
-                cik_from_id = doc_id.split("-")[0].lstrip("0")
-                if cik_from_id:
-                    return cik_from_id.zfill(10)
-    except Exception as e:
-        logger.warning("EDGAR fund search failed for '%s': %s", name, e)
+    resolved = _resolve_search_name(name)
+
+    # Try exact full-text search first
+    for search_term in ([resolved] if resolved == name else [resolved, name]):
+        try:
+            url = EDGAR_COMPANY_SEARCH.format(query=quote_plus(f'"{search_term}"'))
+            resp = requests.get(url, headers=SEC_HEADERS, timeout=15)
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            for hit in hits:
+                doc_id = hit.get("_id", "")
+                if doc_id:
+                    cik_part = doc_id.split("-")[0].lstrip("0")
+                    if cik_part:
+                        return cik_part.zfill(10)
+        except Exception as e:
+            logger.warning("EDGAR full-text search failed for '%s': %s", search_term, e)
+
+    # Fallback: EDGAR company browse (searches by company name prefix)
+    for search_term in ([resolved] if resolved == name else [resolved, name]):
+        cik = _cik_from_browse(search_term)
+        if cik:
+            return cik
+
     return None
 
 
@@ -270,9 +465,8 @@ def _parse_13f_xml(xml_text: str) -> List[Dict]:
             except Exception:
                 shares = 0
 
-            ticker = _cusip_to_ticker_symbol(cusip, issuer)
             holdings.append({
-                "ticker": ticker,
+                "ticker": "",        # filled in after OpenFIGI batch
                 "company": issuer,
                 "cusip": cusip,
                 "value_usd": value,
@@ -281,6 +475,16 @@ def _parse_13f_xml(xml_text: str) -> List[Dict]:
             })
     except Exception as e:
         logger.warning("13F XML parse error: %s", e)
+
+    # Normalize CUSIPs to uppercase
+    for h in holdings:
+        h["cusip"] = h["cusip"].upper()
+
+    # Batch-resolve CUSIPs → tickers via OpenFIGI, then fall back to name derivation
+    all_cusips = [h["cusip"] for h in holdings]
+    resolve_cusips_via_openfigi(all_cusips)
+    for h in holdings:
+        h["ticker"] = _cusip_to_ticker_symbol(h["cusip"], h["company"])
 
     if not holdings:
         return holdings
@@ -498,32 +702,50 @@ def lookup_investor(name: str, llm_client=None) -> tuple:
     """
     Look up an investor by name: search EDGAR for CIK, fetch latest 13F, generate profile.
     Returns (InvestorProfile | None, error_message: str).
+    Applies alias resolution so 'Warren Buffett' finds Berkshire Hathaway's filings.
     """
-    # Check if already saved
+    # Check if already saved (match on typed name or resolved fund name)
+    resolved_fund = _resolve_search_name(name)
     for inv in load_all_investors():
         if inv.get("name", "").lower() == name.lower():
             return InvestorProfile.from_dict(inv), ""
 
-    # Search EDGAR
+    # Search EDGAR with alias resolution
     cik = search_sec_for_fund(name)
     if not cik:
+        alias_hint = ""
+        if resolved_fund.lower() != name.lower():
+            alias_hint = f" (searched as '{resolved_fund}')"
         return None, (
-            f"No SEC 13F filings found for '{name}'.\n\n"
+            f"No SEC 13F filings found for '{name}'{alias_hint}.\n\n"
             "This investor either does not manage over $100M in US equities "
             "(the 13F reporting threshold), files under a different entity name, "
             "or is not a registered institutional investment manager.\n\n"
-            "Only institutional managers with >$100M AUM are required to file 13F reports."
+            "Only institutional managers with >$100M AUM are required to file 13F reports.\n\n"
+            "Tip: Try searching by the fund name directly (e.g. 'Berkshire Hathaway' instead of 'Warren Buffett')."
         )
+
+    # Get fund name from EDGAR submissions
+    fund_name = resolved_fund if resolved_fund != name else name
+    try:
+        cik_padded = str(cik).lstrip("0").zfill(10)
+        sub_resp = requests.get(EDGAR_SUBMISSIONS.format(cik=cik_padded), headers=SEC_HEADERS, timeout=10)
+        if sub_resp.status_code == 200:
+            edgar_name = sub_resp.json().get("name", "")
+            if edgar_name:
+                fund_name = edgar_name
+    except Exception:
+        pass
 
     holdings, period = fetch_13f_holdings(cik)
     if not holdings:
-        return None, f"Found SEC filer (CIK: {cik}) but could not retrieve 13F holdings data."
+        return None, f"Found SEC filer '{fund_name}' (CIK: {cik}) but could not retrieve 13F holdings data."
 
-    strategy, thesis = generate_strategy_profile(name, name, holdings, llm_client)
+    strategy, thesis = generate_strategy_profile(name, fund_name, holdings, llm_client)
 
     profile = InvestorProfile(
         name=name,
-        fund_name=name,
+        fund_name=fund_name,
         cik=cik,
         holdings=holdings,
         strategy_summary=strategy,

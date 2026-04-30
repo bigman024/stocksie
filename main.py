@@ -10873,33 +10873,39 @@ class StockPredictorApp(tk.Tk):
 
     def _inv_fetch_prices(self, ticker_iids: list):
         """Background: fetch current price and % changes for each holding row."""
-        import yfinance as _yf
         for iid, ticker in ticker_iids:
             try:
-                info = _yf.Ticker(ticker).fast_info
-                price = getattr(info, "last_price", None) or getattr(info, "regularMarketPrice", None)
-                prev_close = getattr(info, "previous_close", None) or getattr(info, "regularMarketPreviousClose", None)
-                # 1-week: fetch 5d history
-                hist = _yf.Ticker(ticker).history(period="5d", auto_adjust=True)
-                week_chg = None
-                if hist is not None and len(hist) >= 2:
-                    week_open = float(hist["Close"].iloc[0])
-                    week_now = float(hist["Close"].iloc[-1])
-                    week_chg = (week_now - week_open) / week_open * 100 if week_open else None
+                t = yf.Ticker(ticker)
+                # Use 5d history as single source of truth — gives price, prev_close, and 1W
+                hist = t.history(period="5d", auto_adjust=True)
+                if hist is None or hist.empty:
+                    raise ValueError("no data")
 
-                price_str = f"${price:,.2f}" if price else "—"
-                if price and prev_close:
+                price = float(hist["Close"].iloc[-1])
+                # Day change: last close vs previous close
+                if len(hist) >= 2:
+                    prev_close = float(hist["Close"].iloc[-2])
                     day_pct = (price - prev_close) / prev_close * 100
                     day_str = f"{day_pct:+.2f}%"
                     day_tag = "up" if day_pct >= 0 else "down"
                 else:
-                    day_str, day_tag = "—", ""
-                if week_chg is not None:
-                    wk_str = f"{week_chg:+.2f}%"
-                    wk_tag = "up" if week_chg >= 0 else "down"
-                else:
-                    wk_str, wk_tag = "—", ""
+                    # Try fast_info for prev close
+                    fi = t.fast_info
+                    prev_close = getattr(fi, "previous_close", None)
+                    if prev_close:
+                        day_pct = (price - prev_close) / prev_close * 100
+                        day_str = f"{day_pct:+.2f}%"
+                        day_tag = "up" if day_pct >= 0 else "down"
+                    else:
+                        day_str, day_tag = "—", ""
 
+                # 1-week: first close in the 5d window vs last
+                week_open = float(hist["Close"].iloc[0])
+                week_chg = (price - week_open) / week_open * 100 if week_open else None
+                wk_str = f"{week_chg:+.2f}%" if week_chg is not None else "—"
+                wk_tag = ("up" if week_chg >= 0 else "down") if week_chg is not None else ""
+
+                price_str = f"${price:,.2f}"
                 tag = day_tag or wk_tag or ""
 
                 def _update(i=iid, ps=price_str, ds=day_str, ws=wk_str, tg=tag):
