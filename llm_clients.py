@@ -82,7 +82,10 @@ class OpenAIClient(BaseLLMClient):
             ],
             **{k: v for k, v in self.kwargs.items() if k in ("temperature", "max_tokens")},
         )
-        return self._normalize(response.choices[0].message.content or "")
+        choices = response.choices
+        if not choices:
+            return "I wasn't able to generate a response. Please try again."
+        return self._normalize(choices[0].message.content or "")
 
 
 # ─── Anthropic ────────────────────────────────────────────────────────────
@@ -177,7 +180,11 @@ class OpenRouterClient(BaseLLMClient):
                     ],
                     **extra,
                 )
-                return self._normalize(response.choices[0].message.content or "")
+                choices = response.choices
+                if not choices:
+                    logger.warning("Model %s returned no choices, trying next fallback…", model)
+                    continue
+                return self._normalize(choices[0].message.content or "")
             except Exception as exc:
                 last_exc = exc
                 if "429" in str(exc) or "rate" in str(exc).lower():
