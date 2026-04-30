@@ -178,21 +178,35 @@ _CUSIP_KNOWN: Dict[str, str] = {
     "458140100": "INTC",   # Intel
     "55024U109": "LUMN",   # Lumentum Holdings
     "21874A106": "CORZ",   # Core Scientific
-    "038169207": "APLD",   # Applied Digital
-    "80004C200": "SNDK",   # SanDisk
+    "038169207": "APLD",   # Applied Digital Corp
+    "80004C200": "SNDK",   # SanDisk Corp
     "17253J106": "CIFR",   # Cipher Mining
     "09173B107": "BITF",   # Bitfarms
     "09162X106": "BITF",   # Bitfarms alt
     "G11448100": "BTDR",   # Bitdeer Technologies
-    "767292107": "RIOT",   # Riot Platforms
-    "44791T100": "HUT",    # Hut 8
-    "17467X109": "CLSK",   # CleanSpark
+    "767292105": "RIOT",   # Riot Platforms (actual CUSIP in Leopold's filing)
+    "767292107": "RIOT",   # Riot Platforms alt
+    "44812J104": "HUT",    # Hut 8 Corp (actual CUSIP in Leopold's filing)
+    "44791T100": "HUT",    # Hut 8 alt
+    "18452B209": "CLSK",   # CleanSpark (actual CUSIP in Leopold's filing)
+    "17467X109": "CLSK",   # CleanSpark alt
     "92840M102": "VST",    # Vistra Energy
     "210518109": "CEG",    # Constellation Energy
     "09075V102": "BE",     # Bloom Energy (alt CUSIP)
     "21871X109": "CRWV",   # CoreWeave (alt CUSIP)
     "21935N107": "CORZ",   # Core Scientific (alt CUSIP)
     "549271104": "LUMN",   # Lumentum (alt CUSIP)
+    "26884L109": "EQT",    # EQT Corp
+    "19247G107": "COHR",   # Coherent Corp
+    "83418M103": "SEI",    # Solaris Energy Infrastructure
+    "49427F108": "KRC",    # Kilroy Realty Corp
+    "53115L104": "LBRT",   # Liberty Energy
+    "456788108": "INFY",   # Infosys Ltd
+    "74347M108": "PUMP",   # ProPetro Holding
+    "05614L209": "BW",     # Babcock & Wilcox
+    "Q4982L109": "IREN",   # IREN Limited (already correct)
+    "73933G202": "PSIX",   # Power Solutions Intl
+    "M87915274": "TSEM",   # Tower Semiconductor (Israeli CUSIP)
     # ── Mega-cap / frequently traded ───────────────────────────────────
     "67106M107": "NVDA",   # NVIDIA
     "02079K107": "GOOG",   # Alphabet C
@@ -476,25 +490,36 @@ def _parse_13f_xml(xml_text: str) -> List[Dict]:
     except Exception as e:
         logger.warning("13F XML parse error: %s", e)
 
+    if not holdings:
+        return holdings
+
     # Normalize CUSIPs to uppercase
     for h in holdings:
         h["cusip"] = h["cusip"].upper()
+
+    # Consolidate duplicate CUSIPs (same security reported across multiple accounts/discretion types)
+    merged: Dict[str, Dict] = {}
+    for h in holdings:
+        key = h["cusip"]
+        if key in merged:
+            merged[key]["value_usd"] += h["value_usd"]
+            merged[key]["shares"] += h["shares"]
+        else:
+            merged[key] = dict(h)
+    holdings = list(merged.values())
+
+    # 13F standard = thousands, but some filers report in whole dollars.
+    # Heuristic: if total > 500M (raw), assume whole dollars; otherwise multiply by 1000.
+    total = sum(h["value_usd"] for h in holdings)
+    if total < 500_000_000:
+        for h in holdings:
+            h["value_usd"] = h["value_usd"] * 1000
 
     # Batch-resolve CUSIPs → tickers via OpenFIGI, then fall back to name derivation
     all_cusips = [h["cusip"] for h in holdings]
     resolve_cusips_via_openfigi(all_cusips)
     for h in holdings:
         h["ticker"] = _cusip_to_ticker_symbol(h["cusip"], h["company"])
-
-    if not holdings:
-        return holdings
-
-    total = sum(h["value_usd"] for h in holdings)
-    # 13F standard = thousands, but some filers report in whole dollars.
-    # Heuristic: if total > 500M (raw), assume whole dollars; otherwise multiply by 1000.
-    if total < 500_000_000:
-        for h in holdings:
-            h["value_usd"] = h["value_usd"] * 1000
 
     total = sum(h["value_usd"] for h in holdings)
     if total > 0:
