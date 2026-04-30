@@ -10730,7 +10730,7 @@ class StockPredictorApp(tk.Tk):
         tk.Label(hdr_row, textvariable=self._inv_period_var, font=FONT_SM,
                  bg=BG_CARD, fg=DIM, anchor="e", padx=8).pack(side="right", pady=(8, 2))
 
-        cols = ("ticker", "company", "shares", "value", "pct")
+        cols = ("ticker", "company", "shares", "value", "pct", "price", "day_chg", "week_chg")
         self._inv_holdings_tree = ttk.Treeview(
             right, columns=cols, show="headings", height=14,
             style="Investor.Treeview",
@@ -10739,17 +10739,26 @@ class StockPredictorApp(tk.Tk):
         style.configure("Investor.Treeview", background=BG_SECTION, foreground=FG,
                          fieldbackground=BG_SECTION, rowheight=22)
         style.configure("Investor.Treeview.Heading", background=BG_CARD, foreground=DIM, font=FONT_SM)
+        self._inv_holdings_tree.tag_configure("up", foreground=GREEN_C)
+        self._inv_holdings_tree.tag_configure("down", foreground=RED_C)
+        self._inv_holdings_tree.tag_configure("loading", foreground=DIM)
 
         self._inv_holdings_tree.heading("ticker", text="Ticker")
         self._inv_holdings_tree.heading("company", text="Company")
         self._inv_holdings_tree.heading("shares", text="Shares")
-        self._inv_holdings_tree.heading("value", text="Value (USD)")
-        self._inv_holdings_tree.heading("pct", text="% Portfolio")
-        self._inv_holdings_tree.column("ticker", width=70, anchor="w")
-        self._inv_holdings_tree.column("company", width=200, anchor="w")
-        self._inv_holdings_tree.column("shares", width=110, anchor="e")
-        self._inv_holdings_tree.column("value", width=130, anchor="e")
-        self._inv_holdings_tree.column("pct", width=90, anchor="e")
+        self._inv_holdings_tree.heading("value", text="13F Value")
+        self._inv_holdings_tree.heading("pct", text="% Port.")
+        self._inv_holdings_tree.heading("price", text="Price")
+        self._inv_holdings_tree.heading("day_chg", text="Day %")
+        self._inv_holdings_tree.heading("week_chg", text="1W %")
+        self._inv_holdings_tree.column("ticker", width=65, anchor="w")
+        self._inv_holdings_tree.column("company", width=170, anchor="w")
+        self._inv_holdings_tree.column("shares", width=95, anchor="e")
+        self._inv_holdings_tree.column("value", width=110, anchor="e")
+        self._inv_holdings_tree.column("pct", width=65, anchor="e")
+        self._inv_holdings_tree.column("price", width=75, anchor="e")
+        self._inv_holdings_tree.column("day_chg", width=70, anchor="e")
+        self._inv_holdings_tree.column("week_chg", width=70, anchor="e")
 
         tree_scroll = ttk.Scrollbar(right, orient="vertical", command=self._inv_holdings_tree.yview)
         self._inv_holdings_tree.configure(yscrollcommand=tree_scroll.set)
@@ -10770,6 +10779,9 @@ class StockPredictorApp(tk.Tk):
         tk.Button(strat_hdr, text="Refresh Strategy", font=FONT_XS,
                   bg=BG_SECTION, fg=DIM, relief="flat", padx=8, pady=2, cursor="hand2",
                   command=self._investor_refresh_strategy).pack(side="right", padx=(4, 0), pady=(6, 2))
+        tk.Button(strat_hdr, text="⛶ Fullscreen", font=FONT_XS,
+                  bg=BG_SECTION, fg=ACCENT, relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=self._investor_strategy_fullscreen).pack(side="right", padx=4, pady=(6, 2))
 
         self._inv_strategy_text = tk.Text(
             strat_frame, font=FONT_SM, bg=BG_SECTION, fg=FG,
@@ -10794,20 +10806,80 @@ class StockPredictorApp(tk.Tk):
             self._inv_list_box.insert("end", inv.get("name", "Unknown"))
 
     def _inv_populate_holdings(self, holdings: list):
-        """Fill the holdings treeview from a list of holding dicts."""
+        """Fill the holdings treeview; inserts static data then fetches live prices in background."""
         for row in self._inv_holdings_tree.get_children():
             self._inv_holdings_tree.delete(row)
+        tickers = []
         for h in holdings:
             shares = h.get("shares", 0)
             val = h.get("value_usd", 0)
             pct = h.get("pct_portfolio", 0.0)
+            ticker = h.get("ticker", "")
             shares_str = f"{shares:,}" if shares else "—"
             val_str = f"${val:,.0f}" if val else "—"
             pct_str = f"{pct:.2f}%"
-            self._inv_holdings_tree.insert(
+            iid = self._inv_holdings_tree.insert(
                 "", "end",
-                values=(h.get("ticker", ""), h.get("company", ""), shares_str, val_str, pct_str),
+                values=(ticker, h.get("company", ""), shares_str, val_str, pct_str, "…", "…", "…"),
+                tags=("loading",),
             )
+            if ticker and ticker not in ("—", ""):
+                tickers.append((iid, ticker))
+        if tickers:
+            threading.Thread(
+                target=self._inv_fetch_prices,
+                args=(tickers,),
+                daemon=True,
+            ).start()
+
+    def _inv_fetch_prices(self, ticker_iids: list):
+        """Background: fetch current price and % changes for each holding row."""
+        import yfinance as _yf
+        for iid, ticker in ticker_iids:
+            try:
+                info = _yf.Ticker(ticker).fast_info
+                price = getattr(info, "last_price", None) or getattr(info, "regularMarketPrice", None)
+                prev_close = getattr(info, "previous_close", None) or getattr(info, "regularMarketPreviousClose", None)
+                # 1-week: fetch 5d history
+                hist = _yf.Ticker(ticker).history(period="5d", auto_adjust=True)
+                week_chg = None
+                if hist is not None and len(hist) >= 2:
+                    week_open = float(hist["Close"].iloc[0])
+                    week_now = float(hist["Close"].iloc[-1])
+                    week_chg = (week_now - week_open) / week_open * 100 if week_open else None
+
+                price_str = f"${price:,.2f}" if price else "—"
+                if price and prev_close:
+                    day_pct = (price - prev_close) / prev_close * 100
+                    day_str = f"{day_pct:+.2f}%"
+                    day_tag = "up" if day_pct >= 0 else "down"
+                else:
+                    day_str, day_tag = "—", ""
+                if week_chg is not None:
+                    wk_str = f"{week_chg:+.2f}%"
+                    wk_tag = "up" if week_chg >= 0 else "down"
+                else:
+                    wk_str, wk_tag = "—", ""
+
+                tag = day_tag or wk_tag or ""
+
+                def _update(i=iid, ps=price_str, ds=day_str, ws=wk_str, tg=tag):
+                    try:
+                        vals = list(self._inv_holdings_tree.item(i, "values"))
+                        vals[5], vals[6], vals[7] = ps, ds, ws
+                        self._inv_holdings_tree.item(i, values=vals, tags=(tg,) if tg else ())
+                    except Exception:
+                        pass
+                self.after(0, _update)
+            except Exception:
+                def _clear(i=iid):
+                    try:
+                        vals = list(self._inv_holdings_tree.item(i, "values"))
+                        vals[5], vals[6], vals[7] = "—", "—", "—"
+                        self._inv_holdings_tree.item(i, values=vals, tags=())
+                    except Exception:
+                        pass
+                self.after(0, _clear)
 
     def _inv_set_strategy(self, text: str):
         """Set the strategy text panel content."""
@@ -10815,6 +10887,38 @@ class StockPredictorApp(tk.Tk):
         self._inv_strategy_text.delete("1.0", "end")
         self._inv_strategy_text.insert("end", text)
         self._inv_strategy_text.config(state="disabled")
+
+    def _investor_strategy_fullscreen(self):
+        """Open the strategy text in a resizable fullscreen popup window."""
+        content = self._inv_strategy_text.get("1.0", "end").strip()
+        if not content:
+            return
+        name = self._inv_current_profile.name if self._inv_current_profile else "Investor"
+        win = tk.Toplevel(self)
+        win.title(f"Investment Style & Strategy — {name}")
+        win.configure(bg=BG)
+        win.geometry("860x640")
+        win.resizable(True, True)
+
+        hdr = tk.Frame(win, bg=BG_CARD, pady=6, padx=12)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text=f"{name} — Investment Style & Strategy",
+                 font=FONT_H3, bg=BG_CARD, fg=ACCENT).pack(side="left")
+        tk.Button(hdr, text="✕ Close", font=FONT_SM,
+                  bg=BG_SECTION, fg=DIM, relief="flat", padx=8, pady=2,
+                  cursor="hand2", command=win.destroy).pack(side="right")
+
+        txt_frame = tk.Frame(win, bg=BG)
+        txt_frame.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        txt = tk.Text(txt_frame, font=("Segoe UI", 11), bg=BG_SECTION, fg=FG,
+                      relief="flat", wrap="word", padx=16, pady=12, state="normal")
+        scr = ttk.Scrollbar(txt_frame, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=scr.set)
+        txt.pack(side="left", fill="both", expand=True)
+        scr.pack(side="left", fill="y")
+        txt.insert("end", content)
+        txt.config(state="disabled")
+        win.bind("<Escape>", lambda _: win.destroy())
 
     def _inv_load_profile(self, profile: "investor_tracker.InvestorProfile"):
         """Display a loaded investor profile in the UI."""
