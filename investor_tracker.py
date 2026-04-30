@@ -258,6 +258,61 @@ _CUSIP_KNOWN: Dict[str, str] = {
     "111320106": "MO",     # Altria
     "46980L405": "JNJ",    # J&J
     "110122108": "BMY",    # Bristol-Myers
+    # ── Berkshire Hathaway common holdings ─────────────────────────────
+    "11271J107": "BN",     # Brookfield Corp
+    "113004105": "BAM",    # Brookfield Asset Management
+    "570535104": "MKL",    # Markel Group
+    "N00985106": "AER",    # AerCap Holdings
+    "31946M103": "FCNCA",  # First Citizens BancShares
+    "829933100": "SIRI",   # Sirius XM
+    "254687106": "DIS",    # Disney (Walt)
+    "427866108": "HSY",    # Hershey Foods
+    "47233W109": "JEF",    # Jefferies Financial
+    "045290255": "CMPR",   # Cimpress
+    "94419L101": "W",      # Wayfair
+    "031162100": "AMGN",   # Amgen
+    "149123101": "CAT",    # Caterpillar (alt CUSIP)
+    "31428X106": "FDX",    # FedEx
+    "75513E101": "RTX",    # Raytheon Technologies
+    "949746101": "WFC",    # Wells Fargo
+    "08986R101": "BH",     # Biglari Holdings
+    "08986R408": "BH",     # Biglari Holdings Class A
+    "898202106": "TRUP",   # Trupanion
+    "219350105": "GLW",    # Corning
+    "67066G104": "NVDA",   # NVIDIA (alt CUSIP)
+    "311900104": "FAST",   # Fastenal
+    "452308109": "ITW",    # Illinois Tool Works
+    "303901102": "FRFHF",  # Fairfax Financial
+    "92343V104": "VZ",     # Verizon
+    "91324P102": "UNH",    # UnitedHealth
+    "74834L100": "DGX",    # Quest Diagnostics
+    "174610105": "CFG",    # Citizens Financial Group
+    "G96115103": "WFRD",   # Weatherford International / WhiteFiber
+    # ── Other frequently seen holdings ─────────────────────────────────
+    "055622104": "BMO",    # Bank of Montreal
+    "064159109": "BNS",    # Bank of Nova Scotia
+    "136375102": "CNQ",    # Canadian Natural Resources
+    "22717P103": "CBRE",   # CBRE Group
+    "298785101": "EW",     # Edwards Lifesciences
+    "369550108": "GEV",    # GE Vernova
+    "405024100": "HAL",    # Halliburton
+    "418056107": "HES",    # Hess Corp
+    "741503207": "PRU",    # Prudential Financial
+    "766704100": "RIO",    # Rio Tinto ADR
+    "81211K100": "SHAK",   # Shake Shack
+    "87612E106": "TDG",    # TransDigm Group
+    "892553105": "TRV",    # Travelers Companies
+    "913017109": "UPS",    # United Parcel Service
+    "19416Q108": "COLM",   # Columbia Sportswear
+    "67103H107": "NVS",    # Novartis ADR
+    "824348106": "SHW",    # Sherwin-Williams
+    "679295100": "OMC",    # Omnicom Group
+    "007903107": "AFL",    # Aflac
+    "52854L109": "LEN",    # Lennar
+    "69372R106": "PNC",    # PNC Financial
+    "750556109": "RF",     # Regions Financial
+    "857477103": "STLA",   # Stellantis
+    "883556102": "TFC",    # Truist Financial
 }
 
 
@@ -355,8 +410,12 @@ def _resolve_cusips_via_yahoo(holdings: List[Dict]) -> None:
     search Yahoo Finance by company name. Updates holdings in place.
     """
     for h in holdings:
+        cusip = h.get("cusip", "").upper()
         ticker = h.get("ticker", "")
-        # unresolved placeholder or >4 chars (and not a known valid long ticker like BRK-B)
+        # Skip if already correctly resolved by the known map or cache
+        if cusip in _CUSIP_KNOWN or cusip in _cusip_ticker_cache:
+            continue
+        # Attempt Yahoo search for unresolved ("?") or name-derived garbage (>4 chars, no dash)
         if ticker == "?" or (len(ticker) > 4 and "-" not in ticker):
             company = h.get("company", "")
             if not company:
@@ -364,8 +423,7 @@ def _resolve_cusips_via_yahoo(holdings: List[Dict]) -> None:
             found = _ticker_from_yahoo_search(company)
             if found:
                 h["ticker"] = found
-                # Also cache for future use
-                _cusip_ticker_cache[h["cusip"]] = found
+                _cusip_ticker_cache[cusip] = found
 
 
 def _cusip_to_ticker_symbol(cusip: str, issuer_name: str) -> str:
