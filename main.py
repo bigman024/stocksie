@@ -110,6 +110,8 @@ from trading_strategy import (
 import market_news
 # ── Buy & Sell Targets (technical levels) ─────────────────────────────
 import buy_sell_targets
+# ── Investor Portfolio Tracker ─────────────────────────────────────────
+import investor_tracker
 
 # ── Logging ──────────────────────────────────────────────────────────
 # INFO+ → stock_predictor.log (next to this file); console shows WARNING+ only (less spam).
@@ -7941,12 +7943,14 @@ class StockPredictorApp(tk.Tk):
         self._tab_industry = tk.Frame(self._nb, bg=BG)
         self._tab_ai = tk.Frame(self._nb, bg=BG)
         self._tab_chat = tk.Frame(self._nb, bg=BG)
+        self._tab_investors = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_movers, text="  Movers  ")
         self._nb.add(self._tab_industry, text="  Sector Search  ")
         self._nb.add(self._tab_ai, text="  AI Analyst  ")
         self._nb.add(self._tab_chat, text="  Chat  ")
+        self._nb.add(self._tab_investors, text="  Investors  ")
 
         self._build_screener()
         self._build_market_sectors()  # inits index vars only (Market tab removed)
@@ -7955,12 +7959,15 @@ class StockPredictorApp(tk.Tk):
         self._build_industry_search()
         self._build_ai_analyst()
         self._build_chat()
+        self._build_investors_tab()
         # Insider report + detailed valuation live on Overview (scroll below summary).
         self._build_insider(self._dash_inner)
         self._build_valuation(self._dash_inner)
         self._build_models_dialog()
         self._build_alerts_dialog()
         self.after(500, lambda: threading.Thread(target=self._market_sentiment_worker, daemon=True).start())
+        # Pre-load Leopold Aschenbrenner in background after UI is ready
+        self.after(3000, lambda: threading.Thread(target=self._preload_leopold, daemon=True).start())
 
     # ── Tab builders ─────────────────────────────────────────────────
     def _build_dashboard(self):
@@ -10644,6 +10651,320 @@ class StockPredictorApp(tk.Tk):
         name = info.get("name") or info.get("longName") or ticker
         self._chat_context_label.config(
             text=f"Chatting about: {ticker}  —  {name}", fg=ACCENT)
+
+    # ══════════════════════════════════════════════════════════════════
+    #  INVESTORS TAB  (institutional investor portfolio tracker)
+    # ══════════════════════════════════════════════════════════════════
+
+    def _build_investors_tab(self):
+        """Build the Investors tab: search, saved list, holdings table, strategy panel."""
+        parent = self._tab_investors
+
+        # ── Search bar ────────────────────────────────────────────────
+        search_frame = tk.Frame(parent, bg=BG_CARD, pady=8, padx=12)
+        search_frame.pack(fill="x", padx=8, pady=(8, 0))
+
+        tk.Label(search_frame, text="Investor / Fund Name:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
+        self._inv_search_var = tk.StringVar()
+        inv_entry = tk.Entry(
+            search_frame, textvariable=self._inv_search_var,
+            font=("Consolas", 12), width=32,
+            bg=BG_SECTION, fg=ACCENT, insertbackground=ACCENT,
+            relief="flat", highlightthickness=1,
+            highlightcolor=ACCENT, highlightbackground=BG_CARD_BORDER,
+        )
+        inv_entry.pack(side="left", padx=(8, 4), ipady=4)
+        inv_entry.bind("<Return>", lambda _: self._investor_lookup())
+
+        tk.Button(
+            search_frame, text="Look Up", font=FONT_SM,
+            bg=ACCENT, fg="#000", activebackground="#00b894",
+            relief="flat", padx=12, pady=4, cursor="hand2",
+            command=self._investor_lookup,
+        ).pack(side="left", padx=4)
+
+        self._inv_status_var = tk.StringVar(value="Search for an investor or fund to see their SEC 13F portfolio.")
+        tk.Label(search_frame, textvariable=self._inv_status_var,
+                 font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w").pack(side="left", padx=12)
+
+        # ── Middle row: saved list (left) + holdings (right) ──────────
+        mid = tk.Frame(parent, bg=BG)
+        mid.pack(fill="both", expand=True, padx=8, pady=4)
+
+        # Left: saved investors list
+        left = tk.Frame(mid, bg=BG_CARD, width=220)
+        left.pack(side="left", fill="y", padx=(0, 4))
+        left.pack_propagate(False)
+
+        tk.Label(left, text="SAVED INVESTORS", font=FONT_SM, bg=BG_CARD, fg=DIM,
+                 anchor="w", padx=8).pack(fill="x", pady=(8, 2))
+
+        self._inv_list_box = tk.Listbox(
+            left, bg=BG_SECTION, fg=FG, font=FONT_SM,
+            selectbackground=ACCENT, selectforeground="#000",
+            relief="flat", bd=0, activestyle="none",
+        )
+        self._inv_list_box.pack(fill="both", expand=True, padx=4, pady=4)
+        self._inv_list_box.bind("<<ListboxSelect>>", self._on_investor_selected)
+
+        btn_row = tk.Frame(left, bg=BG_CARD)
+        btn_row.pack(fill="x", padx=4, pady=(0, 8))
+        tk.Button(btn_row, text="Save", font=FONT_SM,
+                  bg=GREEN_C, fg="#000", activebackground="#00b894",
+                  relief="flat", padx=10, pady=3, cursor="hand2",
+                  command=self._investor_save).pack(side="left", padx=(0, 4))
+        tk.Button(btn_row, text="Remove", font=FONT_SM,
+                  bg=RED_C, fg="#000", activebackground="#c0392b",
+                  relief="flat", padx=10, pady=3, cursor="hand2",
+                  command=self._investor_remove).pack(side="left")
+
+        # Right: holdings treeview
+        right = tk.Frame(mid, bg=BG_CARD)
+        right.pack(side="left", fill="both", expand=True)
+
+        hdr_row = tk.Frame(right, bg=BG_CARD)
+        hdr_row.pack(fill="x")
+        tk.Label(hdr_row, text="PORTFOLIO HOLDINGS", font=FONT_SM, bg=BG_CARD, fg=DIM,
+                 anchor="w", padx=8).pack(side="left", pady=(8, 2))
+        self._inv_period_var = tk.StringVar(value="")
+        tk.Label(hdr_row, textvariable=self._inv_period_var, font=FONT_SM,
+                 bg=BG_CARD, fg=DIM, anchor="e", padx=8).pack(side="right", pady=(8, 2))
+
+        cols = ("ticker", "company", "shares", "value", "pct")
+        self._inv_holdings_tree = ttk.Treeview(
+            right, columns=cols, show="headings", height=14,
+            style="Investor.Treeview",
+        )
+        style = ttk.Style()
+        style.configure("Investor.Treeview", background=BG_SECTION, foreground=FG,
+                         fieldbackground=BG_SECTION, rowheight=22)
+        style.configure("Investor.Treeview.Heading", background=BG_CARD, foreground=DIM, font=FONT_SM)
+
+        self._inv_holdings_tree.heading("ticker", text="Ticker")
+        self._inv_holdings_tree.heading("company", text="Company")
+        self._inv_holdings_tree.heading("shares", text="Shares")
+        self._inv_holdings_tree.heading("value", text="Value (USD)")
+        self._inv_holdings_tree.heading("pct", text="% Portfolio")
+        self._inv_holdings_tree.column("ticker", width=70, anchor="w")
+        self._inv_holdings_tree.column("company", width=200, anchor="w")
+        self._inv_holdings_tree.column("shares", width=110, anchor="e")
+        self._inv_holdings_tree.column("value", width=130, anchor="e")
+        self._inv_holdings_tree.column("pct", width=90, anchor="e")
+
+        tree_scroll = ttk.Scrollbar(right, orient="vertical", command=self._inv_holdings_tree.yview)
+        self._inv_holdings_tree.configure(yscrollcommand=tree_scroll.set)
+        self._inv_holdings_tree.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
+        tree_scroll.pack(side="left", fill="y", pady=4)
+
+        # ── Bottom: strategy panel ─────────────────────────────────────
+        strat_frame = tk.Frame(parent, bg=BG_CARD)
+        strat_frame.pack(fill="both", expand=False, padx=8, pady=(0, 8))
+
+        strat_hdr = tk.Frame(strat_frame, bg=BG_CARD)
+        strat_hdr.pack(fill="x")
+        tk.Label(strat_hdr, text="INVESTMENT STYLE & STRATEGY", font=FONT_SM,
+                 bg=BG_CARD, fg=DIM, anchor="w", padx=8).pack(side="left", pady=(8, 2))
+        tk.Button(strat_hdr, text="Refresh Holdings", font=FONT_XS,
+                  bg=BG_SECTION, fg=DIM, relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=self._investor_refresh_holdings).pack(side="right", padx=4, pady=(6, 2))
+        tk.Button(strat_hdr, text="Refresh Strategy", font=FONT_XS,
+                  bg=BG_SECTION, fg=DIM, relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=self._investor_refresh_strategy).pack(side="right", padx=(4, 0), pady=(6, 2))
+
+        self._inv_strategy_text = tk.Text(
+            strat_frame, font=FONT_SM, bg=BG_SECTION, fg=FG,
+            relief="flat", wrap="word", height=10, padx=8, pady=6,
+            state="disabled",
+        )
+        strat_scroll = ttk.Scrollbar(strat_frame, orient="vertical", command=self._inv_strategy_text.yview)
+        self._inv_strategy_text.configure(yscrollcommand=strat_scroll.set)
+        self._inv_strategy_text.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=(0, 8))
+        strat_scroll.pack(side="left", fill="y", pady=(0, 8))
+
+        # Internal state
+        self._inv_current_profile: Optional[investor_tracker.InvestorProfile] = None
+
+        # Populate saved list
+        self._inv_refresh_list()
+
+    def _inv_refresh_list(self):
+        """Reload the saved investors listbox from investors.json."""
+        self._inv_list_box.delete(0, "end")
+        for inv in investor_tracker.load_all_investors():
+            self._inv_list_box.insert("end", inv.get("name", "Unknown"))
+
+    def _inv_populate_holdings(self, holdings: list):
+        """Fill the holdings treeview from a list of holding dicts."""
+        for row in self._inv_holdings_tree.get_children():
+            self._inv_holdings_tree.delete(row)
+        for h in holdings:
+            shares = h.get("shares", 0)
+            val = h.get("value_usd", 0)
+            pct = h.get("pct_portfolio", 0.0)
+            shares_str = f"{shares:,}" if shares else "—"
+            val_str = f"${val:,.0f}" if val else "—"
+            pct_str = f"{pct:.2f}%"
+            self._inv_holdings_tree.insert(
+                "", "end",
+                values=(h.get("ticker", ""), h.get("company", ""), shares_str, val_str, pct_str),
+            )
+
+    def _inv_set_strategy(self, text: str):
+        """Set the strategy text panel content."""
+        self._inv_strategy_text.config(state="normal")
+        self._inv_strategy_text.delete("1.0", "end")
+        self._inv_strategy_text.insert("end", text)
+        self._inv_strategy_text.config(state="disabled")
+
+    def _inv_load_profile(self, profile: "investor_tracker.InvestorProfile"):
+        """Display a loaded investor profile in the UI."""
+        self._inv_current_profile = profile
+        self._inv_period_var.set(
+            f"Period: {profile.period_of_report}" if profile.period_of_report else ""
+        )
+        if profile.has_13f and profile.holdings:
+            self._inv_populate_holdings(profile.holdings)
+        else:
+            for row in self._inv_holdings_tree.get_children():
+                self._inv_holdings_tree.delete(row)
+
+        strategy = profile.strategy_summary or ""
+        if profile.thesis:
+            strategy = profile.thesis + "\n\n" + strategy
+        self._inv_set_strategy(strategy or "No strategy data available.")
+        self._inv_status_var.set(
+            f"Showing: {profile.name}  |  {profile.fund_name}  |  "
+            f"{len(profile.holdings)} positions"
+        )
+
+    def _investor_lookup(self):
+        """Handle Look Up button: search EDGAR and populate the UI."""
+        name = self._inv_search_var.get().strip()
+        if not name:
+            return
+        self._inv_status_var.set(f"Searching SEC EDGAR for '{name}'...")
+        self.update_idletasks()
+
+        def _do_lookup():
+            profile, err = investor_tracker.lookup_investor(name)
+            if err:
+                self.after(0, lambda: self._inv_status_var.set(f"Not found: {err[:80]}"))
+                self.after(0, lambda: self._inv_set_strategy(err))
+                return
+            self.after(0, lambda: self._inv_load_profile(profile))
+
+        threading.Thread(target=_do_lookup, daemon=True).start()
+
+    def _on_investor_selected(self, _event=None):
+        """Load selected investor from saved list."""
+        sel = self._inv_list_box.curselection()
+        if not sel:
+            return
+        name = self._inv_list_box.get(sel[0])
+        investors = investor_tracker.load_all_investors()
+        for inv in investors:
+            if inv.get("name", "") == name:
+                profile = investor_tracker.InvestorProfile.from_dict(inv)
+                self._inv_load_profile(profile)
+                return
+
+    def _investor_save(self):
+        """Save the currently displayed investor profile."""
+        if not self._inv_current_profile:
+            self._inv_status_var.set("Nothing to save — look up an investor first.")
+            return
+        investor_tracker.save_investor(self._inv_current_profile)
+        self._inv_refresh_list()
+        self._inv_status_var.set(f"Saved: {self._inv_current_profile.name}")
+
+    def _investor_remove(self):
+        """Remove the selected investor from the saved list."""
+        sel = self._inv_list_box.curselection()
+        if not sel:
+            self._inv_status_var.set("Select an investor from the list to remove.")
+            return
+        name = self._inv_list_box.get(sel[0])
+        if not messagebox.askyesno(
+            "Remove Investor",
+            f"Remove '{name}' and erase all saved data for them?",
+        ):
+            return
+        investor_tracker.remove_investor(name)
+        self._inv_refresh_list()
+        # Clear display if this was the current profile
+        if self._inv_current_profile and self._inv_current_profile.name == name:
+            self._inv_current_profile = None
+            for row in self._inv_holdings_tree.get_children():
+                self._inv_holdings_tree.delete(row)
+            self._inv_set_strategy("")
+            self._inv_period_var.set("")
+        self._inv_status_var.set(f"Removed: {name}")
+
+    def _investor_refresh_holdings(self):
+        """Re-fetch the latest 13F for the current investor."""
+        if not self._inv_current_profile:
+            return
+        profile = self._inv_current_profile
+        if not profile.cik:
+            self._inv_status_var.set("No CIK on record — cannot refresh holdings.")
+            return
+        self._inv_status_var.set("Fetching latest 13F from SEC EDGAR...")
+        self.update_idletasks()
+
+        def _do_refresh():
+            holdings, period = investor_tracker.fetch_13f_holdings(profile.cik)
+            if not holdings:
+                self.after(0, lambda: self._inv_status_var.set("No holdings found in latest 13F."))
+                return
+            from datetime import datetime as _dt
+            profile.holdings = holdings
+            profile.period_of_report = period
+            profile.last_updated = _dt.now().isoformat()
+            investor_tracker.save_investor(profile)
+            self.after(0, lambda: self._inv_load_profile(profile))
+
+        threading.Thread(target=_do_refresh, daemon=True).start()
+
+    def _investor_refresh_strategy(self):
+        """Re-generate the strategy profile for the current investor via LLM."""
+        if not self._inv_current_profile:
+            return
+        profile = self._inv_current_profile
+        self._inv_status_var.set("Generating strategy profile...")
+        self.update_idletasks()
+
+        def _do_refresh():
+            llm = getattr(self, "_llm_client", None)
+            strategy, thesis = investor_tracker.generate_strategy_profile(
+                profile.name, profile.fund_name, profile.holdings, llm
+            )
+            from datetime import datetime as _dt
+            profile.strategy_summary = strategy
+            profile.thesis = thesis
+            profile.last_updated = _dt.now().isoformat()
+            investor_tracker.save_investor(profile)
+            self.after(0, lambda: self._inv_load_profile(profile))
+
+        threading.Thread(target=_do_refresh, daemon=True).start()
+
+    def _preload_leopold(self):
+        """Background: ensure Leopold Aschenbrenner is in the saved investors list."""
+        try:
+            investors = investor_tracker.load_all_investors()
+            if any(inv.get("name") == investor_tracker.LEOPOLD_NAME for inv in investors):
+                # Already saved — just refresh the UI list
+                self.after(0, self._inv_refresh_list)
+                return
+            profile = investor_tracker.preload_leopold()
+            if profile:
+                self.after(0, self._inv_refresh_list)
+                self.after(0, lambda: self._inv_status_var.set(
+                    "Leopold Aschenbrenner (Situational Awareness LP) loaded. "
+                    "Click his name in the saved list to view."
+                ))
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning("Leopold preload error: %s", e)
 
     # ══════════════════════════════════════════════════════════════════
     #  AI ANALYST TAB  (multi-agent LLM analysis + Kronos forecasting)
