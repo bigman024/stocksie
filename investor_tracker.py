@@ -309,22 +309,76 @@ def resolve_cusips_via_openfigi(cusips: List[str]) -> Dict[str, str]:
     return result
 
 
+# Cache for company-name → ticker Yahoo Finance lookups
+_name_ticker_cache: Dict[str, str] = {}
+
+
+def _ticker_from_yahoo_search(company_name: str) -> Optional[str]:
+    """Search Yahoo Finance for a ticker by company name. Returns best equity match or None."""
+    key = company_name.upper().strip()
+    if key in _name_ticker_cache:
+        return _name_ticker_cache[key]
+    try:
+        url = (
+            "https://query2.finance.yahoo.com/v1/finance/search"
+            f"?q={quote_plus(company_name)}&quotesCount=5&newsCount=0&listsCount=0"
+        )
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        if resp.status_code == 200:
+            quotes = resp.json().get("quotes", [])
+            for q in quotes:
+                # Prefer EQUITY type on major US exchanges
+                if q.get("quoteType") == "EQUITY":
+                    exchange = q.get("exchange", "")
+                    ticker = q.get("symbol", "")
+                    # Skip ADRs, warrants, preferred (have dots or dashes in odd places)
+                    if ticker and "." not in ticker and exchange in (
+                        "NMS", "NYQ", "NGM", "NCM", "ASE", "PCX", "BTS", "OQX", ""
+                    ):
+                        _name_ticker_cache[key] = ticker
+                        return ticker
+            # Fallback: take first EQUITY result regardless of exchange
+            for q in quotes:
+                if q.get("quoteType") == "EQUITY":
+                    ticker = q.get("symbol", "")
+                    if ticker:
+                        _name_ticker_cache[key] = ticker
+                        return ticker
+    except Exception as e:
+        logger.debug("Yahoo search failed for '%s': %s", company_name, e)
+    return None
+
+
+def _resolve_cusips_via_yahoo(holdings: List[Dict]) -> None:
+    """
+    For any holding still missing a good ticker (>5 chars or empty),
+    search Yahoo Finance by company name. Updates holdings in place.
+    """
+    for h in holdings:
+        ticker = h.get("ticker", "")
+        # unresolved placeholder or >4 chars (and not a known valid long ticker like BRK-B)
+        if ticker == "?" or (len(ticker) > 4 and "-" not in ticker):
+            company = h.get("company", "")
+            if not company:
+                continue
+            found = _ticker_from_yahoo_search(company)
+            if found:
+                h["ticker"] = found
+                # Also cache for future use
+                _cusip_ticker_cache[h["cusip"]] = found
+
+
 def _cusip_to_ticker_symbol(cusip: str, issuer_name: str) -> str:
     """
-    CUSIP → ticker using hardcoded map, process cache, then issuer name derivation.
-    Call resolve_cusips_via_openfigi() before this for best results.
+    CUSIP → ticker using hardcoded map then process cache.
+    Yahoo Finance name search is called as a batch after parsing via _resolve_cusips_via_yahoo.
     """
     if cusip in _CUSIP_KNOWN:
         return _CUSIP_KNOWN[cusip]
     if cusip in _cusip_ticker_cache:
         return _cusip_ticker_cache[cusip]
-    # Last resort: derive a rough ticker from the issuer name
-    name = issuer_name.upper()
-    for remove in [" INC", " CORP", " LTD", " CO ", " PLC", " LLC", " LP",
-                   " NEW", " COM", " ORD", ".", ",", "&"]:
-        name = name.replace(remove, " ")
-    words = name.strip().split()
-    return words[0][:5] if words else cusip[:6]
+    # Placeholder — will be resolved by _resolve_cusips_via_yahoo after parsing
+    return "?"
 
 
 # ── SEC EDGAR Fetching ────────────────────────────────────────────────────────
@@ -520,6 +574,9 @@ def _parse_13f_xml(xml_text: str) -> List[Dict]:
     resolve_cusips_via_openfigi(all_cusips)
     for h in holdings:
         h["ticker"] = _cusip_to_ticker_symbol(h["cusip"], h["company"])
+
+    # Fix any remaining unresolved tickers (>4 chars or "?") via Yahoo Finance name search
+    _resolve_cusips_via_yahoo(holdings)
 
     total = sum(h["value_usd"] for h in holdings)
     if total > 0:
