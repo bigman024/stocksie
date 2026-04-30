@@ -10803,6 +10803,7 @@ class StockPredictorApp(tk.Tk):
         self._inv_holdings_tree.configure(yscrollcommand=tree_scroll.set)
         self._inv_holdings_tree.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
         tree_scroll.pack(side="left", fill="y", pady=4)
+        self._inv_holdings_tree.bind("<Double-1>", self._on_inv_holding_double_click)
 
         # ── Bottom: strategy panel ─────────────────────────────────────
         strat_frame = tk.Frame(parent, bg=BG_CARD)
@@ -10985,6 +10986,20 @@ class StockPredictorApp(tk.Tk):
             f"Showing: {profile.name}  |  {profile.fund_name}  |  "
             f"{len(profile.holdings)} positions"
         )
+
+    def _on_inv_holding_double_click(self, event):
+        """Load the double-clicked holding into the Overview tab for full analysis."""
+        row = self._inv_holdings_tree.identify_row(event.y)
+        if not row:
+            return
+        vals = self._inv_holdings_tree.item(row, "values")
+        ticker = vals[0] if vals else ""
+        if not ticker or ticker in ("—", "…", ""):
+            return
+        self._ticker_var.set(ticker)
+        self._ticker = ticker
+        self._nb.select(0)
+        self._run_analysis()
 
     def _investor_lookup(self):
         """Handle Look Up button: search EDGAR and populate the UI."""
