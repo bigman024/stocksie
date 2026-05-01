@@ -11185,7 +11185,7 @@ class StockPredictorApp(tk.Tk):
         search_entry.bind("<KeyRelease>", self._govcon_apply_search)
 
         tk.Label(bar, text="Min Award:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
-        self._govcon_min_award_var = tk.StringVar(value="$10M")
+        self._govcon_min_award_var = tk.StringVar(value="Any")
         award_opts = ["Any", "$10M", "$25M", "$50M", "$100M", "$500M"]
         award_map = {"Any": 0, "$10M": 10_000_000, "$25M": 25_000_000,
                      "$50M": 50_000_000, "$100M": 100_000_000, "$500M": 500_000_000}
@@ -11194,9 +11194,9 @@ class StockPredictorApp(tk.Tk):
                      values=award_opts, state="readonly", width=8).pack(side="left", padx=(0, 12))
 
         tk.Label(bar, text="Period:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
-        self._govcon_period_var = tk.StringVar(value="3 days")
-        period_opts = ["3 days", "1 week", "2 weeks", "1 month"]
-        period_map = {"3 days": 3, "1 week": 7, "2 weeks": 14, "1 month": 30}
+        self._govcon_period_var = tk.StringVar(value="FY 2026")
+        period_opts = ["FY 2026", "30 days", "2 weeks", "1 week", "3 days"]
+        period_map = {"FY 2026": 0, "30 days": 30, "2 weeks": 14, "1 week": 7, "3 days": 3}
         self._govcon_period_map = period_map
         ttk.Combobox(bar, textvariable=self._govcon_period_var,
                      values=period_opts, state="readonly", width=9).pack(side="left", padx=(0, 12))
@@ -11208,6 +11208,15 @@ class StockPredictorApp(tk.Tk):
             command=self._govcon_run_scan,
         )
         self._govcon_scan_btn.pack(side="left", padx=(0, 8))
+
+        self._govcon_load_more_btn = tk.Button(
+            bar, text="Load More", font=FONT_SM,
+            bg=BG_CARD, fg=FG, relief="flat", padx=8, pady=4,
+            command=self._govcon_load_more, state="disabled",
+        )
+        self._govcon_load_more_btn.pack(side="left", padx=(0, 8))
+        self._govcon_current_page = 1
+        self._govcon_total_pages = 1
 
         if not _GOV_CONTRACTS_AVAILABLE:
             tk.Label(bar, text="gov_contracts module not found", font=FONT_SM,
@@ -11257,72 +11266,115 @@ class StockPredictorApp(tk.Tk):
         self._govcon_status_var = tk.StringVar(value="")
 
     def _govcon_run_scan(self, auto=False):
-        """Run the USASpending scan in a background thread."""
+        """Run the USASpending scan in a background thread (page 1)."""
         if not _GOV_CONTRACTS_AVAILABLE:
             messagebox.showerror("Gov Contracts", "gov_contracts module is not available.")
             return
         if self._govcon_scanning:
             return
         self._govcon_scanning = True
+        self._govcon_current_page = 1
         self._govcon_scan_btn.config(state="disabled", text="Scanning…")
+        self._govcon_load_more_btn.config(state="disabled")
         self._govcon_summary_var.set("Scanning usaspending.gov…")
 
-        min_award = self._govcon_award_map.get(self._govcon_min_award_var.get(), 10_000_000)
-        days_back = self._govcon_period_map.get(self._govcon_period_var.get(), 3)
+        min_award = self._govcon_award_map.get(self._govcon_min_award_var.get(), 0)
+        days_back = self._govcon_period_map.get(self._govcon_period_var.get(), 0)
 
         def _worker():
             try:
-                alerts = get_contract_alerts(
+                alerts, total_pages = get_contract_alerts(
                     min_award_usd=min_award,
                     days_back=days_back,
+                    page=1,
                 )
             except Exception as exc:
-                alerts = []
+                alerts, total_pages = [], 0
                 self.after(0, lambda: self._govcon_summary_var.set(f"Scan error: {exc}"))
-            self.after(0, lambda: self._govcon_on_scan_done(alerts, auto=auto))
+            self.after(0, lambda: self._govcon_on_scan_done(alerts, total_pages, append=False, auto=auto))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _govcon_on_scan_done(self, alerts, auto=False):
-        """Called on the main thread after a scan completes."""
+    def _govcon_load_more(self):
+        """Load the next page of results and append to the table."""
+        if self._govcon_scanning:
+            return
+        if self._govcon_current_page >= self._govcon_total_pages:
+            return
+        self._govcon_scanning = True
+        next_page = self._govcon_current_page + 1
+        self._govcon_load_more_btn.config(state="disabled", text="Loading…")
+        self._govcon_summary_var.set(f"Loading page {next_page} of {self._govcon_total_pages}…")
+
+        min_award = self._govcon_award_map.get(self._govcon_min_award_var.get(), 0)
+        days_back = self._govcon_period_map.get(self._govcon_period_var.get(), 0)
+
+        def _worker():
+            try:
+                alerts, total_pages = get_contract_alerts(
+                    min_award_usd=min_award,
+                    days_back=days_back,
+                    page=next_page,
+                )
+            except Exception as exc:
+                alerts, total_pages = [], self._govcon_total_pages
+                self.after(0, lambda: self._govcon_summary_var.set(f"Load error: {exc}"))
+            self.after(0, lambda: self._govcon_on_scan_done(alerts, total_pages, append=True))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _govcon_on_scan_done(self, alerts, total_pages, append=False, auto=False):
+        """Called on the main thread after a scan or page load completes."""
         self._govcon_scanning = False
         self._govcon_scan_btn.config(state="normal", text="Scan Now")
+        self._govcon_total_pages = total_pages
 
-        self._govcon_alerts = alerts
-        self._govcon_row_descs = {}
+        if append:
+            self._govcon_current_page += 1
+            self._govcon_alerts = self._govcon_alerts + alerts
+        else:
+            self._govcon_alerts = alerts
 
         now_str = dt.datetime.now().strftime("%H:%M:%S")
-        total = sum(a.award_amount for a in alerts)
+        n = len(self._govcon_alerts)
+        total = sum(a.award_amount for a in self._govcon_alerts)
         total_fmt = (f"${total / 1_000_000_000:.1f}B" if total >= 1e9
                      else f"${total / 1_000_000:.0f}M" if total >= 1e6 else f"${total:,.0f}")
+        page_info = f"  (page {self._govcon_current_page}/{total_pages})" if total_pages > 1 else ""
         self._govcon_summary_var.set(
-            f"{len(alerts)} contracts  ·  Total: {total_fmt}  ·  Last scan: {now_str}"
-            + ("  ★ = watchlist match" if any(a.ticker in {w['ticker'] for w in self._watchlist}
-                                              for a in alerts) else "")
+            f"{n} awards shown  ·  Total: {total_fmt}  ·  Last scan: {now_str}{page_info}"
         )
 
-        self._govcon_populate_tree(alerts)
+        if append:
+            self._govcon_append_tree(alerts)
+        else:
+            self._govcon_populate_tree(self._govcon_alerts)
+
+        # Enable Load More if more pages exist
+        if self._govcon_current_page < total_pages:
+            self._govcon_load_more_btn.config(
+                state="normal",
+                text=f"Load More (pg {self._govcon_current_page + 1}/{total_pages})",
+            )
+        else:
+            self._govcon_load_more_btn.config(state="disabled", text="Load More")
 
         # Popup for first new award on auto-refresh
         if auto:
-            watchlist_tickers = {w["ticker"] for w in self._watchlist}
             for a in alerts:
                 if a.award_id and a.award_id not in self._govcon_seen_ids:
                     self._govcon_seen_ids.add(a.award_id)
                     self._govcon_show_popup(a)
                     break
-            for a in alerts:
-                if a.award_id:
-                    self._govcon_seen_ids.add(a.award_id)
-        else:
-            for a in alerts:
-                if a.award_id:
-                    self._govcon_seen_ids.add(a.award_id)
+        for a in alerts:
+            if a.award_id:
+                self._govcon_seen_ids.add(a.award_id)
 
         # Schedule next auto-refresh (30 minutes)
-        if self._govcon_after_id:
-            self.after_cancel(self._govcon_after_id)
-        self._govcon_after_id = self.after(30 * 60 * 1000, lambda: self._govcon_run_scan(auto=True))
+        if not append:
+            if self._govcon_after_id:
+                self.after_cancel(self._govcon_after_id)
+            self._govcon_after_id = self.after(30 * 60 * 1000, lambda: self._govcon_run_scan(auto=True))
 
     def _govcon_populate_tree(self, alerts):
         """Populate the treeview from a list of ContractAlert objects."""
@@ -11333,6 +11385,20 @@ class StockPredictorApp(tk.Tk):
         watchlist_tickers = {w["ticker"] for w in self._watchlist}
         search = self._govcon_search_var.get().lower().strip()
 
+        for a in alerts:
+            if search and search not in a.company_name.lower() and search not in a.ticker.lower():
+                continue
+            tags = ("watchlist",) if a.ticker in watchlist_tickers else ()
+            iid = self._govcon_tree.insert("", "end", tags=tags, values=(
+                a.ticker, a.company_name, a.award_amount_fmt,
+                a.awarding_agency, a.date, a.market_cap_fmt,
+            ))
+            self._govcon_row_descs[iid] = a.description
+
+    def _govcon_append_tree(self, alerts):
+        """Append new alerts to the treeview without clearing existing rows."""
+        watchlist_tickers = {w["ticker"] for w in self._watchlist}
+        search = self._govcon_search_var.get().lower().strip()
         for a in alerts:
             if search and search not in a.company_name.lower() and search not in a.ticker.lower():
                 continue
