@@ -98,17 +98,51 @@ def fetch_recent_contracts(
         return []
 
 
+_STOP_WORDS = {"inc", "llc", "ltd", "corp", "corporation", "company", "co",
+               "the", "and", "of", "for", "a", "an", "group", "holdings",
+               "services", "solutions", "technologies", "technology", "systems",
+               "national", "federal", "government", "management", "international"}
+
+
+def _name_words(text: str) -> set[str]:
+    """Return meaningful lowercase words from a company name."""
+    import re
+    words = re.findall(r"[a-z]+", text.lower())
+    return {w for w in words if w not in _STOP_WORDS and len(w) > 2}
+
+
+def _clean_name_for_search(name: str) -> str:
+    """Strip legal suffixes and normalise case for yfinance search."""
+    import re
+    cleaned = re.sub(
+        r",?\s*(LLC\.?|INC\.?|CORP\.?|CORPORATION|L\.P\.?|LTD\.?|PLC\.?)$",
+        "", name.strip(), flags=re.IGNORECASE,
+    ).strip(" ,.")
+    return cleaned.title()
+
+
 def match_ticker(recipient_name: str) -> Optional[str]:
-    """Fuzzy-match a company name to a stock ticker via yfinance search."""
+    """Match a company name to a stock ticker, validating the name matches."""
     if not recipient_name:
         return None
     try:
-        results = yf.Search(recipient_name, max_results=3).quotes
+        search_name = _clean_name_for_search(recipient_name)
+        results = yf.Search(search_name, max_results=5).quotes
+        query_words = _name_words(recipient_name)
         for q in results:
-            t = q.get("symbol", "")
-            # Skip ETFs, indices, non-equity
             q_type = q.get("quoteType", "")
-            if t and q_type in ("EQUITY", ""):
+            if q_type not in ("EQUITY", ""):
+                continue
+            t = q.get("symbol", "")
+            if not t:
+                continue
+            # Validate: the matched company name must share meaningful words
+            matched_name = q.get("longname") or q.get("shortname") or ""
+            if not matched_name:
+                continue
+            matched_words = _name_words(matched_name)
+            overlap = query_words & matched_words
+            if len(overlap) >= max(1, len(query_words) // 3):
                 return t.upper()
     except Exception as exc:
         logger.debug("Ticker match failed for '%s': %s", recipient_name, exc)
