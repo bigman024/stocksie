@@ -128,40 +128,37 @@ def is_small_mid_cap(ticker: str, max_cap: float = 10_000_000_000) -> bool:
 def get_contract_alerts(
     min_award_usd: float = 10_000_000,
     days_back: int = 3,
-    max_market_cap: float = 1_000_000_000_000,
 ) -> list[ContractAlert]:
     """
-    Fetch recent government contracts, match to tickers, filter small/mid-caps.
-    Returns a list of ContractAlert objects sorted by award amount descending.
+    Fetch recent government contracts and return all of them.
+    Ticker matching is best-effort — contracts are never skipped because a
+    ticker could not be found.  Sorted by award amount descending.
     """
-    raw = fetch_recent_contracts(min_award_usd=min_award_usd, days_back=days_back)
+    raw = fetch_recent_contracts(min_award_usd=min_award_usd, days_back=days_back,
+                                 max_results=500)
     alerts: list[ContractAlert] = []
-    seen_tickers: set[str] = set()
+    seen_names: set[str] = set()
 
     for item in raw:
         name = (item.get("Recipient Name") or "").strip()
-        if not name:
+        if not name or name in seen_names:
             continue
-
-        ticker = match_ticker(name)
-        if not ticker or ticker in seen_tickers:
-            continue
-
-        try:
-            cap = fetch_company_info(ticker).get("market_cap", 0) or 0
-        except Exception:
-            cap = 0
-
-        if cap <= 0 or cap > max_market_cap:
-            continue
-
-        seen_tickers.add(ticker)
+        seen_names.add(name)
 
         amount = float(item.get("Award Amount") or 0)
         desc = (item.get("Description") or "").strip()
         date = (item.get("Start Date") or "").strip()
-        award_id = str(item.get("Award ID") or f"{ticker}_{date}_{amount}")
         agency = (item.get("Awarding Agency") or "").strip()
+        award_id = str(item.get("Award ID") or f"{name}_{date}_{amount}")
+
+        # Ticker is optional — try to match but never skip if it fails
+        ticker = match_ticker(name) or ""
+        cap = 0
+        if ticker:
+            try:
+                cap = fetch_company_info(ticker).get("market_cap", 0) or 0
+            except Exception:
+                cap = 0
 
         alerts.append(
             ContractAlert(
