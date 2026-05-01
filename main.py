@@ -8461,6 +8461,11 @@ class StockPredictorApp(tk.Tk):
             text="Investment confidence appears after analysis (ML + news + valuation + insiders − conflicts).",
             font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=DIM, wraplength=880, justify="left")
         self._app_rec_confidence_label.pack(anchor="w", pady=(8, 0))
+        self._lt_rating_label = tk.Label(
+            verdict_card,
+            text="Long-term investment rating appears after analysis (valuation + analysts + insiders + financial health).",
+            font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=DIM, wraplength=880, justify="left")
+        self._lt_rating_label.pack(anchor="w", pady=(4, 0))
         # Hold period + source set in _update_ui
 
         # ── LIVE PRICE TICKER BOX ────────────────────────────────────
@@ -15267,6 +15272,49 @@ class StockPredictorApp(tk.Tk):
             quant_conflicts=list(qv.conflicts or []),
             factor_conviction=conviction,
         )
+        # ── Long-term investment rating (0-100) ──────────────────────
+        # Blend: valuation (35%) + analyst signal (20%) + insider score (15%)
+        #        + financial health/Altman Z (15%) + combined score (15%)
+        _lt_score = 50.0  # neutral start
+
+        # Valuation component (35 pts)
+        _val_verdict = (valuation or {}).get("verdict", "") if valuation else ""
+        _val_component = {
+            "Undervalued": 35, "Fairly Valued": 22, "Slightly Overvalued": 14,
+            "Overvalued": 5, "Highly Overvalued": 0,
+        }.get(_val_verdict, 17)
+
+        # Analyst signal component (20 pts)
+        _analyst_component = {
+            "Strong Buy": 20, "Buy": 16, "Hold": 10, "Sell": 4, "Strong Sell": 0,
+        }.get(av_text or "", 10)
+
+        # Insider score component (15 pts) — insider_score is -100 to +100
+        _ins_raw = float(insider_dict.get("insider_score") or 0)
+        _insider_component = max(0, min(15, (_ins_raw + 100) / 200 * 15))
+
+        # Financial health component (15 pts) — Altman Z zone
+        _az_zone = (valuation or {}).get("altman_z_zone", "") if valuation else ""
+        _health_component = {"Safe": 15, "Grey": 8, "Distress": 0}.get(_az_zone, 8)
+
+        # Combined score component (15 pts)
+        _cs_component = max(0, min(15, _combined_score / 100 * 15))
+
+        _lt_score = _val_component + _analyst_component + _insider_component + _health_component + _cs_component
+        _lt_score = max(0, min(100, round(_lt_score)))
+
+        _lt_label_text = (
+            "Excellent" if _lt_score >= 80 else
+            "Good" if _lt_score >= 65 else
+            "Fair" if _lt_score >= 45 else
+            "Weak" if _lt_score >= 25 else "Poor"
+        )
+        _lt_color = (
+            GREEN_C if _lt_score >= 65 else
+            ACCENT if _lt_score >= 45 else
+            ORANGE_C if _lt_score >= 25 else RED_C
+        )
+
         if getattr(self, "_pred_conf_sub", None):
             self._pred_conf_sub.config(
                 text=(
@@ -15283,6 +15331,11 @@ class StockPredictorApp(tk.Tk):
                     f"Investment confidence: {rec_conf.pct:.0f}% ({rec_conf.tier}) — {rec_conf.summary_line}"
                 ),
                 fg=GREEN_C if rec_conf.tier == "HIGH" else (ACCENT if rec_conf.tier == "MEDIUM" else DIM),
+            )
+        if getattr(self, "_lt_rating_label", None):
+            self._lt_rating_label.config(
+                text=f"Long-term investment rating: {_lt_score}/100 — {_lt_label_text}",
+                fg=_lt_color,
             )
 
         # ── Prediction Summary + Niche Summary (Google News RSS + optional DDG) ───
