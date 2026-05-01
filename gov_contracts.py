@@ -135,7 +135,7 @@ def get_contract_alerts(
     ticker could not be found.  Sorted by award amount descending.
     """
     raw = fetch_recent_contracts(min_award_usd=min_award_usd, days_back=days_back,
-                                 max_results=500)
+                                 max_results=100)
     alerts: list[ContractAlert] = []
     seen_names: set[str] = set()
 
