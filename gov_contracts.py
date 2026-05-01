@@ -95,7 +95,7 @@ def fetch_awards(
                 "Recipient Name",
                 "Award Amount",
                 "Description",
-                "Start Date",
+                "Last Modified Date",
                 "Awarding Agency",
                 "Award Type",
             ],
@@ -228,7 +228,7 @@ def get_contract_alerts(
 
         amount = float(item.get("Award Amount") or 0)
         desc = (item.get("Description") or "").strip()
-        award_date = (item.get("Start Date") or "").strip()
+        award_date = (item.get("Last Modified Date") or "").strip()[:10]
         agency = (item.get("Awarding Agency") or "").strip()
         award_id = str(item.get("Award ID") or f"{name}_{award_date}_{amount}")
 

@@ -11242,7 +11242,7 @@ class StockPredictorApp(tk.Tk):
 
         col_widths = {"ticker": 70, "company": 240, "award": 90, "agency": 200, "date": 90, "mktcap": 90}
         col_labels = {"ticker": "Ticker", "company": "Company", "award": "Award $",
-                      "agency": "Awarding Agency", "date": "Date", "mktcap": "Mkt Cap"}
+                      "agency": "Awarding Agency", "date": "Last Action", "mktcap": "Mkt Cap"}
         for c in gc_cols:
             self._govcon_tree.heading(c, text=col_labels[c],
                                       command=lambda col=c: self._govcon_sort_col(col))
