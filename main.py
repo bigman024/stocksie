@@ -14349,12 +14349,14 @@ class StockPredictorApp(tk.Tk):
             self._analysis_seq = int(getattr(self, "_analysis_seq", 0)) + 1
             analysis_seq = self._analysis_seq
 
-            self._set_status(f"Fetching data for {ticker} (price, info, insider)...")
+            self._set_status(f"Fetching data for {ticker} (price, info, insider, holdings)...")
             fetcher = self._data_fetcher
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
                 fut_price = ex.submit(fetcher.fetch_stock_data, ticker, period)
                 fut_info = ex.submit(fetcher.fetch_company_info, ticker)
                 fut_insider = ex.submit(fetcher.fetch_all_insider_data, ticker)
+                fut_holdings = ex.submit(fetch_holdings_and_investments, ticker)
+                fut_equity = ex.submit(fetch_employee_equity_signals, ticker)
                 try:
                     price_df = fut_price.result(timeout=60)
                 except Exception:
@@ -14379,24 +14381,21 @@ class StockPredictorApp(tk.Tk):
                     insider_df = fut_insider.result(timeout=45)
                 except Exception:
                     insider_df = _empty_insider_df()
+                try:
+                    holdings_snap = fut_holdings.result(timeout=30)
+                except Exception as exc:
+                    logger.debug("Holdings snapshot failed for %s: %s", ticker, exc)
+                    holdings_snap = {"notes": [f"fetch error: {exc}"]}
+                try:
+                    equity_snap = fut_equity.result(timeout=30)
+                except Exception as exc:
+                    logger.debug("Employee equity snapshot failed for %s: %s", ticker, exc)
+                    equity_snap = {"notes": [f"fetch error: {exc}"]}
             self._price_df = price_df
             self._insider_df = insider_df
-
-            try:
-                if isinstance(info, dict):
-                    info["holdings_snapshot"] = fetch_holdings_and_investments(ticker)
-            except Exception as exc:
-                logger.debug("Holdings snapshot failed for %s: %s", ticker, exc)
-                if isinstance(info, dict):
-                    info["holdings_snapshot"] = {"notes": [f"fetch error: {exc}"]}
-
-            try:
-                if isinstance(info, dict):
-                    info["employee_equity_snapshot"] = fetch_employee_equity_signals(ticker)
-            except Exception as exc:
-                logger.debug("Employee equity snapshot failed for %s: %s", ticker, exc)
-                if isinstance(info, dict):
-                    info["employee_equity_snapshot"] = {"notes": [f"fetch error: {exc}"]}
+            if isinstance(info, dict):
+                info["holdings_snapshot"] = holdings_snap
+                info["employee_equity_snapshot"] = equity_snap
 
             self._set_status("Analyzing insider trading patterns...")
             flags = analyze_insider_activity(insider_df, price_df)
