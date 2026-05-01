@@ -33,6 +33,7 @@ class ContractAlert:
     market_cap: float
     # unique key used for new-result detection
     award_id: str = ""
+    awarding_agency: str = ""
 
     @property
     def award_amount_fmt(self) -> str:
@@ -127,7 +128,7 @@ def is_small_mid_cap(ticker: str, max_cap: float = 10_000_000_000) -> bool:
 def get_contract_alerts(
     min_award_usd: float = 10_000_000,
     days_back: int = 3,
-    max_market_cap: float = 10_000_000_000,
+    max_market_cap: float = 1_000_000_000_000,
 ) -> list[ContractAlert]:
     """
     Fetch recent government contracts, match to tickers, filter small/mid-caps.
@@ -160,6 +161,7 @@ def get_contract_alerts(
         desc = (item.get("Description") or "").strip()
         date = (item.get("Start Date") or "").strip()
         award_id = str(item.get("Award ID") or f"{ticker}_{date}_{amount}")
+        agency = (item.get("Awarding Agency") or "").strip()
 
         alerts.append(
             ContractAlert(
@@ -170,6 +172,7 @@ def get_contract_alerts(
                 date=date,
                 market_cap=cap,
                 award_id=award_id,
+                awarding_agency=agency,
             )
         )
 

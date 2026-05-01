@@ -11157,129 +11157,104 @@ class StockPredictorApp(tk.Tk):
     # ══════════════════════════════════════════════════════════════════
 
     def _build_govcon(self):
-        """Build the Government Contracts tab."""
+        """Build the Government Contracts tab (USASpending.gov-style layout)."""
+        self._govcon_row_descs: dict = {}  # iid -> full description text
+
         outer = tk.Frame(self._tab_govcon, bg=BG)
         outer.pack(fill="both", expand=True, padx=12, pady=10)
 
         # ── Header ────────────────────────────────────────────────────
         hdr = tk.Frame(outer, bg=BG)
-        hdr.pack(fill="x", pady=(0, 8))
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(hdr, text="Government Contract Awards", font=FONT_H2, bg=BG, fg=FG).pack(side="left")
         tk.Label(
             hdr,
-            text="Government Contract Alerts",
-            font=FONT_H2, bg=BG, fg=FG,
-        ).pack(side="left")
-        tk.Label(
-            hdr,
-            text="  Small & mid-cap companies awarded federal contracts via usaspending.gov",
+            text="  Publicly traded companies awarded federal contracts via usaspending.gov",
             font=FONT_SM, bg=BG, fg=DIM,
         ).pack(side="left", pady=(4, 0))
 
-        # ── Body: left controls + right results ───────────────────────
-        body = tk.Frame(outer, bg=BG)
-        body.pack(fill="both", expand=True)
+        # ── Top filter bar ────────────────────────────────────────────
+        bar = tk.Frame(outer, bg=BG_CARD, relief="flat", bd=1)
+        bar.pack(fill="x", pady=(0, 4), ipady=6, ipadx=6)
 
-        # LEFT: filter controls
-        left = tk.Frame(body, bg=BG_CARD, relief="flat", bd=1)
-        left.pack(side="left", fill="y", padx=(0, 10), ipadx=10, ipady=10)
+        tk.Label(bar, text="Search company:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 2))
+        self._govcon_search_var = tk.StringVar()
+        search_entry = tk.Entry(bar, textvariable=self._govcon_search_var, width=22,
+                                bg=BG, fg=FG, insertbackground=FG, relief="flat", bd=1)
+        search_entry.pack(side="left", padx=(0, 12))
+        search_entry.bind("<KeyRelease>", self._govcon_apply_search)
 
-        tk.Label(left, text="Filters", font=FONT_H3, bg=BG_CARD, fg=FG).pack(anchor="w", padx=8, pady=(8, 4))
-
-        tk.Label(left, text="Min Award Size", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w", padx=8)
+        tk.Label(bar, text="Min Award:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
         self._govcon_min_award_var = tk.StringVar(value="$10M")
-        award_opts = ["$10M", "$25M", "$50M", "$100M", "$500M"]
-        award_map = {"$10M": 10_000_000, "$25M": 25_000_000, "$50M": 50_000_000,
-                     "$100M": 100_000_000, "$500M": 500_000_000}
+        award_opts = ["Any", "$10M", "$25M", "$50M", "$100M", "$500M"]
+        award_map = {"Any": 0, "$10M": 10_000_000, "$25M": 25_000_000,
+                     "$50M": 50_000_000, "$100M": 100_000_000, "$500M": 500_000_000}
         self._govcon_award_map = award_map
-        ttk.Combobox(
-            left, textvariable=self._govcon_min_award_var,
-            values=award_opts, state="readonly", width=12,
-        ).pack(anchor="w", padx=8, pady=(0, 8))
+        ttk.Combobox(bar, textvariable=self._govcon_min_award_var,
+                     values=award_opts, state="readonly", width=8).pack(side="left", padx=(0, 12))
 
-        tk.Label(left, text="Days Back", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w", padx=8)
-        self._govcon_days_var = tk.IntVar(value=3)
-        ttk.Spinbox(left, from_=1, to=30, textvariable=self._govcon_days_var, width=8).pack(
-            anchor="w", padx=8, pady=(0, 8))
-
-        tk.Label(left, text="Max Market Cap", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w", padx=8)
-        self._govcon_cap_var = tk.StringVar(value="Mid cap (<$10B)")
-        cap_opts = ["Small cap (<$2B)", "Mid cap (<$10B)", "Both (<$10B)"]
-        cap_map = {"Small cap (<$2B)": 2_000_000_000, "Mid cap (<$10B)": 10_000_000_000,
-                   "Both (<$10B)": 10_000_000_000}
-        self._govcon_cap_map = cap_map
-        ttk.Combobox(
-            left, textvariable=self._govcon_cap_var,
-            values=cap_opts, state="readonly", width=16,
-        ).pack(anchor="w", padx=8, pady=(0, 12))
+        tk.Label(bar, text="Period:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
+        self._govcon_period_var = tk.StringVar(value="3 days")
+        period_opts = ["3 days", "1 week", "2 weeks", "1 month"]
+        period_map = {"3 days": 3, "1 week": 7, "2 weeks": 14, "1 month": 30}
+        self._govcon_period_map = period_map
+        ttk.Combobox(bar, textvariable=self._govcon_period_var,
+                     values=period_opts, state="readonly", width=9).pack(side="left", padx=(0, 12))
 
         self._govcon_scan_btn = tk.Button(
-            left, text="Scan Now", font=FONT_H3,
+            bar, text="Scan Now", font=FONT_H3,
             bg=ACCENT, fg="#000", activebackground="#00b894",
-            relief="flat", padx=10, pady=6,
+            relief="flat", padx=10, pady=4,
             command=self._govcon_run_scan,
         )
-        self._govcon_scan_btn.pack(anchor="w", padx=8, pady=(0, 8))
-
-        self._govcon_status_var = tk.StringVar(value="Not scanned yet")
-        tk.Label(left, textvariable=self._govcon_status_var,
-                 font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=160, justify="left").pack(
-            anchor="w", padx=8, pady=(0, 8))
+        self._govcon_scan_btn.pack(side="left", padx=(0, 8))
 
         if not _GOV_CONTRACTS_AVAILABLE:
-            tk.Label(
-                left,
-                text="gov_contracts module\nnot found.",
-                font=FONT_SM, bg=BG_CARD, fg="#e17055",
-            ).pack(anchor="w", padx=8)
+            tk.Label(bar, text="gov_contracts module not found", font=FONT_SM,
+                     bg=BG_CARD, fg="#e17055").pack(side="left", padx=8)
 
-        # RIGHT: two treeviews
-        right = tk.Frame(body, bg=BG)
-        right.pack(side="left", fill="both", expand=True)
+        # ── Summary bar ───────────────────────────────────────────────
+        self._govcon_summary_var = tk.StringVar(value="Click 'Scan Now' to load contracts")
+        tk.Label(outer, textvariable=self._govcon_summary_var,
+                 font=FONT_SM, bg=BG, fg=DIM, anchor="w").pack(fill="x", pady=(0, 4))
 
-        # Top treeview: all contract alerts
-        tk.Label(right, text="Recent Contract Awards", font=FONT_H3, bg=BG, fg=FG).pack(anchor="w", pady=(0, 4))
+        # ── Main treeview ─────────────────────────────────────────────
+        gc_tree_frame = tk.Frame(outer, bg=BG)
+        gc_tree_frame.pack(fill="both", expand=True, pady=(0, 4))
 
-        gc_tree_frame = tk.Frame(right, bg=BG)
-        gc_tree_frame.pack(fill="both", expand=True, pady=(0, 8))
-
-        gc_cols = ("ticker", "company", "award", "description", "date", "mktcap")
-        self._govcon_tree = ttk.Treeview(
-            gc_tree_frame, columns=gc_cols, show="headings", height=12,
-        )
-        gc_sb = ttk.Scrollbar(gc_tree_frame, orient="vertical", command=self._govcon_tree.yview)
-        self._govcon_tree.configure(yscrollcommand=gc_sb.set)
+        gc_cols = ("ticker", "company", "award", "agency", "date", "mktcap")
+        self._govcon_tree = ttk.Treeview(gc_tree_frame, columns=gc_cols, show="headings", height=18)
+        gc_sb_y = ttk.Scrollbar(gc_tree_frame, orient="vertical", command=self._govcon_tree.yview)
+        gc_sb_x = ttk.Scrollbar(gc_tree_frame, orient="horizontal", command=self._govcon_tree.xview)
+        self._govcon_tree.configure(yscrollcommand=gc_sb_y.set, xscrollcommand=gc_sb_x.set)
+        gc_sb_y.pack(side="right", fill="y")
+        gc_sb_x.pack(side="bottom", fill="x")
         self._govcon_tree.pack(side="left", fill="both", expand=True)
-        gc_sb.pack(side="right", fill="y")
 
-        col_widths = {"ticker": 70, "company": 220, "award": 90, "description": 260, "date": 90, "mktcap": 90}
+        col_widths = {"ticker": 70, "company": 240, "award": 90, "agency": 200, "date": 90, "mktcap": 90}
         col_labels = {"ticker": "Ticker", "company": "Company", "award": "Award $",
-                      "description": "Description", "date": "Date", "mktcap": "Mkt Cap"}
+                      "agency": "Awarding Agency", "date": "Date", "mktcap": "Mkt Cap"}
         for c in gc_cols:
-            self._govcon_tree.heading(c, text=col_labels[c])
+            self._govcon_tree.heading(c, text=col_labels[c],
+                                      command=lambda col=c: self._govcon_sort_col(col))
             self._govcon_tree.column(c, width=col_widths[c], minwidth=50, anchor="w")
 
+        self._govcon_tree.tag_configure("watchlist", foreground="#fdcb6e")
         self._govcon_tree.bind("<Double-1>", self._govcon_on_double_click)
+        self._govcon_tree.bind("<<TreeviewSelect>>", self._govcon_on_select)
 
-        # Bottom treeview: watchlist matches
-        tk.Label(right, text="Watchlist Matches", font=FONT_H3, bg=BG, fg="#fdcb6e").pack(
-            anchor="w", pady=(4, 4))
+        # ── Description detail panel ──────────────────────────────────
+        desc_frame = tk.Frame(outer, bg=BG_CARD, relief="flat", bd=1)
+        desc_frame.pack(fill="x", ipady=6, ipadx=8)
+        tk.Label(desc_frame, text="Description:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(
+            side="left", padx=(4, 6))
+        self._govcon_desc_var = tk.StringVar(value="Select a row to see the full contract description")
+        tk.Label(desc_frame, textvariable=self._govcon_desc_var, font=FONT_SM,
+                 bg=BG_CARD, fg=FG, wraplength=900, justify="left", anchor="w").pack(
+            side="left", fill="x", expand=True)
 
-        wl_tree_frame = tk.Frame(right, bg=BG)
-        wl_tree_frame.pack(fill="both", expand=True)
-
-        self._govcon_wl_tree = ttk.Treeview(
-            wl_tree_frame, columns=gc_cols, show="headings", height=6,
-        )
-        wl_sb = ttk.Scrollbar(wl_tree_frame, orient="vertical", command=self._govcon_wl_tree.yview)
-        self._govcon_wl_tree.configure(yscrollcommand=wl_sb.set)
-        self._govcon_wl_tree.pack(side="left", fill="both", expand=True)
-        wl_sb.pack(side="right", fill="y")
-
-        for c in gc_cols:
-            self._govcon_wl_tree.heading(c, text=col_labels[c])
-            self._govcon_wl_tree.column(c, width=col_widths[c], minwidth=50, anchor="w")
-
-        self._govcon_wl_tree.bind("<Double-1>", self._govcon_on_wl_double_click)
+        # legacy status var (used by scan runner)
+        self._govcon_status_var = tk.StringVar(value="")
 
     def _govcon_run_scan(self, auto=False):
         """Run the USASpending scan in a background thread."""
@@ -11290,22 +11265,20 @@ class StockPredictorApp(tk.Tk):
             return
         self._govcon_scanning = True
         self._govcon_scan_btn.config(state="disabled", text="Scanning…")
-        self._govcon_status_var.set("Scanning usaspending.gov…")
+        self._govcon_summary_var.set("Scanning usaspending.gov…")
 
         min_award = self._govcon_award_map.get(self._govcon_min_award_var.get(), 10_000_000)
-        days_back = self._govcon_days_var.get()
-        max_cap = self._govcon_cap_map.get(self._govcon_cap_var.get(), 10_000_000_000)
+        days_back = self._govcon_period_map.get(self._govcon_period_var.get(), 3)
 
         def _worker():
             try:
                 alerts = get_contract_alerts(
                     min_award_usd=min_award,
                     days_back=days_back,
-                    max_market_cap=max_cap,
                 )
             except Exception as exc:
                 alerts = []
-                self.after(0, lambda: self._govcon_status_var.set(f"Scan error: {exc}"))
+                self.after(0, lambda: self._govcon_summary_var.set(f"Scan error: {exc}"))
             self.after(0, lambda: self._govcon_on_scan_done(alerts, auto=auto))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -11315,51 +11288,86 @@ class StockPredictorApp(tk.Tk):
         self._govcon_scanning = False
         self._govcon_scan_btn.config(state="normal", text="Scan Now")
 
-        now_str = dt.datetime.now().strftime("%H:%M:%S")
-        self._govcon_status_var.set(f"Last scan: {now_str} — {len(alerts)} results")
-
-        # Populate main treeview
-        for row in self._govcon_tree.get_children():
-            self._govcon_tree.delete(row)
-
-        watchlist_tickers = {w["ticker"] for w in self._watchlist}
-        new_alerts = []
-
-        for a in alerts:
-            desc_short = a.description[:60] + "…" if len(a.description) > 60 else a.description
-            self._govcon_tree.insert("", "end", values=(
-                a.ticker, a.company_name, a.award_amount_fmt, desc_short, a.date, a.market_cap_fmt,
-            ))
-            if a.award_id and a.award_id not in self._govcon_seen_ids:
-                new_alerts.append(a)
-            if a.award_id:
-                self._govcon_seen_ids.add(a.award_id)
-
-        # Populate watchlist matches treeview
-        for row in self._govcon_wl_tree.get_children():
-            self._govcon_wl_tree.delete(row)
-
-        for a in alerts:
-            if a.ticker in watchlist_tickers:
-                desc_short = a.description[:60] + "…" if len(a.description) > 60 else a.description
-                self._govcon_wl_tree.insert("", "end", values=(
-                    a.ticker, a.company_name, a.award_amount_fmt, desc_short, a.date, a.market_cap_fmt,
-                ))
-
         self._govcon_alerts = alerts
+        self._govcon_row_descs = {}
 
-        # Popup for new awards during auto-refresh; always popup watchlist matches
+        now_str = dt.datetime.now().strftime("%H:%M:%S")
+        total = sum(a.award_amount for a in alerts)
+        total_fmt = (f"${total / 1_000_000_000:.1f}B" if total >= 1e9
+                     else f"${total / 1_000_000:.0f}M" if total >= 1e6 else f"${total:,.0f}")
+        self._govcon_summary_var.set(
+            f"{len(alerts)} contracts  ·  Total: {total_fmt}  ·  Last scan: {now_str}"
+            + ("  ★ = watchlist match" if any(a.ticker in {w['ticker'] for w in self._watchlist}
+                                              for a in alerts) else "")
+        )
+
+        self._govcon_populate_tree(alerts)
+
+        # Popup for first new award on auto-refresh
         if auto:
-            for a in new_alerts:
-                is_watchlist = a.ticker in watchlist_tickers
-                if is_watchlist or True:  # notify for all new awards
+            watchlist_tickers = {w["ticker"] for w in self._watchlist}
+            for a in alerts:
+                if a.award_id and a.award_id not in self._govcon_seen_ids:
+                    self._govcon_seen_ids.add(a.award_id)
                     self._govcon_show_popup(a)
-                    break  # show one popup max per refresh to avoid spam
+                    break
+            for a in alerts:
+                if a.award_id:
+                    self._govcon_seen_ids.add(a.award_id)
+        else:
+            for a in alerts:
+                if a.award_id:
+                    self._govcon_seen_ids.add(a.award_id)
 
         # Schedule next auto-refresh (30 minutes)
         if self._govcon_after_id:
             self.after_cancel(self._govcon_after_id)
         self._govcon_after_id = self.after(30 * 60 * 1000, lambda: self._govcon_run_scan(auto=True))
+
+    def _govcon_populate_tree(self, alerts):
+        """Populate the treeview from a list of ContractAlert objects."""
+        for row in self._govcon_tree.get_children():
+            self._govcon_tree.delete(row)
+        self._govcon_row_descs = {}
+
+        watchlist_tickers = {w["ticker"] for w in self._watchlist}
+        search = self._govcon_search_var.get().lower().strip()
+
+        for a in alerts:
+            if search and search not in a.company_name.lower() and search not in a.ticker.lower():
+                continue
+            tags = ("watchlist",) if a.ticker in watchlist_tickers else ()
+            iid = self._govcon_tree.insert("", "end", tags=tags, values=(
+                a.ticker, a.company_name, a.award_amount_fmt,
+                a.awarding_agency, a.date, a.market_cap_fmt,
+            ))
+            self._govcon_row_descs[iid] = a.description
+
+    def _govcon_apply_search(self, *_):
+        """Filter the visible rows by the company search entry (no re-scan)."""
+        self._govcon_populate_tree(self._govcon_alerts)
+
+    def _govcon_sort_col(self, col):
+        """Sort the treeview by the clicked column header (toggle asc/desc)."""
+        data = [(self._govcon_tree.set(iid, col), iid)
+                for iid in self._govcon_tree.get_children("")]
+        reverse = getattr(self, f"_govcon_sort_rev_{col}", False)
+        try:
+            data.sort(key=lambda x: float(x[0].replace("$", "").replace("B", "e9")
+                                          .replace("M", "e6").replace(",", "").replace("N/A", "0")),
+                      reverse=reverse)
+        except ValueError:
+            data.sort(key=lambda x: x[0].lower(), reverse=reverse)
+        for idx, (_, iid) in enumerate(data):
+            self._govcon_tree.move(iid, "", idx)
+        setattr(self, f"_govcon_sort_rev_{col}", not reverse)
+
+    def _govcon_on_select(self, event):
+        """Show the full description of the selected row in the detail panel."""
+        sel = self._govcon_tree.selection()
+        if sel:
+            desc = self._govcon_row_descs.get(sel[0], "")
+            self._govcon_desc_var.set(desc or "No description available")
 
     def _govcon_show_popup(self, alert):
         """Show a popup notification for a new contract award."""
@@ -11367,6 +11375,7 @@ class StockPredictorApp(tk.Tk):
             f"Ticker:  {alert.ticker}\n"
             f"Company: {alert.company_name}\n"
             f"Awarded: {alert.award_amount_fmt}\n"
+            f"Agency:  {alert.awarding_agency}\n"
             f"Date:    {alert.date}\n\n"
             f"{alert.description[:180]}"
         )
@@ -11385,17 +11394,6 @@ class StockPredictorApp(tk.Tk):
         if not sel:
             return
         ticker = self._govcon_tree.item(sel[0], "values")[0]
-        if ticker:
-            self._ticker_var.set(ticker)
-            self._ticker = ticker
-            self._nb.select(self._tab_dash)
-            self._run_analysis()
-
-    def _govcon_on_wl_double_click(self, event):
-        sel = self._govcon_wl_tree.selection()
-        if not sel:
-            return
-        ticker = self._govcon_wl_tree.item(sel[0], "values")[0]
         if ticker:
             self._ticker_var.set(ticker)
             self._ticker = ticker
