@@ -11173,15 +11173,15 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG, fg=DIM,
         ).pack(side="left", pady=(4, 0))
 
-        # ── Top filter bar ────────────────────────────────────────────
+        # ── Top filter bar (row 1) ────────────────────────────────────
         bar = tk.Frame(outer, bg=BG_CARD, relief="flat", bd=1)
-        bar.pack(fill="x", pady=(0, 4), ipady=6, ipadx=6)
+        bar.pack(fill="x", pady=(0, 2), ipady=6, ipadx=6)
 
-        tk.Label(bar, text="Search company:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 2))
+        tk.Label(bar, text="Search:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 2))
         self._govcon_search_var = tk.StringVar()
-        search_entry = tk.Entry(bar, textvariable=self._govcon_search_var, width=22,
+        search_entry = tk.Entry(bar, textvariable=self._govcon_search_var, width=18,
                                 bg=BG, fg=FG, insertbackground=FG, relief="flat", bd=1)
-        search_entry.pack(side="left", padx=(0, 12))
+        search_entry.pack(side="left", padx=(0, 10))
         search_entry.bind("<KeyRelease>", self._govcon_apply_search)
 
         tk.Label(bar, text="Min Award:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
@@ -11191,7 +11191,7 @@ class StockPredictorApp(tk.Tk):
                      "$50M": 50_000_000, "$100M": 100_000_000, "$500M": 500_000_000}
         self._govcon_award_map = award_map
         ttk.Combobox(bar, textvariable=self._govcon_min_award_var,
-                     values=award_opts, state="readonly", width=8).pack(side="left", padx=(0, 12))
+                     values=award_opts, state="readonly", width=7).pack(side="left", padx=(0, 10))
 
         tk.Label(bar, text="Period:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
         self._govcon_period_var = tk.StringVar(value="FY 2026")
@@ -11199,7 +11199,7 @@ class StockPredictorApp(tk.Tk):
         period_map = {"FY 2026": 0, "30 days": 30, "2 weeks": 14, "1 week": 7, "3 days": 3}
         self._govcon_period_map = period_map
         ttk.Combobox(bar, textvariable=self._govcon_period_var,
-                     values=period_opts, state="readonly", width=9).pack(side="left", padx=(0, 12))
+                     values=period_opts, state="readonly", width=9).pack(side="left", padx=(0, 10))
 
         self._govcon_scan_btn = tk.Button(
             bar, text="Scan Now", font=FONT_H3,
@@ -11221,6 +11221,37 @@ class StockPredictorApp(tk.Tk):
         if not _GOV_CONTRACTS_AVAILABLE:
             tk.Label(bar, text="gov_contracts module not found", font=FONT_SM,
                      bg=BG_CARD, fg="#e17055").pack(side="left", padx=8)
+
+        # ── Stock signal filters (row 2) ──────────────────────────────
+        bar2 = tk.Frame(outer, bg=BG_CARD, relief="flat", bd=1)
+        bar2.pack(fill="x", pady=(0, 4), ipady=5, ipadx=6)
+
+        tk.Label(bar2, text="Cap Size:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(8, 2))
+        self._govcon_cap_var = tk.StringVar(value="Any")
+        cap_opts = ["Any", "Ticker Only", "Small (<$2B)", "Mid ($2B–$10B)", "Large (>$10B)"]
+        ttk.Combobox(bar2, textvariable=self._govcon_cap_var,
+                     values=cap_opts, state="readonly", width=14).pack(side="left", padx=(0, 10))
+        self._govcon_cap_var.trace_add("write", self._govcon_apply_search)
+
+        tk.Label(bar2, text="Contract/Cap:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
+        self._govcon_ratio_var = tk.StringVar(value="Any")
+        ratio_opts = ["Any", ">10%", ">25%", ">50%", ">100%"]
+        ttk.Combobox(bar2, textvariable=self._govcon_ratio_var,
+                     values=ratio_opts, state="readonly", width=8).pack(side="left", padx=(0, 10))
+        self._govcon_ratio_var.trace_add("write", self._govcon_apply_search)
+
+        tk.Label(bar2, text="Sector:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 2))
+        self._govcon_sector_var = tk.StringVar(value="Any")
+        sector_opts = ["Any", "Defense", "Tech", "Health", "Energy", "Space"]
+        ttk.Combobox(bar2, textvariable=self._govcon_sector_var,
+                     values=sector_opts, state="readonly", width=9).pack(side="left", padx=(0, 10))
+        self._govcon_sector_var.trace_add("write", self._govcon_apply_search)
+
+        tk.Label(
+            bar2,
+            text="Contract/Cap ratio = award ÷ market cap  (signals where contract is large relative to company size)",
+            font=FONT_SM, bg=BG_CARD, fg=DIM,
+        ).pack(side="left", padx=(8, 0))
 
         # ── Summary bar ───────────────────────────────────────────────
         self._govcon_summary_var = tk.StringVar(value="Click 'Scan Now' to load contracts")
@@ -11376,6 +11407,57 @@ class StockPredictorApp(tk.Tk):
                 self.after_cancel(self._govcon_after_id)
             self._govcon_after_id = self.after(30 * 60 * 1000, lambda: self._govcon_run_scan(auto=True))
 
+    _SECTOR_KEYWORDS = {
+        "Defense": {"defense", "army", "navy", "marine", "air force", "darpa", "pentagon",
+                    "military", "weapon", "missile", "combat", "soldier", "warfare"},
+        "Tech":    {"technology", "software", "cyber", "digital", "data", "cloud", "computing",
+                    "information", "network", "intelligence", "satellite", "electronic"},
+        "Health":  {"health", "medical", "hospital", "pharma", "drug", "vaccine", "clinical",
+                    "biomedical", "surgery", "patient", "care", "dental", "nursing"},
+        "Energy":  {"energy", "nuclear", "oil", "gas", "power", "electric", "fuel",
+                    "renewable", "solar", "wind", "petroleum", "reactor"},
+        "Space":   {"space", "nasa", "launch", "orbit", "spacecraft", "rocket", "satellite",
+                    "astro", "lunar", "mars", "cosmos"},
+    }
+
+    def _govcon_passes_filters(self, a) -> bool:
+        """Return True if alert passes all active stock-signal filters."""
+        cap_f = self._govcon_cap_var.get()
+        ratio_f = self._govcon_ratio_var.get()
+        sector_f = self._govcon_sector_var.get()
+
+        # Cap size filter
+        if cap_f != "Any":
+            if not a.ticker:
+                return False
+            cap = a.market_cap
+            if cap_f == "Ticker Only":
+                pass  # ticker exists, already checked
+            elif cap_f == "Small (<$2B)" and not (0 < cap < 2_000_000_000):
+                return False
+            elif cap_f == "Mid ($2B–$10B)" and not (2_000_000_000 <= cap <= 10_000_000_000):
+                return False
+            elif cap_f == "Large (>$10B)" and not (cap > 10_000_000_000):
+                return False
+
+        # Contract/Cap ratio filter
+        if ratio_f != "Any":
+            if not a.ticker or not a.market_cap:
+                return False
+            ratio = a.award_amount / a.market_cap
+            thresholds = {">10%": 0.10, ">25%": 0.25, ">50%": 0.50, ">100%": 1.00}
+            if ratio < thresholds.get(ratio_f, 0):
+                return False
+
+        # Sector filter
+        if sector_f != "Any":
+            keywords = self._SECTOR_KEYWORDS.get(sector_f, set())
+            haystack = (a.awarding_agency + " " + a.description).lower()
+            if not any(kw in haystack for kw in keywords):
+                return False
+
+        return True
+
     def _govcon_populate_tree(self, alerts):
         """Populate the treeview from a list of ContractAlert objects."""
         for row in self._govcon_tree.get_children():
@@ -11384,9 +11466,12 @@ class StockPredictorApp(tk.Tk):
 
         watchlist_tickers = {w["ticker"] for w in self._watchlist}
         search = self._govcon_search_var.get().lower().strip()
+        shown = 0
 
         for a in alerts:
             if search and search not in a.company_name.lower() and search not in a.ticker.lower():
+                continue
+            if not self._govcon_passes_filters(a):
                 continue
             tags = ("watchlist",) if a.ticker in watchlist_tickers else ()
             iid = self._govcon_tree.insert("", "end", tags=tags, values=(
@@ -11394,6 +11479,23 @@ class StockPredictorApp(tk.Tk):
                 a.awarding_agency, a.date, a.market_cap_fmt,
             ))
             self._govcon_row_descs[iid] = a.description
+            shown += 1
+
+        # Update summary to reflect filtered count
+        total = sum(a.award_amount for a in alerts)
+        total_fmt = (f"${total / 1_000_000_000:.1f}B" if total >= 1e9
+                     else f"${total / 1_000_000:.0f}M" if total >= 1e6 else f"${total:,.0f}")
+        cur = getattr(self, "_govcon_summary_var", None)
+        if cur:
+            base = self._govcon_summary_var.get().split("  ·  Last scan")[0].split("  ·  ")[0]
+            suffix = ""
+            try:
+                suffix = "  ·  Last scan" + self._govcon_summary_var.get().split("  ·  Last scan")[1]
+            except IndexError:
+                pass
+            self._govcon_summary_var.set(
+                f"{shown} shown ({len(alerts)} loaded)  ·  Total: {total_fmt}{suffix}"
+            )
 
     def _govcon_append_tree(self, alerts):
         """Append new alerts to the treeview without clearing existing rows."""
@@ -11401,6 +11503,8 @@ class StockPredictorApp(tk.Tk):
         search = self._govcon_search_var.get().lower().strip()
         for a in alerts:
             if search and search not in a.company_name.lower() and search not in a.ticker.lower():
+                continue
+            if not self._govcon_passes_filters(a):
                 continue
             tags = ("watchlist",) if a.ticker in watchlist_tickers else ()
             iid = self._govcon_tree.insert("", "end", tags=tags, values=(
