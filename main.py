@@ -8460,6 +8460,7 @@ class StockPredictorApp(tk.Tk):
         self._tab_chat = tk.Frame(self._nb, bg=BG)
         self._tab_investors = tk.Frame(self._nb, bg=BG)
         self._tab_govcon = tk.Frame(self._nb, bg=BG)
+        self._tab_long_game = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_momentum, text="  Momentum  ")
@@ -8469,6 +8470,7 @@ class StockPredictorApp(tk.Tk):
         self._nb.add(self._tab_chat, text="  Chat  ")
         self._nb.add(self._tab_investors, text="  Investors  ")
         self._nb.add(self._tab_govcon, text="  Gov Contracts  ")
+        self._nb.add(self._tab_long_game, text="  Long Game  ")
         self._nb.select(self._tab_momentum)  # Momentum tab is the launch screen
 
         self._build_screener()
@@ -8481,6 +8483,8 @@ class StockPredictorApp(tk.Tk):
         self._build_chat()
         self._build_investors_tab()
         self._build_govcon()
+        import long_game as _lg
+        _lg.build_long_game_tab(self, self._tab_long_game)
         # Insider report + detailed valuation live on Overview (scroll below summary).
         self._build_insider(self._dash_inner)
         self._build_valuation(self._dash_inner)
