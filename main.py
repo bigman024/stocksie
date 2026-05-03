@@ -737,7 +737,8 @@ def compose_niche_summary_text(
             src = (n.get("source") or "").strip() or "?"
             sent = _simple_sentiment(t + " " + (n.get("summary") or ""))
             icon = "▲" if sent == "POSITIVE" else "▼" if sent == "NEGATIVE" else "●"
-            lines.append(f"  {icon} [{src}] {t[:220]}{'…' if len(t) > 220 else ''}")
+            conf = n.get("sentiment_confidence", "LOW")
+            lines.append(f"  {icon} [{src}] [{conf} confidence] {t[:200]}{'…' if len(t) > 200 else ''}")
     else:
         lines.append("No news items in this run — run analysis again or check connectivity.")
 
@@ -956,7 +957,7 @@ def compose_prediction_summary_text(
     lines.append(f"Stance tag (keyword scan of headlines in this app): {news_stance}.")
     lines.append(f"Narrative: {stance_summary}")
     if news_items:
-        lines.append("Sample headlines (most recent in feed; ▲/▼/● = rough sentiment tag):")
+        lines.append("Sample headlines (most recent in feed; ▲/▼/● = rough sentiment tag; HIGH/MED/LOW = signal confidence):")
         for n in news_items[:10]:
             t = (n.get("title") or "").strip()
             if not t:
@@ -965,7 +966,8 @@ def compose_prediction_summary_text(
             sent = _simple_sentiment(blob)
             icon = "▲" if sent == "POSITIVE" else "▼" if sent == "NEGATIVE" else "●"
             src = (n.get("source") or "").strip() or "?"
-            lines.append(f"  {icon} [{src}] {t[:200]}{'…' if len(t) > 200 else ''}")
+            conf = n.get("sentiment_confidence", "LOW")
+            lines.append(f"  {icon} [{src}] [{conf}] {t[:195]}{'…' if len(t) > 195 else ''}")
     else:
         lines.append("No headlines were available for this run.")
     lines.append("")
@@ -2793,6 +2795,45 @@ def _is_buy(row):
     return any(k in txt for k in ("purchase", "buy", "acqui", "award"))
 
 
+def _is_open_market_buy(row):
+    """True only for discretionary open-market purchases — excludes awards, exercises, grants."""
+    txt = str(row.get("transaction_type", "")).lower()
+    # Exclude automatic/non-discretionary transactions
+    if any(k in txt for k in ("10b5", "exercise", "option", "grant", "award",
+                               "tax", "withhold", "gift", "inherit", "planned")):
+        return False
+    return any(k in txt for k in ("purchase", "buy", "open market"))
+
+
+def _is_open_market_sell(row):
+    """True only for discretionary open-market sales — excludes option exercises, 10b5-1, tax withholding."""
+    txt = str(row.get("transaction_type", "")).lower()
+    if any(k in txt for k in ("10b5", "exercise", "option", "tax", "withhold",
+                               "grant", "planned", "automatic")):
+        return False
+    return any(k in txt for k in ("sale", "sell", "dispos", "open market"))
+
+
+def _classify_trade_type(row) -> str:
+    """Return a human-readable label for the trade type."""
+    txt = str(row.get("transaction_type", "")).lower()
+    if "10b5" in txt or "planned" in txt or "automatic" in txt:
+        return "10b5-1 Plan (auto)"
+    if "exercise" in txt or "option" in txt:
+        return "Option Exercise"
+    if "grant" in txt or "award" in txt:
+        return "Grant/Award"
+    if "tax" in txt or "withhold" in txt:
+        return "Tax Withholding"
+    if "gift" in txt or "inherit" in txt:
+        return "Gift/Inheritance"
+    if any(k in txt for k in ("purchase", "buy", "open market buy")):
+        return "Open-Market Buy"
+    if any(k in txt for k in ("sale", "sell", "dispos")):
+        return "Open-Market Sell"
+    return str(row.get("transaction_type", "Unknown")).strip()[:30]
+
+
 def _detect_cluster_trades(insider_df, window_days=7, min_cluster=3):
     flags = []
     if "insider_name" not in insider_df.columns:
@@ -4550,6 +4591,40 @@ PRICE_JUMP_THRESHOLD_PCT = 15.0  # % 1-day change that triggers the price-jump a
 FONT_MONO_SM = ("Consolas", 9)
 
 
+class _Tooltip:
+    """Dark-themed hover tooltip for any Tkinter widget."""
+    def __init__(self, widget, text):
+        self._widget = widget
+        self._text = text
+        self._win = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+
+    def _show(self, event=None):
+        if self._win:
+            return
+        x = self._widget.winfo_rootx() + 20
+        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
+        self._win = tw = tk.Toplevel(self._widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tk.Label(tw, text=self._text, font=FONT_XS, bg=BG_CARD, fg=FG,
+                 relief="flat", padx=8, pady=5, wraplength=340,
+                 justify="left", bd=1, highlightthickness=1,
+                 highlightbackground=BG_CARD_BORDER).pack()
+
+    def _hide(self, event=None):
+        if self._win:
+            self._win.destroy()
+            self._win = None
+
+
+def _tip(widget, text):
+    """Attach a hover tooltip to widget. Returns widget for chaining."""
+    _Tooltip(widget, text)
+    return widget
+
+
 def _make_card(parent, title=None, title_fg=None, padx=16, pady=12,
                border_color=BG_CARD_BORDER, bg=BG_CARD, fill="x",
                expand=False, margin_x=12, margin_y=4, side="top"):
@@ -4705,6 +4780,14 @@ def fetch_news_impl(ticker: str, company_name: str = "") -> List[dict]:
             logger.debug("Finviz news fetch failed for %s: %s", ticker, exc)
 
     _fill_empty_news_summaries_from_google(news_items)
+
+    # Attach sentiment confidence score to each item
+    from market_news import _sentiment_confidence as _snc
+    for _ni in news_items:
+        try:
+            _ni["sentiment_confidence"] = _snc(_ni.get("title", ""), _ni.get("summary", ""))
+        except Exception:
+            _ni["sentiment_confidence"] = "LOW"
 
     logger.info("Fetched %d news items for %s", len(news_items), ticker)
     return news_items[:20]  # Cap at 20 — enough for sentiment + overview
@@ -5616,22 +5699,36 @@ def generate_analysis_narrative(
             recent_90d = recent_90d[
                 recent_90d["date"] >= (dt.datetime.now() - dt.timedelta(days=90))]
 
+        # All activity (for overview counts)
         buys = recent_90d[recent_90d.apply(_is_buy, axis=1)] if not recent_90d.empty else pd.DataFrame()
         sells = recent_90d[~recent_90d.apply(_is_buy, axis=1)] if not recent_90d.empty else pd.DataFrame()
 
+        # Open-market only (for signal calculation)
+        om_buys = recent_90d[recent_90d.apply(_is_open_market_buy, axis=1)] if not recent_90d.empty else pd.DataFrame()
+        om_sells = recent_90d[recent_90d.apply(_is_open_market_sell, axis=1)] if not recent_90d.empty else pd.DataFrame()
+
         total_buy_val = buys["value"].sum() if "value" in buys.columns and not buys.empty else 0
         total_sell_val = sells["value"].sum() if "value" in sells.columns and not sells.empty else 0
+        om_buy_val = om_buys["value"].sum() if "value" in om_buys.columns and not om_buys.empty else 0
+        om_sell_val = om_sells["value"].sum() if "value" in om_sells.columns and not om_sells.empty else 0
 
         lines.append(f"  ── 90-DAY OVERVIEW ──")
-        lines.append(f"    Purchases: {len(buys)} trades totaling ${total_buy_val:,.0f}")
-        lines.append(f"    Sales:     {len(sells)} trades totaling ${total_sell_val:,.0f}")
-        net = len(buys) - len(sells)
-        net_val = total_buy_val - total_sell_val
-        lines.append(f"    Net flow:  {'+' if net_val > 0 else ''}{net_val:,.0f} "
-                     f"({'net buying' if net_val > 0 else 'net selling' if net_val < 0 else 'balanced'})")
+        lines.append(f"    All transactions: {len(buys)} purchases, {len(sells)} sales")
+        lines.append(f"    Open-market only (signal-quality): {len(om_buys)} buys (${om_buy_val:,.0f}), "
+                     f"{len(om_sells)} sells (${om_sell_val:,.0f})")
+
+        # Signal derived from open-market transactions only
+        if om_buys.empty and om_sells.empty:
+            lines.append("    Insider signal: No signal — no open-market activity in 90 days")
+        elif len(om_buys) > len(om_sells) and om_buy_val > om_sell_val:
+            lines.append("    Insider signal: BULLISH (open-market buys dominate)")
+        elif len(om_sells) > len(om_buys) and om_sell_val > om_buy_val:
+            lines.append("    Insider signal: BEARISH (open-market sells dominate)")
+        else:
+            lines.append("    Insider signal: NEUTRAL (mixed open-market activity)")
         lines.append("")
 
-        # Detailed trade log
+        # Detailed trade log with type labels
         if not buys.empty and "insider_name" in buys.columns:
             lines.append("  ── KEY INSIDER PURCHASES ──")
             lines.append("")
@@ -5641,8 +5738,10 @@ def generate_analysis_narrative(
                 val = row.get("value", 0)
                 date_str = pd.to_datetime(row.get("date")).strftime("%Y-%m-%d") if pd.notna(row.get("date")) else "N/A"
                 shares = row.get("shares", 0)
+                trade_type = _classify_trade_type(row)
+                signal_note = " [counts as signal]" if _is_open_market_buy(row) else " [excluded from signal]"
                 lines.append(f"    ▲ {nm}")
-                lines.append(f"      Title: {tl}")
+                lines.append(f"      Title: {tl}  |  Type: {trade_type}{signal_note}")
                 lines.append(f"      Date: {date_str}  |  Value: ${val:,.0f}  |  Shares: {shares:,.0f}")
                 lines.append("")
 
@@ -5655,8 +5754,10 @@ def generate_analysis_narrative(
                 val = row.get("value", 0)
                 date_str = pd.to_datetime(row.get("date")).strftime("%Y-%m-%d") if pd.notna(row.get("date")) else "N/A"
                 shares = row.get("shares", 0)
+                trade_type = _classify_trade_type(row)
+                signal_note = " [counts as signal]" if _is_open_market_sell(row) else " [excluded from signal]"
                 lines.append(f"    ▼ {nm}")
-                lines.append(f"      Title: {tl}")
+                lines.append(f"      Title: {tl}  |  Type: {trade_type}{signal_note}")
                 lines.append(f"      Date: {date_str}  |  Value: ${val:,.0f}  |  Shares: {shares:,.0f}")
                 lines.append("")
 
@@ -6260,6 +6361,13 @@ def _overview_one_line_action(
     return f"► {verb} — {why} {na}"
 
 
+def _sig(good: bool, reason: str) -> str:
+    """Return a compact inline signal tag."""
+    tag = "OK" if good else "!"
+    icon = "[+]" if good else "[-]"
+    return f"  {icon} {reason}"
+
+
 def _format_extended_company_overview(
     info: Dict[str, Any],
     ticker: str,
@@ -6358,6 +6466,10 @@ def _format_extended_company_overview(
     rep_legal = len(rep.get("Legal / regulatory / courts", []) or [])
     any_rep = any(rep[k] for k in rep)
     if any_rep:
+        _rep_legal_count = len(rep.get("Legal / regulatory / courts", []) or [])
+        _news_banner = f"News signal: {rep_total} reputation headline(s) found"
+        _news_banner += _sig(_rep_legal_count == 0, "no legal/regulatory headlines detected -- reputation risk appears low" if _rep_legal_count == 0 else f"{_rep_legal_count} legal/regulatory headline(s) detected -- regulatory risk is elevated")
+        lines.append(_news_banner)
         for cat, items in rep.items():
             if not items:
                 continue
@@ -6365,8 +6477,9 @@ def _format_extended_company_overview(
             lines.extend(items)
     else:
         lines.append(
-            "No headlines in the current news batch matched reputation keywords — "
-            "still check Glassdoor / Indeed / BBB / SEC and use “View all news” on the dashboard."
+            "No headlines in the current news batch matched reputation keywords -- "
+            "still check Glassdoor / Indeed / BBB / SEC and use View all news on the dashboard."
+            + _sig(True, "no negative reputation headlines in current news feed")
         )
     cname = (info.get("long_name") or info.get("name") or ticker).strip()
     lines.append("")
@@ -6375,13 +6488,21 @@ def _format_extended_company_overview(
         lines.append(f"  • {label}: {url}")
     ins_s = _overview_fmt_ownership_pct(info.get("heldPercentInsiders"))
     inst_s = _overview_fmt_ownership_pct(info.get("heldPercentInstitutions"))
+    _ins_raw = _overview_coerce_float(info.get("heldPercentInsiders"))
+    _inst_raw = _overview_coerce_float(info.get("heldPercentInstitutions"))
     if ins_s or inst_s:
         lines.append("")
         lines.append("Ownership (data vendor / Yahoo quote fields — not reputation):")
         if ins_s:
-            lines.append(f"  • Insiders: {ins_s}")
+            _insline = f"  • Insiders: {ins_s}"
+            if _ins_raw is not None:
+                _insline += _sig(_ins_raw > 0.05, "insiders own 5%+ -- management has skin in the game" if _ins_raw > 0.05 else "low insider ownership -- less alignment between management and shareholders")
+            lines.append(_insline)
         if inst_s:
-            lines.append(f"  • Institutions: {inst_s}")
+            _instline = f"  • Institutions: {inst_s}"
+            if _inst_raw is not None:
+                _instline += _sig(_inst_raw > 0.50, "majority institutional ownership signals broad professional confidence" if _inst_raw > 0.50 else "low institutional ownership may mean less analyst coverage and liquidity")
+            lines.append(_instline)
 
     _hdr("FINANCIALS & VALUATION RATIOS (AS REPORTED / TRAILING)")
     mc = _overview_coerce_float(info.get("market_cap") or info.get("marketCap"))
@@ -6393,9 +6514,14 @@ def _format_extended_company_overview(
     etr = _overview_coerce_float(info.get("enterpriseToRevenue"))
     ete = _overview_coerce_float(info.get("enterpriseToEbitda"))
     if etr is not None:
-        lines.append(f"EV / revenue: {etr:.2f}")
+        _etr_sig = _sig(etr < 5, "low revenue multiple leaves room for upside" if etr < 5 else "high multiple means market already prices in strong growth")
+        lines.append(f"EV / revenue: {etr:.2f}" + _etr_sig)
     if ete is not None:
-        lines.append(f"EV / EBITDA: {ete:.2f}")
+        _ete_sig = _sig(ete < 15, "below-average EBITDA multiple suggests reasonable valuation" if ete < 15 else "elevated EV/EBITDA means the stock is priced for perfection")
+        lines.append(f"EV / EBITDA: {ete:.2f}" + _ete_sig)
+    _fcf_val = _overview_coerce_float(info.get("freeCashflow"))
+    _debt_val = _overview_coerce_float(info.get("totalDebt"))
+    _cash_val = _overview_coerce_float(info.get("totalCash"))
     for label, key in (
         ("Revenue (total)", "totalRevenue"),
         ("Gross profit", "grossProfits"),
@@ -6407,38 +6533,78 @@ def _format_extended_company_overview(
     ):
         v = _overview_coerce_float(info.get(key))
         if v:
-            lines.append(f"{label}: {_overview_fmt_compact_money(v)}")
+            _mline = f"{label}: {_overview_fmt_compact_money(v)}"
+            if key == "freeCashflow":
+                _mline += _sig(v > 0, "positive FCF means the business generates real cash" if v > 0 else "negative FCF means the company is burning cash")
+            elif key == "operatingCashflow":
+                _mline += _sig(v > 0, "positive operating cash flow shows core business earns cash" if v > 0 else "negative operating cash flow signals core business is not self-funding")
+            elif key == "totalDebt" and _cash_val is not None:
+                _nd = v - _cash_val
+                _mline += _sig(_nd <= 0, "cash exceeds debt so the balance sheet is net-debt-free" if _nd <= 0 else "net debt position adds financial risk if earnings soften")
+            elif key == "totalCash" and _debt_val is not None:
+                _mline += _sig(v >= _debt_val, "cash covers all debt, a fortress balance sheet" if v >= _debt_val else "debt exceeds cash, so refinancing risk is worth watching")
+            lines.append(_mline)
     for label, key in (
         ("Profit margin", "profitMargins"),
         ("Operating margin", "operatingMargins"),
         ("EBITDA margin", "ebitdaMargins"),
     ):
+        _mraw = _overview_coerce_float(info.get(key))
         s = _overview_fmt_pct_field(info.get(key))
         if s:
-            lines.append(f"{label}: {s}")
+            _mline = f"{label}: {s}"
+            if _mraw is not None:
+                if key == "profitMargins":
+                    _mline += _sig(_mraw > 0.10, "double-digit net margin shows strong pricing power" if _mraw > 0.10 else ("thin margin leaves little cushion for cost shocks" if _mraw > 0 else "negative margin means the company loses money on every dollar of revenue"))
+                elif key == "operatingMargins":
+                    _mline += _sig(_mraw > 0.15, "healthy operating margin indicates efficient cost control" if _mraw > 0.15 else ("slim operating margin means small revenue dips can swing to a loss" if _mraw > 0 else "negative operating margin signals the core business is not yet profitable"))
+                elif key == "ebitdaMargins":
+                    _mline += _sig(_mraw > 0.20, "strong EBITDA margin reflects good earnings before financing costs" if _mraw > 0.20 else "low EBITDA margin means most revenue is consumed by operating costs")
+            lines.append(_mline)
+    _roe_raw = _overview_coerce_float(info.get("returnOnEquity"))
+    _roa_raw = _overview_coerce_float(info.get("returnOnAssets"))
     roe = _overview_fmt_pct_field(info.get("returnOnEquity"))
     roa = _overview_fmt_pct_field(info.get("returnOnAssets"))
     if roe:
-        lines.append(f"Return on equity (ROE): {roe}")
+        _roeline = f"Return on equity (ROE): {roe}"
+        if _roe_raw is not None:
+            _roeline += _sig(_roe_raw > 0.15, "above-15% ROE signals management creates strong shareholder value" if _roe_raw > 0.15 else ("decent but below-15% ROE -- not exceptional capital efficiency" if _roe_raw > 0 else "negative ROE means the company is destroying shareholder equity"))
+        lines.append(_roeline)
     if roa:
-        lines.append(f"Return on assets (ROA): {roa}")
+        _roaline = f"Return on assets (ROA): {roa}"
+        if _roa_raw is not None:
+            _roaline += _sig(_roa_raw > 0.05, "above-5% ROA shows assets are deployed productively" if _roa_raw > 0.05 else ("low ROA suggests assets are not generating enough profit" if _roa_raw > 0 else "negative ROA means the asset base is losing money"))
+        lines.append(_roaline)
     de = _overview_coerce_float(info.get("debtToEquity"))
     if de is not None:
-        lines.append(f"Debt / equity: {de:.2f}")
+        _deline = f"Debt / equity: {de:.2f}"
+        _deline += _sig(de < 100, "manageable leverage -- equity comfortably covers debt" if de < 100 else "high leverage amplifies both gains and losses; watch interest coverage")
+        lines.append(_deline)
     for label, key in (
         ("Revenue growth (Yahoo field)", "revenueGrowth"),
         ("Earnings growth", "earningsGrowth"),
         ("Quarterly earnings growth", "earningsQuarterlyGrowth"),
     ):
+        _grow_raw = _overview_coerce_float(info.get(key))
         s = _overview_fmt_pct_field(info.get(key))
         if s:
-            lines.append(f"{label}: {s}")
+            _gline = f"{label}: {s}"
+            if _grow_raw is not None:
+                _gline += _sig(_grow_raw > 0.05, "above-5% growth supports a premium valuation" if _grow_raw > 0.05 else ("low or flat growth limits upside unless valuation is cheap" if _grow_raw >= 0 else "declining revenues are a red flag for the business outlook"))
+            lines.append(_gline)
     eps_t = _overview_coerce_float(info.get("trailingEps"))
     eps_f = _overview_coerce_float(info.get("forwardEps"))
     if eps_t is not None:
-        lines.append(f"Trailing EPS: {eps_t:.2f}")
+        _epsline = f"Trailing EPS: {eps_t:.2f}"
+        _epsline += _sig(eps_t > 0, "positive EPS confirms the company is currently profitable" if eps_t > 0 else "negative trailing EPS means the company lost money over the past year")
+        lines.append(_epsline)
     if eps_f is not None:
-        lines.append(f"Forward EPS (consensus-style field): {eps_f:.2f}")
+        _fepsline = f"Forward EPS (consensus-style field): {eps_f:.2f}"
+        if eps_t is not None and eps_t != 0:
+            _fepsline += _sig(eps_f > eps_t, "analysts expect earnings growth -- a bullish signal" if eps_f > eps_t else "analysts expect earnings to shrink -- watch for guidance cuts")
+        else:
+            _fepsline += _sig(eps_f > 0, "positive forward EPS forecast suggests a path to profitability" if eps_f > 0 else "negative forward EPS means losses are expected to continue")
+        lines.append(_fepsline)
     for label, key in (
         ("Trailing P/E", "trailingPE"),
         ("Forward P/E", "forwardPE"),
@@ -6448,7 +6614,18 @@ def _format_extended_company_overview(
     ):
         v = _overview_coerce_float(info.get(key))
         if v is not None:
-            lines.append(f"{label}: {v:.2f}")
+            _vline = f"{label}: {v:.2f}"
+            if key == "trailingPE":
+                _vline += _sig(0 < v < 25, "reasonable trailing P/E -- not overpaying for current earnings" if 0 < v < 25 else ("elevated P/E requires sustained earnings growth to justify the price" if v >= 25 else "negative P/E means no trailing earnings"))
+            elif key == "forwardPE":
+                _vline += _sig(0 < v < 20, "low forward P/E suggests attractive entry on expected earnings" if 0 < v < 20 else ("high forward P/E means growth expectations are already priced in" if v >= 20 else "negative forward P/E means losses are expected ahead"))
+            elif key == "priceToBook":
+                _vline += _sig(0 < v < 3, "below-3x P/B offers margin of safety relative to net assets" if 0 < v < 3 else "high P/B relies on intangible value -- watch if growth disappoints")
+            elif key == "priceToSalesTrailing12Months":
+                _vline += _sig(v < 5, "below-5x P/S is reasonable for most sectors" if v < 5 else "high P/S requires strong future revenue growth to hold up")
+            elif key == "pegRatio":
+                _vline += _sig(0 < v < 1.5, "PEG below 1.5 suggests growth is not yet fully priced in" if 0 < v < 1.5 else "PEG above 1.5 means growth expectations may already be priced in")
+            lines.append(_vline)
     bv = _overview_coerce_float(info.get("bookValue"))
     if bv is not None:
         lines.append(f"Book value per share (field): ${bv:.2f}")
@@ -6477,10 +6654,15 @@ def _format_extended_company_overview(
     for k, v in ph.items():
         if isinstance(v, float):
             if "volatility" in k.lower():
-                lines.append(f"{k}: {v:.1f}%")
+                _pline = f"{k}: {v:.1f}%"
+                _pline += _sig(v < 30, "below-30% annualized volatility is relatively calm for equities" if v < 30 else "high volatility means larger price swings -- size positions accordingly")
+                lines.append(_pline)
             else:
                 sign = "+" if v >= 0 else ""
-                lines.append(f"{k}: {sign}{v:.2f}%")
+                _pline = f"{k}: {sign}{v:.2f}%"
+                if "return" in k.lower():
+                    _pline += _sig(v >= 0, "positive return over this period -- price trend is constructive" if v >= 0 else "negative return -- stock has been in a downtrend over this window")
+                lines.append(_pline)
     yh = _overview_coerce_float(info.get("fiftyTwoWeekHigh"))
     yl = _overview_coerce_float(info.get("fiftyTwoWeekLow"))
     if yh is not None and yl is not None:
@@ -6489,16 +6671,39 @@ def _format_extended_company_overview(
         lines.append(f"High / low over chart window: ${lw:,.2f} – ${hw:,.2f}")
     ma50 = _overview_coerce_float(info.get("fiftyDayAverage"))
     ma200 = _overview_coerce_float(info.get("twoHundredDayAverage"))
+    _last_close_pv = None
+    if price_df is not None and not price_df.empty:
+        try:
+            _last_close_pv = float(price_df["Close"].iloc[-1])
+        except Exception:
+            pass
     if ma50 is not None:
-        lines.append(f"50-day average price (Yahoo): ${ma50:,.2f}")
+        _maline = f"50-day average price (Yahoo): ${ma50:,.2f}"
+        if _last_close_pv is not None:
+            _maline += _sig(_last_close_pv > ma50, "price above 50-day MA -- short-term trend is up" if _last_close_pv > ma50 else "price below 50-day MA -- short-term momentum is negative")
+        lines.append(_maline)
     if ma200 is not None:
-        lines.append(f"200-day average price (Yahoo): ${ma200:,.2f}")
+        _ma200line = f"200-day average price (Yahoo): ${ma200:,.2f}"
+        if _last_close_pv is not None:
+            _ma200line += _sig(_last_close_pv > ma200, "price above 200-day MA -- long-term uptrend intact" if _last_close_pv > ma200 else "price below 200-day MA -- long-term trend is bearish")
+        lines.append(_ma200line)
     b = _overview_coerce_float(info.get("beta"))
     if b is not None:
-        lines.append(f"Beta (Yahoo): {b:.2f}")
+        _bline = f"Beta (Yahoo): {b:.2f}"
+        _bline += _sig(0.5 <= b <= 1.5, "beta near 1 means stock moves roughly in line with the market" if 0.5 <= b <= 1.5 else ("low beta -- defensive, less volatile than the market" if b < 0.5 else "high beta above 1.5 -- amplified market swings, higher risk/reward"))
+        lines.append(_bline)
+    _ch52_raw = _overview_coerce_float(info.get("52WeekChange"))
     ch52 = _overview_fmt_pct_field(info.get("52WeekChange"))
+    _sp52_raw = _overview_coerce_float(info.get("SandP52WeekChange"))
     if ch52:
-        lines.append(f"52-week price change (Yahoo field): {ch52}")
+        _chline = f"52-week price change (Yahoo field): {ch52}"
+        if _ch52_raw is not None:
+            if _sp52_raw is not None:
+                _outperf = _ch52_raw > _sp52_raw
+                _chline += _sig(_outperf, "outperforming the S&P 500 over the past year -- relative strength is positive" if _outperf else "underperforming the S&P 500 over the past year -- lagging the broad market")
+            else:
+                _chline += _sig(_ch52_raw >= 0, "stock has gained over the past year" if _ch52_raw >= 0 else "stock has lost value over the past year")
+        lines.append(_chline)
     sp52 = _overview_fmt_pct_field(info.get("SandP52WeekChange"))
     if sp52:
         lines.append(f"S&P 500 52-week change (comparison field): {sp52}")
@@ -6522,8 +6727,13 @@ def _format_extended_company_overview(
                 ud = None
             if ud is not None:
                 sign = "+" if ud >= 0 else ""
-                lines.append(f"Implied move vs composite fair value: {sign}{ud:.1f}%")
-            lines.append(f"Verdict: {verdict}  |  Methods contributing: {int(mu)}/7")
+                _udline = f"Implied move vs composite fair value: {sign}{ud:.1f}%"
+                _udline += _sig(ud >= 0, f"model sees {sign}{ud:.1f}% upside -- stock may be undervalued" if ud >= 0 else f"model sees {ud:.1f}% downside -- stock may be trading above fair value")
+                lines.append(_udline)
+            _mu_warn_txt = "  [Low data quality — fewer than 3 methods reliable]" if int(mu) < 3 else ""
+            _verdline = f"Fair Value based on {int(mu)}/7 methods{_mu_warn_txt}  |  Verdict: {verdict}"
+            _verdline += _sig(any(k in verdict.upper() for k in ("UNDERVALUED", "FAIRLY VALUED")), "valuation model suggests the stock is not expensive" if any(k in verdict.upper() for k in ("UNDERVALUED", "FAIRLY VALUED")) else "valuation model flags the stock as potentially overpriced")
+            lines.append(_verdline)
         lines.append(
             "Composite uses P/E (15%), DCF (25%), EV/EBITDA (20%), PEG (12%), P/FCF (10%), P/B (10%), Graham (8%) — not a forecast of future returns."
         )
@@ -6546,16 +6756,55 @@ def _format_extended_company_overview(
     if tk_med is not None:
         parts.append(f"median target ~ ${tk_med:,.2f}")
     if parts:
-        lines.append("Street price targets: " + " · ".join(parts))
+        _stline = "Street price targets: " + " " + "|".join(parts)
+        _tk_mean2 = _overview_coerce_float(info.get("targetMeanPrice"))
+        if _tk_mean2 is not None:
+            try:
+                from yfinance import Ticker as _YFT
+                _last_px = _YFT(ticker).fast_info.get("lastPrice") if False else None
+            except Exception:
+                _last_px = None
+            # Use price_df last close if available
+            if price_df is not None and not price_df.empty:
+                try:
+                    _last_px = float(price_df["Close"].iloc[-1])
+                except Exception:
+                    pass
+            if _last_px and _last_px > 0:
+                _upside = (_tk_mean2 - _last_px) / _last_px * 100
+                _stline += _sig(_upside > 0, f"analysts mean target implies {_upside:+.1f}% upside from current price" if _upside > 0 else f"analysts mean target implies {_upside:.1f}% downside -- consensus is cautious")
+        lines.append(_stline)
     nao = info.get("numberOfAnalystOpinions")
     if nao is not None:
-        lines.append(f"Analyst opinion count (field): {nao}")
+        try:
+            _nao_i = int(nao)
+            _naoline = f"Analyst opinion count (field): {nao}"
+            _naoline += _sig(_nao_i >= 5, "covered by 5+ analysts -- solid consensus visibility" if _nao_i >= 5 else "fewer than 5 analyst opinions -- consensus may be less reliable")
+            lines.append(_naoline)
+        except (TypeError, ValueError):
+            lines.append(f"Analyst opinion count (field): {nao}")
     rk = info.get("recommendationKey")
     rm = info.get("recommendationMean")
     if rk:
-        lines.append(f"Recommendation key: {rk}")
+        _rkline = f"Recommendation key: {rk}"
+        _rk_lower = str(rk).lower().replace(" ", "_")
+        _bullish_rk = {"buy", "strong_buy", "strongbuy", "outperform", "overweight"}
+        _bearish_rk = {"sell", "strong_sell", "strongsell", "underperform", "underweight"}
+        if _rk_lower in _bullish_rk:
+            _rkline += _sig(True, "analyst consensus leans bullish -- Wall Street favors this stock")
+        elif _rk_lower in _bearish_rk:
+            _rkline += _sig(False, "analyst consensus leans bearish -- Wall Street is cautious")
+        else:
+            _rkline += _sig(True, "neutral analyst consensus -- no strong directional conviction from the Street")
+        lines.append(_rkline)
     if rm is not None:
-        lines.append(f"Recommendation mean (field): {rm}")
+        try:
+            _rm_f = float(rm)
+            _rmline = f"Recommendation mean (field): {rm}"
+            _rmline += _sig(_rm_f <= 2.5, "mean score leans toward Buy on Yahoo scale (lower=better, 1=Strong Buy)" if _rm_f <= 2.5 else "mean score leans toward Hold/Sell on Yahoo scale (lower=better, 1=Strong Buy)")
+            lines.append(_rmline)
+        except (TypeError, ValueError):
+            lines.append(f"Recommendation mean (field): {rm}")
     nfy = info.get("nextFiscalYearEnd")
     mrq = info.get("mostRecentQuarter")
     if nfy:
@@ -6570,7 +6819,11 @@ def _format_extended_company_overview(
         if sh is not None:
             lines.append(f"Shares sold short (field): {sh}")
         if spof:
-            lines.append(f"Short % of float: {spof}")
+            _spof_raw2 = _overview_coerce_float(info.get("shortPercentOfFloat"))
+            _spofline = f"Short % of float: {spof}"
+            if _spof_raw2 is not None:
+                _spofline += _sig(_spof_raw2 < 0.10, "below 10% short interest -- not a heavily shorted stock" if _spof_raw2 < 0.10 else "above 10% short interest -- high short can fuel a squeeze but reflects bearish conviction")
+            lines.append(_spofline)
 
     lines.append("")
     lines.append("━━ DISCLAIMER ━━")
@@ -7321,6 +7574,216 @@ def google_style_stock_search(query: str, max_stocks: int = 30) -> list:
     return groups
 
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Momentum screener helpers (module-level, no class dependency)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
+    """Compute momentum filter signals for one ticker.
+    Returns a dict of signals if the stock passes all filters, else None.
+    price_df and info are optional pre-fetched data (used from the overview panel).
+    """
+    try:
+        if price_df is None:
+            import yfinance as _yf
+            raw = _yf.download(ticker, period="6mo", interval="1d",
+                               progress=False, auto_adjust=True)
+            if raw is None or len(raw) < 55:
+                return None
+            price_df = raw
+        if len(price_df) < 55:
+            return None
+
+        close = price_df["Close"].squeeze()
+        volume = price_df["Volume"].squeeze()
+
+        # 10-day price change
+        if len(close) < 11:
+            return None
+        chg10d = float((close.iloc[-1] / close.iloc[-11] - 1) * 100)
+        if not (5.0 <= chg10d <= 40.0):
+            return None
+
+        # RSI(14)
+        tech = add_technical_indicators(price_df)
+        rsi_s = tech.get("RSI_14")
+        if rsi_s is None or rsi_s.dropna().empty:
+            return None
+        rsi = float(rsi_s.dropna().iloc[-1])
+        if not (55.0 <= rsi <= 75.0):
+            return None
+
+        # SMA20, SMA50
+        sma20_s = tech.get("SMA_20")
+        sma50_s = tech.get("SMA_50")
+        if sma20_s is None or sma50_s is None:
+            return None
+        if sma20_s.dropna().empty or sma50_s.dropna().empty:
+            return None
+        sma20 = float(sma20_s.dropna().iloc[-1])
+        sma50 = float(sma50_s.dropna().iloc[-1])
+        last_price = float(close.iloc[-1])
+        above_sma20 = last_price > sma20
+        above_sma50 = last_price > sma50
+        if not (above_sma20 and above_sma50):
+            return None
+
+        # Volume elevated vs 20-day average
+        vol20 = float(volume.iloc[-21:-1].mean()) if len(volume) >= 21 else float(volume.mean())
+        last_vol = float(volume.iloc[-1])
+        vol_ratio = last_vol / vol20 if vol20 > 0 else 1.0
+        if vol_ratio < 1.1:
+            return None
+
+        name = (info or {}).get("name", ticker) or ticker
+        sector = (info or {}).get("sector", "Unknown") or "Unknown"
+        return {
+            "name": name,
+            "sector": sector,
+            "chg10d": chg10d,
+            "rsi": rsi,
+            "sma20": sma20,
+            "sma50": sma50,
+            "last_price": last_price,
+            "above_sma20": above_sma20,
+            "above_sma50": above_sma50,
+            "vol_ratio": vol_ratio,
+        }
+    except Exception:
+        return None
+
+
+def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
+    """Call Anthropic claude-opus-4-5 with web_search to evaluate a momentum stock.
+    Returns (verdict, score, catalyst, rationale, risk).
+    verdict: 'BUY' | 'PASS' | 'WAIT'
+    score: int 1-10
+    """
+    import anthropic as _anthropic
+    import os
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not api_key:
+        return "PASS", 5, "no ANTHROPIC_API_KEY set", "Set ANTHROPIC_API_KEY to enable Claude analysis.", "n/a"
+
+    prompt = (
+        f"Stock: {ticker} ({company_name}), Sector: {sigs.get('sector', 'Unknown')}\n"
+        f"Pre-computed signals:\n"
+        f"  10-day price change: {sigs.get('chg10d', 0):+.1f}%\n"
+        f"  RSI(14): {sigs.get('rsi', 0):.1f}\n"
+        f"  Price vs SMA20: {'above' if sigs.get('above_sma20') else 'below'} (SMA20=${sigs.get('sma20', 0):.2f})\n"
+        f"  Price vs SMA50: {'above' if sigs.get('above_sma50') else 'below'} (SMA50=${sigs.get('sma50', 0):.2f})\n"
+        f"  Relative volume vs 20-day avg: {sigs.get('vol_ratio', 1.0):.1f}x\n"
+        f"  Last price: ${sigs.get('last_price', 0):.2f}\n\n"
+        f"Use web search to find any recent news, earnings, product launches, or catalysts "
+        f"for {ticker} in the past 2 weeks. Then respond in this exact format:\n"
+        f"VERDICT: BUY or PASS or WAIT\n"
+        f"SCORE: X (integer 1-10, where 10 = strongest momentum setup)\n"
+        f"CATALYST: one sentence, or 'none identified'\n"
+        f"RATIONALE: 2-3 sentences, direct and specific\n"
+        f"KEY RISK: one sentence\n"
+    )
+
+    client = _anthropic.Anthropic(api_key=api_key)
+    msg = client.messages.create(
+        model="claude-opus-4-5",
+        max_tokens=512,
+        tools=[{"type": "web_search_20250305", "name": "web_search"}],
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw = "".join(
+        block.text for block in (msg.content or []) if hasattr(block, "text")
+    ).strip()
+
+    verdict, score, catalyst, rationale, risk = "PASS", 5, "none identified", "", "n/a"
+    for line in raw.splitlines():
+        l = line.strip()
+        if l.upper().startswith("VERDICT:"):
+            v = l.split(":", 1)[1].strip().upper()
+            if v in ("BUY", "PASS", "WAIT"):
+                verdict = v
+        elif l.upper().startswith("SCORE:"):
+            try:
+                score = max(1, min(10, int(l.split(":", 1)[1].strip().split()[0])))
+            except (ValueError, IndexError):
+                pass
+        elif l.upper().startswith("CATALYST:"):
+            catalyst = l.split(":", 1)[1].strip()
+        elif l.upper().startswith("RATIONALE:"):
+            rationale = l.split(":", 1)[1].strip()
+        elif l.upper().startswith("KEY RISK:"):
+            risk = l.split(":", 1)[1].strip()
+
+    return verdict, score, catalyst, rationale, risk
+
+
+def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float, screeners: list):
+    """Call Anthropic claude-opus-4-5 with web_search to evaluate a shortlisted ticker.
+    Returns (verdict, catalyst, entry, stop, target).
+    verdict: 'BUY' | 'PASS' | 'WAIT'
+    """
+    import anthropic as _anthropic
+    import os
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not api_key:
+        return "PASS", "no ANTHROPIC_API_KEY set", entry, stop, target
+
+    screener_list = ", ".join(screeners) if screeners else "momentum filter"
+    prompt = (
+        f"Stock: {ticker}\n"
+        f"This ticker appeared in these momentum screeners: {screener_list}.\n"
+        f"Pre-computed trade levels: Entry=${entry:.2f}, Stop=${stop:.2f} (-4%), Target=${target:.2f} (+8%).\n\n"
+        f"Use web search to find any recent news, earnings, or catalysts for {ticker} in the past 2 weeks. "
+        f"Then evaluate whether this is a good 1-2 week momentum trade and respond in this exact format:\n"
+        f"VERDICT: BUY or PASS or WAIT\n"
+        f"CATALYST: one sentence describing the key catalyst, or 'none identified'\n"
+        f"ENTRY: suggested entry price (use the pre-computed value unless you have a strong reason to adjust)\n"
+        f"STOP: suggested stop price (use the pre-computed value unless you have a strong reason to adjust)\n"
+        f"TARGET: suggested target price (use the pre-computed value unless you have a strong reason to adjust)\n"
+    )
+
+    client = _anthropic.Anthropic(api_key=api_key)
+    msg = client.messages.create(
+        model="claude-opus-4-5",
+        max_tokens=400,
+        tools=[{"type": "web_search_20250305", "name": "web_search"}],
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw = "".join(
+        block.text for block in (msg.content or []) if hasattr(block, "text")
+    ).strip()
+
+    verdict, catalyst = "PASS", "none identified"
+    out_entry, out_stop, out_target = entry, stop, target
+    for line in raw.splitlines():
+        l = line.strip()
+        if l.upper().startswith("VERDICT:"):
+            v = l.split(":", 1)[1].strip().upper()
+            if v in ("BUY", "PASS", "WAIT"):
+                verdict = v
+        elif l.upper().startswith("CATALYST:"):
+            catalyst = l.split(":", 1)[1].strip()
+        elif l.upper().startswith("ENTRY:"):
+            try:
+                out_entry = float(l.split(":", 1)[1].strip().replace("$", "").split()[0])
+            except (ValueError, IndexError):
+                pass
+        elif l.upper().startswith("STOP:"):
+            try:
+                out_stop = float(l.split(":", 1)[1].strip().replace("$", "").split()[0])
+            except (ValueError, IndexError):
+                pass
+        elif l.upper().startswith("TARGET:"):
+            try:
+                out_target = float(l.split(":", 1)[1].strip().replace("$", "").split()[0])
+            except (ValueError, IndexError):
+                pass
+
+    return verdict, catalyst, out_entry, out_stop, out_target
+
+
 class StockPredictorApp(tk.Tk):
 
     def __init__(self):
@@ -7990,6 +8453,7 @@ class StockPredictorApp(tk.Tk):
 
         self._tab_dash = tk.Frame(self._nb, bg=BG)
         self._tab_screener = tk.Frame(self._nb, bg=BG)
+        self._tab_momentum = tk.Frame(self._nb, bg=BG)
         self._tab_movers = tk.Frame(self._nb, bg=BG)
         self._tab_industry = tk.Frame(self._nb, bg=BG)
         self._tab_ai = tk.Frame(self._nb, bg=BG)
@@ -7998,14 +8462,17 @@ class StockPredictorApp(tk.Tk):
         self._tab_govcon = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
+        self._nb.add(self._tab_momentum, text="  Momentum  ")
         self._nb.add(self._tab_movers, text="  Movers  ")
         self._nb.add(self._tab_industry, text="  Sector Search  ")
         self._nb.add(self._tab_ai, text="  AI Analyst  ")
         self._nb.add(self._tab_chat, text="  Chat  ")
         self._nb.add(self._tab_investors, text="  Investors  ")
         self._nb.add(self._tab_govcon, text="  Gov Contracts  ")
+        self._nb.select(self._tab_momentum)  # Momentum tab is the launch screen
 
         self._build_screener()
+        self._build_momentum_screener()
         self._build_market_sectors()  # inits index vars only (Market tab removed)
         self._build_dashboard()
         self._build_movers()
@@ -8038,6 +8505,66 @@ class StockPredictorApp(tk.Tk):
         dash_canvas.bind("<Configure>", lambda e: dash_canvas.itemconfig("inner", width=e.width))
 
         f = self._dash_inner
+
+        # ── Data freshness warning banner (always occupies space; hidden when fresh) ──
+        self._stale_banner_frame = tk.Frame(f, bg=BG, height=0)
+        self._stale_banner_frame.pack(fill="x")
+        self._stale_banner = tk.Label(
+            self._stale_banner_frame, text="", font=FONT_SM, bg=RED_C, fg="#ffffff",
+            anchor="w", padx=16, pady=6)
+        # Label packed into frame only when stale; frame always occupies top slot
+
+        # ── BOTTOM LINE card ─────────────────────────────────────────
+        _, bl_card = _make_card(
+            f, title="BOTTOM LINE",
+            border_color=ACCENT, padx=16, pady=12,
+            margin_x=16, margin_y=(8, 2))
+        self._bl_verdict_lbl = tk.Label(
+            bl_card, text="Run Search & Analyze to get a plain-English verdict.",
+            font=FONT_H2, bg=BG_CARD, fg=DIM, wraplength=940, justify="left")
+        self._bl_verdict_lbl.pack(anchor="w")
+        self._bl_summary_lbl = tk.Label(
+            bl_card, text="",
+            font=FONT_SM, bg=BG_CARD, fg=FG, wraplength=940, justify="left")
+        self._bl_summary_lbl.pack(anchor="w", pady=(6, 0))
+        bl_ind_frame = tk.Frame(bl_card, bg=BG_CARD)
+        bl_ind_frame.pack(anchor="w", pady=(10, 0))
+        for _attr, _lbl_text in (
+            ("_bl_mom_dot", "MOMENTUM"),
+            ("_bl_val_dot", "VALUATION"),
+            ("_bl_ins_dot", "INSIDER ACTIVITY"),
+        ):
+            _f = tk.Frame(bl_ind_frame, bg=BG_CARD)
+            _f.pack(side="left", padx=(0, 20))
+            _dot = tk.Label(_f, text="●", font=("Segoe UI", 18, "bold"), bg=BG_CARD, fg=DIM)
+            _dot.pack()
+            tk.Label(_f, text=_lbl_text, font=FONT_XS, bg=BG_CARD, fg=DIM).pack()
+            setattr(self, _attr, _dot)
+
+        # ── SIGNAL BREAKDOWN card ─────────────────────────────────────
+        _, sb_card = _make_card(
+            f, title="SIGNAL BREAKDOWN",
+            border_color=BG_CARD_BORDER, padx=16, pady=10,
+            margin_x=16, margin_y=(2, 4))
+        sb_hdr = tk.Frame(sb_card, bg=BG_CARD)
+        sb_hdr.pack(fill="x", pady=(0, 4))
+        for _h, _w in (("Signal", 120), ("Reading", 120), ("What it means", 500)):
+            tk.Label(sb_hdr, text=_h, font=("Segoe UI", 8, "bold"),
+                     bg=BG_CARD, fg=DIM, width=_w // 8, anchor="w").pack(side="left")
+        self._sb_rows: dict = {}
+        for _sig_name in ("Momentum", "Valuation", "ML Model", "Insiders", "News"):
+            _row = tk.Frame(sb_card, bg=BG_CARD)
+            _row.pack(fill="x", pady=1)
+            tk.Label(_row, text=_sig_name, font=FONT_SM, bg=BG_CARD,
+                     fg=DIM, width=15, anchor="w").pack(side="left")
+            _reading_lbl = tk.Label(_row, text="—", font=("Segoe UI", 9, "bold"),
+                                    bg=BG_CARD, fg=DIM, width=15, anchor="w")
+            _reading_lbl.pack(side="left")
+            _meaning_lbl = tk.Label(_row, text="Run analysis to populate.",
+                                    font=FONT_SM, bg=BG_CARD, fg=DIM,
+                                    anchor="w", wraplength=500, justify="left")
+            _meaning_lbl.pack(side="left", fill="x", expand=True)
+            self._sb_rows[_sig_name] = (_reading_lbl, _meaning_lbl)
 
         # Short guide (reduces tab confusion — everything for one stock is on this page)
         _, hint_card = _make_card(
@@ -8165,6 +8692,13 @@ class StockPredictorApp(tk.Tk):
             text="After analysis: investment confidence (whole-app agreement) vs ML model certainty (class probability).",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=920, justify="left")
         self._pred_conf_sub.pack(anchor="w", pady=(6, 0))
+        self._cv_acc_lbl = tk.Label(
+            pred_card, text="", font=FONT_SM, bg=BG_CARD, fg=DIM,
+            wraplength=920, justify="left")
+        self._cv_acc_lbl.pack(anchor="w", pady=(2, 0))
+        _tip(self._cv_acc_lbl,
+             "ML Model Reliability: how often the model was right on past data for this ticker "
+             "using time-series cross-validation. Above 65% = trustworthy. Below 55% = use with caution.")
 
         # ── COMPANY INFO BOX ─────────────────────────────────────────
         _, info_card = _make_card(f, title=None, padx=20, pady=10,
@@ -8353,6 +8887,9 @@ class StockPredictorApp(tk.Tk):
             self._tactical_dash_frame, text="",
             font=("Segoe UI", 10, "bold"), bg=BG_CARD, fg=ACCENT)
         self._tactical_dash_label.pack(anchor="w")
+        _tip(self._tactical_dash_label,
+             "Daily Volatility % (ATR%): average daily price swing as a percent — higher means bigger stops needed.\n"
+             "Volume Spike (RVOL): how much more than usual this stock is being traded. Above 1.5 = elevated interest.")
         self._tactical_dash_detail = tk.Label(
             self._tactical_dash_frame, text="",
             font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=800, justify="left")
@@ -8546,6 +9083,82 @@ class StockPredictorApp(tk.Tk):
             text="Run an analysis to see 1-Week, 2-Week, and 1-Month return predictions",
             font=FONT_SM, bg=BG_CARD, fg=DIM)
         self._pred_row_placeholder.pack(pady=8)
+
+        # ── TRADE SETUP card ──────────────────────────────────────────
+        self._trade_setup_outer, ts_card = _make_card(
+            f, title="TRADE SETUP",
+            border_color=GREEN_C, padx=16, pady=12,
+            margin_x=16, margin_y=(2, 4))
+        self._trade_setup_outer.pack_forget()  # hidden until BUY/WAIT verdict
+        ts_top = tk.Label(
+            ts_card,
+            text="Only shown when momentum setup is favorable (BUY or WAIT signal).",
+            font=FONT_XS, bg=BG_CARD, fg=DIM)
+        ts_top.pack(anchor="w", pady=(0, 6))
+        ts_row = tk.Frame(ts_card, bg=BG_CARD)
+        ts_row.pack(fill="x")
+        for _attr, _title in (
+            ("_ts_entry_lbl", "Entry Price"),
+            ("_ts_stop_lbl", "Stop Loss"),
+            ("_ts_target_lbl", "Target"),
+        ):
+            _col = tk.Frame(ts_row, bg=BG_CARD)
+            _col.pack(side="left", expand=True, fill="both")
+            _v = tk.Label(_col, text="—", font=FONT_H2, bg=BG_CARD, fg=FG)
+            _v.pack()
+            tk.Label(_col, text=_title, font=FONT_XS, bg=BG_CARD, fg=DIM).pack()
+            setattr(self, _attr, _v)
+        self._ts_detail_lbl = tk.Label(
+            ts_card, text="", font=FONT_SM, bg=BG_CARD, fg=DIM,
+            wraplength=940, justify="left")
+        self._ts_detail_lbl.pack(anchor="w", pady=(8, 0))
+        self._ts_rr_lbl = tk.Label(
+            ts_card, text="", font=("Segoe UI", 9, "bold"),
+            bg=BG_CARD, fg=ACCENT)
+        self._ts_rr_lbl.pack(anchor="w", pady=(4, 0))
+
+        # ── MOMENTUM PANEL ────────────────────────────────────────────
+        _, mom_card = _make_card(
+            f, title="Momentum Signal  (Claude AI + Web Search)",
+            border_color=ORANGE_C, padx=14, pady=10,
+            margin_x=16, margin_y=(2, 4))
+        mom_top = tk.Frame(mom_card, bg=BG_CARD)
+        mom_top.pack(fill="x", pady=(0, 6))
+        self._mom_refresh_btn = tk.Button(
+            mom_top, text="Refresh", font=FONT_SM, bg=BG_SECTION, fg=ORANGE_C,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._momentum_panel_refresh)
+        self._mom_refresh_btn.pack(side="right")
+        self._mom_status_lbl = tk.Label(
+            mom_top, text="Run Search & Analyze to compute momentum signals.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w")
+        self._mom_status_lbl.pack(side="left", fill="x", expand=True)
+        mom_verdict_row = tk.Frame(mom_card, bg=BG_CARD)
+        mom_verdict_row.pack(fill="x", pady=(0, 4))
+        self._mom_verdict_lbl = tk.Label(
+            mom_verdict_row, text="VERDICT: --", font=FONT_H2,
+            bg=BG_CARD, fg=DIM)
+        self._mom_verdict_lbl.pack(side="left", padx=(0, 24))
+        self._mom_score_lbl = tk.Label(
+            mom_verdict_row, text="SCORE: --/10", font=FONT_H2,
+            bg=BG_CARD, fg=DIM)
+        self._mom_score_lbl.pack(side="left")
+        self._mom_catalyst_lbl = tk.Label(
+            mom_card, text="CATALYST: --",
+            font=FONT_SM, bg=BG_CARD, fg=FG, anchor="w", wraplength=900, justify="left")
+        self._mom_catalyst_lbl.pack(fill="x", pady=(0, 2))
+        self._mom_rationale_lbl = tk.Label(
+            mom_card, text="RATIONALE: --",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w", wraplength=900, justify="left")
+        self._mom_rationale_lbl.pack(fill="x", pady=(0, 2))
+        self._mom_risk_lbl = tk.Label(
+            mom_card, text="KEY RISK: --",
+            font=FONT_SM, bg=BG_CARD, fg=RED_C, anchor="w", wraplength=900, justify="left")
+        self._mom_risk_lbl.pack(fill="x")
+        self._mom_trade_lbl = tk.Label(
+            mom_card, text="",
+            font=FONT_SM, bg=BG_CARD, fg=ORANGE_C, anchor="w", wraplength=900, justify="left")
+        self._mom_trade_lbl.pack(fill="x", pady=(4, 0))
 
         # ── ANALYSIS SUMMARY BOX ─────────────────────────────────────
         _, summary_card = _make_card(f, title="Analysis Summary",
@@ -14715,11 +15328,14 @@ class StockPredictorApp(tk.Tk):
                     text=f"Fair Value: ${v.composite_fair_value:,.2f}", fg=fv_color)
                 self._live_price_big.config(text=f"Last Close: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
+                _mu = v.methods_used
+                _mu_color = GREEN_C if _mu >= 5 else (ORANGE_C if _mu < 3 else FG)
+                _mu_warn = "  ⚠ Low data quality" if _mu < 3 else ""
                 self._fair_value_detail.config(
                     text=(f"Current: ${v.current_price:,.2f}   "
                           f"Premium: {prem_sign}{prem:.1f}%   "
-                          f"({v.composite_confidence} confidence, {v.methods_used}/7 methods)"),
-                    fg=FG)
+                          f"Fair Value based on {_mu}/7 methods{_mu_warn}"),
+                    fg=_mu_color)
             else:
                 fv_verdict = "FAIRLY VALUED — near estimated fair value"
                 fv_color = ACCENT
@@ -14730,11 +15346,14 @@ class StockPredictorApp(tk.Tk):
                     text=f"Fair Value: ${v.composite_fair_value:,.2f}", fg=fv_color)
                 self._live_price_big.config(text=f"Last Close: ${last_price:,.2f}", fg=FG)
                 self._fv_live_frame.pack(anchor="w", pady=(6, 0))
+                _mu = v.methods_used
+                _mu_color = GREEN_C if _mu >= 5 else (ORANGE_C if _mu < 3 else FG)
+                _mu_warn = "  ⚠ Low data quality" if _mu < 3 else ""
                 self._fair_value_detail.config(
                     text=(f"Current: ${v.current_price:,.2f}   "
                           f"Premium: {prem_sign}{prem:.1f}%   "
-                          f"({v.composite_confidence} confidence, {v.methods_used}/7 methods)"),
-                    fg=FG)
+                          f"Fair Value based on {_mu}/7 methods{_mu_warn}"),
+                    fg=_mu_color)
         elif screener_fv:
             _, fv, last_p, verdict = screener_fv
             self._fair_value_verdict.config(
@@ -14964,6 +15583,144 @@ class StockPredictorApp(tk.Tk):
             self._last_prediction_summary_text = _ps_loading
             _set_readonly_scrolledtext(self._prediction_summary_text, _ps_loading)
 
+    def _update_bottom_line(self, direction, confidence, valuation, insider_dict, news_items, price_df):
+        """Populate BOTTOM LINE card, SIGNAL BREAKDOWN table, and TRADE SETUP box."""
+        conf_pct = confidence * 100
+
+        # ── Derive per-signal readings ────────────────────────────────
+        # ML / Momentum indicator
+        ml_bull = direction == 1 and conf_pct >= 55
+        ml_bear = direction == 0 and conf_pct >= 55
+        ml_reading = "BULLISH" if ml_bull else ("BEARISH" if ml_bear else "LOW CONFIDENCE")
+        ml_color = GREEN_C if ml_bull else (RED_C if ml_bear else ORANGE_C)
+        ml_meaning = (
+            "The ML model sees a bullish setup — confidence above 55%, worth monitoring."
+            if ml_bull else
+            "The ML model leans bearish — wait for a better entry or skip this one."
+            if ml_bear else
+            "The ML model isn't confident enough to trust. Look for other confirming signals."
+        )
+
+        # Valuation indicator
+        val_verdict = getattr(valuation, "composite_verdict", "") or ""
+        if any(k in val_verdict.upper() for k in ("UNDERVALUED", "FAIRLY")):
+            val_reading, val_color = "CHEAP / FAIR", GREEN_C
+            val_meaning = "Stock is near or below estimated fair value — valuation isn't a headwind."
+        elif "OVERVALUED" in val_verdict.upper():
+            val_reading, val_color = "EXPENSIVE", RED_C
+            val_meaning = "Stock is trading above estimated fair value — requires a strong catalyst to justify the price."
+        else:
+            val_reading, val_color = "UNKNOWN", ORANGE_C
+            val_meaning = "Valuation data is limited — treat the fair value estimate with caution."
+
+        # Insider indicator
+        ins = insider_dict or {}
+        ins_signal = ins.get("signal", "") if isinstance(ins, dict) else ""
+        if "BULLISH" in str(ins_signal).upper():
+            ins_reading, ins_color = "BUYING", GREEN_C
+            ins_meaning = "Insiders are buying open-market — historically a meaningful bullish signal."
+        elif "BEARISH" in str(ins_signal).upper():
+            ins_reading, ins_color = "SELLING", RED_C
+            ins_meaning = "Insiders are selling open-market — not necessarily bearish, but worth noting."
+        else:
+            ins_reading, ins_color = "NO SIGNAL", ORANGE_C
+            ins_meaning = "No significant open-market insider activity in the last 90 days — neutral signal."
+
+        # News indicator
+        news_list = list(news_items or [])
+        pos_n = sum(1 for n in news_list if _simple_sentiment(
+            n.get("title", "") + " " + n.get("summary", "")) == "POSITIVE")
+        neg_n = sum(1 for n in news_list if _simple_sentiment(
+            n.get("title", "") + " " + n.get("summary", "")) == "NEGATIVE")
+        if pos_n > neg_n + 1:
+            news_reading, news_color = "POSITIVE", GREEN_C
+            news_meaning = "News flow is mostly bullish — sentiment tailwind supporting the trade."
+        elif neg_n > pos_n + 1:
+            news_reading, news_color = "NEGATIVE", RED_C
+            news_meaning = "News flow is mostly bearish — headline risk present, check recent catalysts."
+        else:
+            news_reading, news_color = "NEUTRAL", ORANGE_C
+            news_meaning = "News is mixed or thin — no strong sentiment signal from the headlines."
+
+        # ── BOTTOM LINE verdict ───────────────────────────────────────
+        bull_count = sum([ml_bull, val_reading in ("CHEAP / FAIR",), ins_reading == "BUYING",
+                          news_reading == "POSITIVE"])
+        bear_count = sum([ml_bear, val_reading == "EXPENSIVE", ins_reading == "SELLING",
+                          news_reading == "NEGATIVE"])
+
+        if bull_count >= 3:
+            bl_text = "Strong setup — signals align bullishly, consider buying."
+            bl_color = GREEN_C
+            mom_dot = val_dot = ins_dot = GREEN_C
+        elif bull_count >= 2 and bear_count == 0:
+            bl_text = "Setup looks okay — some signals are positive, but wait for confirmation."
+            bl_color = ORANGE_C
+            mom_dot = GREEN_C; val_dot = ORANGE_C; ins_dot = ORANGE_C
+        elif bear_count >= 3:
+            bl_text = "Avoid — signals are mostly negative, not a good entry right now."
+            bl_color = RED_C
+            mom_dot = val_dot = ins_dot = RED_C
+        elif bear_count >= 2:
+            bl_text = "Setup is weak — wait for a better entry or look elsewhere."
+            bl_color = RED_C
+            mom_dot = RED_C; val_dot = ORANGE_C; ins_dot = ORANGE_C
+        else:
+            bl_text = "Signals are conflicting — no clear edge. Skip or watch and wait."
+            bl_color = ORANGE_C
+            mom_dot = ORANGE_C; val_dot = ORANGE_C; ins_dot = ORANGE_C
+
+        # Two-sentence plain-English summary
+        val_sent = (f"Valuation looks {val_reading.lower()}."
+                    if val_reading != "UNKNOWN" else "Valuation data is limited.")
+        ins_sent = (f"Insiders are {ins_reading.lower().replace('no signal', 'not active open-market')}."
+                    if ins_reading != "NO SIGNAL" else "No insider signal in 90 days.")
+        ml_sent = f"ML model reads {'bullish' if ml_bull else 'bearish' if ml_bear else 'inconclusive'} at {conf_pct:.0f}% confidence."
+        news_sent = f"News tone is {news_reading.lower()}."
+        bl_summary = f"{ml_sent} {val_sent} {ins_sent} {news_sent}"
+
+        self._bl_verdict_lbl.config(text=bl_text, fg=bl_color)
+        self._bl_summary_lbl.config(text=bl_summary, fg=FG)
+        self._bl_mom_dot.config(fg=GREEN_C if ml_bull else (RED_C if ml_bear else ORANGE_C))
+        self._bl_val_dot.config(fg=GREEN_C if val_reading in ("CHEAP / FAIR",) else (RED_C if val_reading == "EXPENSIVE" else ORANGE_C))
+        self._bl_ins_dot.config(fg=GREEN_C if ins_reading == "BUYING" else (RED_C if ins_reading == "SELLING" else ORANGE_C))
+
+        # ── SIGNAL BREAKDOWN rows ─────────────────────────────────────
+        sb_data = {
+            "Momentum":  (ml_reading,   ml_color,   ml_meaning),
+            "Valuation": (val_reading,  val_color,  val_meaning),
+            "ML Model":  (ml_reading,   ml_color,   ml_meaning),
+            "Insiders":  (ins_reading,  ins_color,  ins_meaning),
+            "News":      (news_reading, news_color, news_meaning),
+        }
+        for sig_name, (reading_lbl, meaning_lbl) in self._sb_rows.items():
+            reading, clr, meaning = sb_data.get(sig_name, ("—", DIM, ""))
+            reading_lbl.config(text=reading, fg=clr)
+            meaning_lbl.config(text=meaning, fg=FG)
+
+        # ── TRADE SETUP box ───────────────────────────────────────────
+        show_setup = ml_bull or (direction == 1 and conf_pct >= 50)
+        if show_setup and price_df is not None and not price_df.empty:
+            entry = float(price_df["Close"].iloc[-1])
+            stop = round(entry * 0.96, 2)
+            target = round(entry * 1.08, 2)
+            profit_per_share = target - entry
+            shares_for_100 = max(1, int(100 / profit_per_share)) if profit_per_share > 0 else 0
+            risk_per_share = entry - stop
+            total_risk = round(shares_for_100 * risk_per_share, 2)
+            self._ts_entry_lbl.config(text=f"${entry:,.2f}", fg=FG)
+            self._ts_stop_lbl.config(text=f"${stop:,.2f}", fg=RED_C)
+            self._ts_target_lbl.config(text=f"${target:,.2f}", fg=GREEN_C)
+            self._ts_detail_lbl.config(
+                text=(f"To make $100 profit: buy {shares_for_100} shares  |  "
+                      f"Max loss if stop hit: ${total_risk:.2f}  |  "
+                      f"Max loss per share: ${risk_per_share:.2f}  |  "
+                      f"Target profit per share: ${profit_per_share:.2f}"),
+                fg=DIM)
+            self._ts_rr_lbl.config(text="Risk / Reward:  1 : 2  (fixed — risking 4%, targeting 8%)", fg=ACCENT)
+            self._trade_setup_outer.pack(fill="x", padx=16, pady=(2, 4))
+        else:
+            self._trade_setup_outer.pack_forget()
+
     def _update_ui(self, ticker, info, price_df, insider_df, feature_df,
                    results, flags, best_name, direction, confidence, horizon,
                    news_items=None, multi_horizon_preds=None, valuation=None,
@@ -14978,6 +15735,23 @@ class StockPredictorApp(tk.Tk):
         if ticker not in self._live_tracked_tickers:
             self._live_tracked_tickers.append(ticker)
 
+        # ── Fix 4: Data freshness warning ──────────────────────────────
+        try:
+            import numpy as _np_stale
+            _last_dt = price_df.index[-1]
+            if hasattr(_last_dt, "date"):
+                _last_dt = _last_dt.date()
+            _today = dt.date.today()
+            _bdays = int(_np_stale.busday_count(_last_dt, _today))
+            if _bdays > 2:
+                self._stale_banner.config(
+                    text=f"  ⚠ Price data may be stale — last update: {_last_dt}")
+                self._stale_banner.pack(fill="x")
+            else:
+                self._stale_banner.pack_forget()
+        except Exception:
+            self._stale_banner.pack_forget()
+
         arrow = "BULLISH (UP)" if direction == 1 else "BEARISH (DOWN)"
         color = GREEN_C if direction == 1 else RED_C
         self._pred_label.config(text=f"{ticker}  →  {arrow}", fg=color)
@@ -14988,6 +15762,25 @@ class StockPredictorApp(tk.Tk):
             f"Last Close: ${last_price:,.2f}  |  Horizon: {horizon} days  |  "
             f"Best Model: {best_name} (F1={results[best_name].f1:.3f})\n"
             f"Insider Alerts: {len(flags)}  |  Data: {len(price_df)} days  |  Features: {feature_df.shape[1]}"))
+        # CV accuracy from time-series cross-validation
+        _cv_scores = getattr(results.get(best_name), "cv_scores", None)
+        if _cv_scores is not None and len(_cv_scores) > 0:
+            import numpy as _np
+            _cv_mean = float(_np.mean(_cv_scores)) * 100
+            if _cv_mean >= 65:
+                _cv_color = GREEN_C
+                _cv_warn = ""
+            elif _cv_mean >= 55:
+                _cv_color = FG
+                _cv_warn = ""
+            else:
+                _cv_color = ORANGE_C
+                _cv_warn = "  ⚠ Low confidence — model not reliable on this ticker"
+            self._cv_acc_lbl.config(
+                text=f"ML Model Reliability: {_cv_mean:.1f}%  ({len(_cv_scores)}-fold time-series CV){_cv_warn}",
+                fg=_cv_color)
+        else:
+            self._cv_acc_lbl.config(text="", fg=DIM)
 
         (
             last_price,
@@ -15076,20 +15869,33 @@ class StockPredictorApp(tk.Tk):
             (f"${last_price:,.2f}", "Last Close", FG, None),
             (f"{ret_1d:+.2f}%", "1-Day Return", GREEN_C if ret_1d >= 0 else RED_C, None),
             (div_display, "Div Yield", div_color, None),
-            (_p_display, "Piotroski F-Score", _p_color, None),
-            (_a_display, "Altman Z-Score", _a_color, None),
+            (_p_display, "Financial Health (0-8)", _p_color, None),
+            (_a_display, "Bankruptcy Risk Score", _a_color, None),
             (trade_freq_val, "Trade Freq", ACCENT, None),
             (vol_trend_val, "Trade Freq Trend", vol_trend_color, VOL_TREND_FONT),
             (news_label, "News Sentiment", news_color, None),
-            (f"{results[best_name].accuracy*100:.1f}%", "Best Accuracy", ACCENT, None),
+            (f"{results[best_name].accuracy*100:.1f}%", "ML Accuracy", ACCENT, None),
             (f"{results[best_name].roc_auc:.3f}", "ROC AUC", ACCENT, None),
             (f"{len(flags)}", "Insider Alerts", ORANGE_C if flags else GREEN_C, None),
         ]
+        _STAT_TIPS = {
+            "Financial Health (0-8)": "Rates financial health 0-8. Above 6 = strong fundamentals. Below 3 = weak.",
+            "Bankruptcy Risk Score": "Bankruptcy risk indicator. Above 3 = safe. Below 1.8 = distress.",
+            "ML Accuracy": "How often the ML model predicted correctly on held-out test data.",
+            "ROC AUC": "Model quality 0-1. Above 0.6 = useful. Above 0.7 = strong discrimination.",
+            "Combined Score": "Blended signal 0-100. Above 68 = BUY zone. Below 40 = SELL zone.",
+            "News Sentiment": "Ratio of bullish to bearish headlines in the current news feed.",
+            "Insider Alerts": "Number of unusual insider trading patterns detected in recent filings.",
+        }
         for item in stats:
             val, label, clr = item[0], item[1], item[2]
             value_font = item[3] if len(item) > 3 else None
-            _make_stat_box(self._stats_frame, val, label, color=clr,
-                           bg=BG_CARD, border_color=BG_CARD_BORDER, value_font=value_font)
+            _, _val_lbl, _lbl_lbl = _make_stat_box(
+                self._stats_frame, val, label, color=clr,
+                bg=BG_CARD, border_color=BG_CARD_BORDER, value_font=value_font)
+            if label in _STAT_TIPS:
+                _tip(_val_lbl, _STAT_TIPS[label])
+                _tip(_lbl_lbl, _STAT_TIPS[label])
 
         # ── Populate Return Predictions row (multi-horizon may finish later on a background thread)
         if multi_horizon_preds:
@@ -15114,6 +15920,10 @@ class StockPredictorApp(tk.Tk):
                 bg=BG_CARD,
                 fg=DIM,
             ).pack(pady=8)
+
+        # ── BOTTOM LINE + SIGNAL BREAKDOWN + TRADE SETUP update ─────────
+        self._update_bottom_line(
+            direction, confidence, valuation, insider_dict, news_items, price_df)
 
         # Summary — show key reasoning directly on dashboard
         self._summary_text.delete("1.0", "end")
@@ -15540,6 +16350,9 @@ class StockPredictorApp(tk.Tk):
             ticker, info.get("sector", "N/A"), info.get("name", "") or ""
         )
 
+        # ── Momentum panel (async, fires after main UI is painted) ───
+        self.after(200, lambda: self._momentum_panel_update(ticker, price_df, info))
+
         self._set_status(
             f"Analysis complete for {ticker}  |  "
             f"Last updated: {dt.datetime.now().strftime('%H:%M:%S')}")
@@ -15564,6 +16377,619 @@ class StockPredictorApp(tk.Tk):
                 fg=GREEN_C)
             for b in (self._sel_dash_btn, self._sel_details_btn):
                 b.pack(side="left", padx=2)
+
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # MOMENTUM SCREENER  — new tab
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _build_momentum_screener(self):
+        """Build the Momentum Screener tab with shortlist, post-earnings, RS, and gap sections."""
+        ms_canvas = tk.Canvas(self._tab_momentum, bg=BG, highlightthickness=0)
+        ms_scroll = ttk.Scrollbar(self._tab_momentum, orient="vertical", command=ms_canvas.yview)
+        self._ms_inner = tk.Frame(ms_canvas, bg=BG)
+        self._ms_inner.bind(
+            "<Configure>",
+            lambda e: ms_canvas.configure(scrollregion=ms_canvas.bbox("all")),
+        )
+        ms_canvas.create_window((0, 0), window=self._ms_inner, anchor="nw", tags="inner")
+        ms_canvas.configure(yscrollcommand=ms_scroll.set)
+        ms_canvas.pack(side="left", fill="both", expand=True)
+        ms_scroll.pack(side="right", fill="y")
+        ms_canvas.bind("<Configure>", lambda e: ms_canvas.itemconfig("inner", width=e.width))
+
+        f = self._ms_inner
+        self._ms_running = False
+        self._ms_stop_flag = False
+        # track results per sub-screener for shortlist aggregation
+        self._ms_pe_results = []    # post-earnings
+        self._ms_rs_results = []    # relative strength
+        self._ms_gap_results = []   # gap scanner
+        self._ms_mom_results = []   # original momentum screener
+
+        # ── Launch-screen prompt (shown until first scan runs) ─────────
+        self._ms_launch_outer, lp_card = _make_card(
+            f, title=None, border_color=ORANGE_C, padx=24, pady=20,
+            margin_x=12, margin_y=(12, 4))
+        tk.Label(lp_card, text="Find This Week's Best Momentum Trades",
+                 font=FONT_H1, bg=BG_CARD, fg=ORANGE_C).pack(anchor="w")
+        tk.Label(lp_card,
+                 text="Run the screener to find stocks with strong momentum, recent gaps, "
+                      "and insider activity — then get Claude's entry, stop, and target for each.",
+                 font=FONT_SM, bg=BG_CARD, fg=DIM, wraplength=900, justify="left").pack(
+                      anchor="w", pady=(6, 0))
+        tk.Button(
+            lp_card, text="  Run Momentum Scan  →", font=("Segoe UI", 11, "bold"),
+            bg=ORANGE_C, fg="#000", activebackground="#e59400",
+            relief="flat", padx=18, pady=6, cursor="hand2",
+            command=self._run_momentum_screener).pack(anchor="w", pady=(14, 0))
+
+        # ── Control card ──────────────────────────────────────────────
+        _, ctrl = _make_card(f, title=None, border_color=ORANGE_C,
+                             padx=16, pady=12, margin_x=12, margin_y=(8, 4))
+        ctrl_top = tk.Frame(ctrl, bg=BG_CARD)
+        ctrl_top.pack(fill="x")
+        tk.Label(ctrl_top, text="Momentum Screener Suite  (Claude AI + Web Search)",
+                 font=FONT_H2, bg=BG_CARD, fg=ORANGE_C).pack(side="left")
+
+        self._ms_scan_btn = tk.Button(
+            ctrl_top, text="  Run All Screeners", font=("Segoe UI", 10, "bold"),
+            bg=ORANGE_C, fg="#000", activebackground="#e59400",
+            relief="flat", padx=14, pady=3, cursor="hand2",
+            command=self._run_momentum_screener)
+        self._ms_scan_btn.pack(side="right")
+
+        self._ms_stop_btn = tk.Button(
+            ctrl_top, text="Stop", font=FONT_SM, bg=RED_C, fg="#fff",
+            activebackground="#ee5a24", relief="flat", padx=10, pady=2,
+            cursor="hand2", command=self._stop_momentum_screener)
+        self._ms_stop_btn.pack(side="right", padx=(0, 8))
+        self._ms_stop_btn.pack_forget()
+
+        tk.Label(ctrl, wraplength=1100, justify="left",
+                 font=FONT_SM, bg=BG_CARD, fg=DIM,
+                 text=(
+                     "Runs four screeners in parallel: Momentum (RSI/SMA/vol), "
+                     "Post-Earnings Gap, Relative Strength vs sector ETF, Gap Scanner.\n"
+                     "Stocks appearing in 2+ screeners are elevated to the Weekly Trade Shortlist "
+                     "and evaluated by Claude with live web search."
+                 )).pack(anchor="w", pady=(6, 0))
+
+        opts_row = tk.Frame(ctrl, bg=BG_CARD)
+        opts_row.pack(fill="x", pady=(8, 0))
+        tk.Label(opts_row, text="Tickers (comma-sep, blank = S&P500+momentum):",
+                 font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left")
+        self._ms_tickers_var = tk.StringVar()
+        tk.Entry(opts_row, textvariable=self._ms_tickers_var,
+                 font=FONT_MONO_SM, width=50, bg=BG_SECTION, fg=FG,
+                 insertbackground=FG, relief="flat").pack(side="left", padx=(6, 0))
+
+        self._ms_progress_lbl = tk.Label(
+            ctrl, text="Click 'Run All Screeners' to begin.",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w")
+        self._ms_progress_lbl.pack(anchor="w", pady=(6, 0))
+
+        # ── Weekly Trade Shortlist ────────────────────────────────────
+        self._ms_shortlist_outer, sl_card = _make_card(
+            f, title="This Week's Trades  (2+ screener hits  +  Claude verdict)",
+            border_color=GREEN_C, padx=12, pady=10, margin_x=12, margin_y=(4, 4))
+        tk.Label(sl_card, font=FONT_SM, bg=BG_CARD, fg=DIM,
+                 text="Stocks appearing in 2+ screeners below. Claude adds catalyst, entry, stop, target.").pack(anchor="w")
+        sl_cols = ("ticker", "verdict", "catalyst", "entry", "stop", "target", "screeners")
+        self._ms_sl_tree = ttk.Treeview(sl_card, columns=sl_cols,
+                                        show="headings", height=6, selectmode="browse")
+        sl_heads = {"ticker": "Ticker", "verdict": "Verdict", "catalyst": "Catalyst",
+                    "entry": "Entry", "stop": "Stop (-4%)", "target": "Target (+8%)",
+                    "screeners": "In Screeners"}
+        sl_widths = {"ticker": 72, "verdict": 72, "catalyst": 420,
+                     "entry": 70, "stop": 80, "target": 80, "screeners": 150}
+        for c in sl_cols:
+            self._ms_sl_tree.heading(c, text=sl_heads[c])
+            self._ms_sl_tree.column(c, width=sl_widths[c],
+                                    anchor="w" if c in ("catalyst", "screeners") else "center")
+        self._ms_sl_tree.tag_configure("buy",  foreground=GREEN_C, background="#0d2e1f")
+        self._ms_sl_tree.tag_configure("wait", foreground=ORANGE_C)
+        self._ms_sl_tree.tag_configure("pass_", foreground=DIM)
+        sl_vsb = ttk.Scrollbar(sl_card, orient="vertical", command=self._ms_sl_tree.yview)
+        sl_hsb = ttk.Scrollbar(sl_card, orient="horizontal", command=self._ms_sl_tree.xview)
+        self._ms_sl_tree.configure(yscrollcommand=sl_vsb.set, xscrollcommand=sl_hsb.set)
+        sl_f = tk.Frame(sl_card, bg=BG_CARD)
+        sl_f.pack(fill="both", expand=True, pady=(6, 0))
+        self._ms_sl_tree.grid(row=0, column=0, sticky="nsew", in_=sl_f)
+        sl_vsb.grid(row=0, column=1, sticky="ns", in_=sl_f)
+        sl_hsb.grid(row=1, column=0, sticky="ew", in_=sl_f)
+        sl_f.grid_rowconfigure(0, weight=1)
+        sl_f.grid_columnconfigure(0, weight=1)
+        self._ms_sl_tree.bind("<Double-1>", self._ms_on_double_click_sl)
+
+        # ── Post-Earnings Momentum ────────────────────────────────────
+        _, pe_card = _make_card(f, title="Post-Earnings Momentum  (gapped up 3%+ on earnings, holding)",
+                                border_color=BLUE_C, padx=12, pady=8,
+                                margin_x=12, margin_y=(4, 4))
+        tk.Label(pe_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
+                 text="Earnings in past 5 days  |  Gap 3%+  |  Volume 2x+  |  Price still above gap open  |  RSI 45-80").pack(anchor="w")
+        pe_cols = ("ticker", "gap_pct", "vol_ratio", "rsi", "days_since", "price", "sma20")
+        self._ms_pe_tree = ttk.Treeview(pe_card, columns=pe_cols,
+                                        show="headings", height=8, selectmode="browse")
+        pe_heads = {"ticker": "Ticker", "gap_pct": "Gap %", "vol_ratio": "Vol Ratio",
+                    "rsi": "RSI", "days_since": "Days Ago", "price": "Price", "sma20": "> SMA20"}
+        pe_widths = {"ticker": 72, "gap_pct": 70, "vol_ratio": 80,
+                     "rsi": 60, "days_since": 80, "price": 80, "sma20": 70}
+        for c in pe_cols:
+            self._ms_pe_tree.heading(c, text=pe_heads[c])
+            self._ms_pe_tree.column(c, width=pe_widths[c], anchor="center")
+        self._ms_pe_tree.tag_configure("yes", foreground=GREEN_C)
+        pe_vsb = ttk.Scrollbar(pe_card, orient="vertical", command=self._ms_pe_tree.yview)
+        self._ms_pe_tree.configure(yscrollcommand=pe_vsb.set)
+        pe_f = tk.Frame(pe_card, bg=BG_CARD)
+        pe_f.pack(fill="both", expand=True, pady=(4, 0))
+        self._ms_pe_tree.grid(row=0, column=0, sticky="nsew", in_=pe_f)
+        pe_vsb.grid(row=0, column=1, sticky="ns", in_=pe_f)
+        pe_f.grid_rowconfigure(0, weight=1)
+        pe_f.grid_columnconfigure(0, weight=1)
+        self._ms_pe_tree.bind("<Double-1>", self._ms_on_double_click_generic)
+
+        # ── Relative Strength Ranker ──────────────────────────────────
+        _, rs_card = _make_card(f, title="Relative Strength vs Sector ETF",
+                                border_color=ACCENT, padx=12, pady=8,
+                                margin_x=12, margin_y=(4, 4))
+        tk.Label(rs_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
+                 text="RS = stock return minus sector ETF return for each period. Sorted by composite score descending.").pack(anchor="w")
+        rs_cols = ("ticker", "sector", "rs_5d", "rs_10d", "rs_20d", "score")
+        self._ms_rs_tree = ttk.Treeview(rs_card, columns=rs_cols,
+                                        show="headings", height=10, selectmode="browse")
+        rs_heads = {"ticker": "Ticker", "sector": "Sector",
+                    "rs_5d": "RS 5D", "rs_10d": "RS 10D", "rs_20d": "RS 20D", "score": "Score"}
+        rs_widths = {"ticker": 72, "sector": 140, "rs_5d": 70, "rs_10d": 70, "rs_20d": 70, "score": 70}
+        for c in rs_cols:
+            self._ms_rs_tree.heading(c, text=rs_heads[c])
+            self._ms_rs_tree.column(c, width=rs_widths[c],
+                                    anchor="w" if c == "sector" else "center")
+        self._ms_rs_tree.tag_configure("strong", foreground=GREEN_C)
+        self._ms_rs_tree.tag_configure("weak",   foreground=RED_C)
+        rs_vsb = ttk.Scrollbar(rs_card, orient="vertical", command=self._ms_rs_tree.yview)
+        self._ms_rs_tree.configure(yscrollcommand=rs_vsb.set)
+        rs_f = tk.Frame(rs_card, bg=BG_CARD)
+        rs_f.pack(fill="both", expand=True, pady=(4, 0))
+        self._ms_rs_tree.grid(row=0, column=0, sticky="nsew", in_=rs_f)
+        rs_vsb.grid(row=0, column=1, sticky="ns", in_=rs_f)
+        rs_f.grid_rowconfigure(0, weight=1)
+        rs_f.grid_columnconfigure(0, weight=1)
+        self._ms_rs_tree.bind("<Double-1>", self._ms_on_double_click_generic)
+
+        # ── Gap Scanner ───────────────────────────────────────────────
+        _, gap_card = _make_card(f, title="Gap Scanner  (gapped up this week, still holding)",
+                                 border_color=ORANGE_C, padx=12, pady=8,
+                                 margin_x=12, margin_y=(4, 4))
+        tk.Label(gap_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
+                 text="Gap 3%+  |  Volume 1.5x+ 20-day avg  |  Current price >= gap open").pack(anchor="w")
+        gap_cols = ("ticker", "gap_pct", "gap_date", "vol_ratio", "holding", "price")
+        self._ms_gap_tree = ttk.Treeview(gap_card, columns=gap_cols,
+                                         show="headings", height=8, selectmode="browse")
+        gap_heads = {"ticker": "Ticker", "gap_pct": "Gap %", "gap_date": "Date",
+                     "vol_ratio": "Vol Ratio", "holding": "Gap Holding", "price": "Price"}
+        gap_widths = {"ticker": 72, "gap_pct": 70, "gap_date": 90,
+                      "vol_ratio": 80, "holding": 90, "price": 80}
+        for c in gap_cols:
+            self._ms_gap_tree.heading(c, text=gap_heads[c])
+            self._ms_gap_tree.column(c, width=gap_widths[c], anchor="center")
+        self._ms_gap_tree.tag_configure("holding",     foreground=GREEN_C)
+        self._ms_gap_tree.tag_configure("not_holding", foreground=DIM)
+        gap_vsb = ttk.Scrollbar(gap_card, orient="vertical", command=self._ms_gap_tree.yview)
+        self._ms_gap_tree.configure(yscrollcommand=gap_vsb.set)
+        gap_f = tk.Frame(gap_card, bg=BG_CARD)
+        gap_f.pack(fill="both", expand=True, pady=(4, 0))
+        self._ms_gap_tree.grid(row=0, column=0, sticky="nsew", in_=gap_f)
+        gap_vsb.grid(row=0, column=1, sticky="ns", in_=gap_f)
+        gap_f.grid_rowconfigure(0, weight=1)
+        gap_f.grid_columnconfigure(0, weight=1)
+        self._ms_gap_tree.bind("<Double-1>", self._ms_on_double_click_generic)
+
+        # ── Original Momentum Screener results ────────────────────────
+        _, res_card = _make_card(f, title="Momentum Filter  (10d chg 5-40%, RSI 55-75, above SMA20+50, elevated vol)",
+                                 border_color=BG_CARD_BORDER,
+                                 padx=12, pady=8, margin_x=12, margin_y=(4, 4))
+        ms_cols = ("rank", "ticker", "verdict", "score", "chg10d", "rsi", "vol_ratio", "catalyst")
+        self._ms_tree = ttk.Treeview(res_card, columns=ms_cols,
+                                     show="headings", height=10, selectmode="browse")
+        ms_heads = {"rank": "#", "ticker": "Ticker", "verdict": "Verdict",
+                    "score": "Score", "chg10d": "10d %", "rsi": "RSI",
+                    "vol_ratio": "Vol Ratio", "catalyst": "Catalyst / Rationale"}
+        ms_widths = {"rank": 36, "ticker": 72, "verdict": 72, "score": 60,
+                     "chg10d": 70, "rsi": 60, "vol_ratio": 80, "catalyst": 500}
+        for c in ms_cols:
+            self._ms_tree.heading(c, text=ms_heads[c])
+            self._ms_tree.column(c, width=ms_widths[c],
+                                 anchor="w" if c == "catalyst" else "center")
+        self._ms_tree.tag_configure("buy",   foreground=GREEN_C, background="#0d2e1f")
+        self._ms_tree.tag_configure("wait",  foreground=ORANGE_C)
+        self._ms_tree.tag_configure("pass_", foreground=DIM)
+        ms_vsb = ttk.Scrollbar(res_card, orient="vertical", command=self._ms_tree.yview)
+        ms_hsb = ttk.Scrollbar(res_card, orient="horizontal", command=self._ms_tree.xview)
+        self._ms_tree.configure(yscrollcommand=ms_vsb.set, xscrollcommand=ms_hsb.set)
+        ms_tree_f = tk.Frame(res_card, bg=BG_CARD)
+        ms_tree_f.pack(fill="both", expand=True)
+        self._ms_tree.grid(row=0, column=0, sticky="nsew", in_=ms_tree_f)
+        ms_vsb.grid(row=0, column=1, sticky="ns", in_=ms_tree_f)
+        ms_hsb.grid(row=1, column=0, sticky="ew", in_=ms_tree_f)
+        ms_tree_f.grid_rowconfigure(0, weight=1)
+        ms_tree_f.grid_columnconfigure(0, weight=1)
+        self._ms_tree.bind("<Double-1>", self._ms_on_double_click)
+
+        # ── Claude Analysis Detail ────────────────────────────────────
+        _, det_card = _make_card(f, title="Claude Analysis Detail",
+                                 padx=8, pady=8, fill="both", expand=True,
+                                 margin_x=12, margin_y=(2, 8))
+        self._ms_detail = scrolledtext.ScrolledText(
+            det_card, font=FONT_MONO_SM, bg=BG_SECTION, fg=FG,
+            insertbackground=FG, relief="flat", wrap="word", height=12,
+            highlightthickness=1, highlightbackground=BG_CARD_BORDER,
+            highlightcolor=BG_CARD_BORDER)
+        self._ms_detail.pack(fill="both", expand=True)
+        self._ms_detail.insert("1.0",
+            "Click 'Run All Screeners' to begin.\n\n"
+            "Four screeners run in parallel:\n"
+            "  1. Momentum Filter  — 10d change 5-40%, RSI 55-75, above SMA20+50, elevated volume\n"
+            "  2. Post-Earnings    — gapped up 3%+ on earnings day, volume 2x+, still holding\n"
+            "  3. Relative Strength — outperforming sector ETF over 5/10/20 days\n"
+            "  4. Gap Scanner      — gapped up this week, gap still intact\n\n"
+            "Stocks in 2+ screeners go to the Weekly Trade Shortlist with Claude entry/stop/target.\n"
+            "Double-click any row to analyze it in the Overview tab.")
+
+    def _stop_momentum_screener(self):
+        self._ms_stop_flag = True
+        self._ms_progress_lbl.config(text="Stopping...")
+
+    def _run_momentum_screener(self):
+        if self._ms_running:
+            return
+        self._ms_running = True
+        self._ms_stop_flag = False
+        self._ms_scan_btn.config(state="disabled", text="Scanning...")
+        self._ms_stop_btn.pack(side="right", padx=(0, 8))
+        for tree in (self._ms_tree, self._ms_pe_tree, self._ms_rs_tree,
+                     self._ms_gap_tree, self._ms_sl_tree):
+            for row in tree.get_children():
+                tree.delete(row)
+        self._ms_pe_results.clear()
+        self._ms_rs_results.clear()
+        self._ms_gap_results.clear()
+        self._ms_mom_results.clear()
+        self._ms_detail.config(state="normal")
+        self._ms_detail.delete("1.0", "end")
+        self._ms_detail.insert("1.0", "Running all screeners...\n")
+        self._ms_detail.config(state="disabled")
+
+        raw = self._ms_tickers_var.get().strip()
+        if raw:
+            universe = [t.strip().upper() for t in raw.replace(";", ",").split(",") if t.strip()]
+        else:
+            from scanner import SP500_FALLBACK, MOMENTUM_EXTRAS
+            universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
+
+        threading.Thread(target=self._momentum_screener_worker,
+                         args=(universe,), daemon=True).start()
+
+    def _momentum_screener_worker(self, universe: list):
+        import concurrent.futures as _cf
+        from scanner import (scan_post_earnings_momentum,
+                             scan_relative_strength, scan_gaps)
+
+        self.after(0, lambda: self._ms_progress_lbl.config(
+            text="Running Post-Earnings, RS, and Gap screeners in parallel..."))
+
+        # Run the three scanner.py screeners in parallel threads
+        pe_results, rs_results, gap_results = [], [], []
+        with _cf.ThreadPoolExecutor(max_workers=3) as pool:
+            fut_pe  = pool.submit(scan_post_earnings_momentum, universe)
+            fut_rs  = pool.submit(scan_relative_strength, universe)
+            fut_gap = pool.submit(scan_gaps, universe)
+            try:
+                pe_results  = fut_pe.result()
+            except Exception:
+                pass
+            try:
+                rs_results  = fut_rs.result()
+            except Exception:
+                pass
+            try:
+                gap_results = fut_gap.result()
+            except Exception:
+                pass
+
+        self._ms_pe_results  = pe_results
+        self._ms_rs_results  = rs_results
+        self._ms_gap_results = gap_results
+
+        self.after(0, lambda: self._ms_populate_pe(pe_results))
+        self.after(0, lambda: self._ms_populate_rs(rs_results))
+        self.after(0, lambda: self._ms_populate_gap(gap_results))
+
+        # Momentum filter (original screener)
+        self.after(0, lambda: self._ms_progress_lbl.config(
+            text=f"Running momentum filter on {len(universe)} tickers..."))
+        passing = []
+        total = len(universe)
+        for i, ticker in enumerate(universe):
+            if self._ms_stop_flag:
+                break
+            if i % 20 == 0:
+                self.after(0, lambda i=i, p=len(passing): self._ms_progress_lbl.config(
+                    text=f"Momentum filter: {i}/{total}  |  {p} passing"))
+            try:
+                sigs = _compute_momentum_signals(ticker)
+                if sigs is None:
+                    continue
+                passing.append((ticker, sigs))
+            except Exception:
+                continue
+
+        mom_results = []
+        for rank, (ticker, sigs) in enumerate(passing, 1):
+            if self._ms_stop_flag:
+                break
+            self.after(0, lambda r=rank, t=ticker, tot=len(passing):
+                       self._ms_progress_lbl.config(
+                           text=f"Claude: momentum {r}/{tot}: {t}"))
+            try:
+                verdict, score, catalyst, rationale, risk = _call_claude_momentum(
+                    ticker, sigs, company_name=sigs.get("name", ticker))
+            except Exception as exc:
+                verdict, score, catalyst, rationale, risk = "PASS", 5, "n/a", str(exc)[:80], "n/a"
+            row = {"rank": rank, "ticker": ticker, "verdict": verdict,
+                   "score": score, "sigs": sigs,
+                   "catalyst": catalyst, "rationale": rationale, "risk": risk}
+            mom_results.append(row)
+            self.after(0, lambda r=dict(row): self._ms_insert_row(r))
+
+        self._ms_mom_results = mom_results
+
+        # Build shortlist: tickers in 2+ screeners
+        self.after(0, lambda: self._ms_progress_lbl.config(
+            text="Building shortlist and running Claude on top picks..."))
+        self._ms_build_shortlist_async(pe_results, rs_results, gap_results, mom_results)
+
+    def _ms_populate_pe(self, results: list):
+        for r in results:
+            tag = "yes" if r.get("above_sma20") else ""
+            self._ms_pe_tree.insert("", "end", tags=(tag,), values=(
+                r["ticker"],
+                f"{r['gap_pct']:+.1f}%",
+                f"{r['volume_ratio']:.1f}x",
+                f"{r['rsi']:.1f}",
+                r["days_since_earnings"],
+                f"${r['current_price']:.2f}",
+                "Yes" if r.get("above_sma20") else "No",
+            ))
+
+    def _ms_populate_rs(self, results: list):
+        for r in results[:50]:  # top 50 by composite score
+            score = r.get("composite_rs_score")
+            tag = "strong" if (score or 0) > 3 else ("weak" if (score or 0) < -3 else "")
+            self._ms_rs_tree.insert("", "end", tags=(tag,), values=(
+                r["ticker"],
+                r.get("sector", ""),
+                f"{r.get('rs_5d') or 0:+.2f}%",
+                f"{r.get('rs_10d') or 0:+.2f}%",
+                f"{r.get('rs_20d') or 0:+.2f}%",
+                f"{score or 0:+.2f}",
+            ))
+
+    def _ms_populate_gap(self, results: list):
+        for r in results:
+            tag = "holding" if r.get("gap_holding") else "not_holding"
+            self._ms_gap_tree.insert("", "end", tags=(tag,), values=(
+                r["ticker"],
+                f"{r['gap_pct']:+.1f}%",
+                r["gap_date"],
+                f"{r['vol_ratio']:.1f}x",
+                "Yes" if r.get("gap_holding") else "No",
+                f"${r['current_price']:.2f}",
+            ))
+
+    def _ms_build_shortlist_async(self, pe, rs, gap, mom):
+        def _worker():
+            from collections import defaultdict
+            counts = defaultdict(list)
+            pe_tickers  = {r["ticker"] for r in pe}
+            rs_tickers  = {r["ticker"] for r in rs[:20]}  # top 20 RS only
+            gap_tickers = {r["ticker"] for r in gap if r.get("gap_holding")}
+            mom_tickers = {r["ticker"] for r in mom if r.get("verdict") == "BUY"}
+            for t in pe_tickers:
+                counts[t].append("Post-Earnings")
+            for t in rs_tickers:
+                counts[t].append("Rel Strength")
+            for t in gap_tickers:
+                counts[t].append("Gap")
+            for t in mom_tickers:
+                counts[t].append("Momentum")
+            shortlist = [(t, screeners) for t, screeners in counts.items()
+                         if len(screeners) >= 2]
+            shortlist.sort(key=lambda x: len(x[1]), reverse=True)
+
+            for ticker, screeners in shortlist[:10]:
+                if self._ms_stop_flag:
+                    break
+                self.after(0, lambda t=ticker: self._ms_progress_lbl.config(
+                    text=f"Claude shortlist: {t}..."))
+                try:
+                    import yfinance as _yf
+                    hist = _yf.download(ticker, period="1mo", interval="1d",
+                                       progress=False, auto_adjust=True)
+                    entry = float(hist["Close"].squeeze().iloc[-1]) if hist is not None and len(hist) > 0 else 0.0
+                except Exception:
+                    entry = 0.0
+                stop   = round(entry * 0.96, 2) if entry else 0.0
+                target = round(entry * 1.08, 2) if entry else 0.0
+                sigs_stub = {"chg10d": 0, "rsi": 60, "vol_ratio": 1.5,
+                             "above_sma20": True, "above_sma50": True,
+                             "last_price": entry, "name": ticker, "sector": ""}
+                try:
+                    verdict, _, catalyst, rationale, _ = _call_claude_shortlist(
+                        ticker, entry, stop, target, screeners)
+                except Exception as exc:
+                    verdict, catalyst, rationale = "WAIT", "n/a", str(exc)[:80]
+                self.after(0, lambda t=ticker, v=verdict, cat=catalyst,
+                           e=entry, s=stop, tgt=target, scr=screeners:
+                           self._ms_insert_shortlist(t, v, cat, e, s, tgt, scr))
+
+            self._ms_running = False
+            self.after(0, lambda: (
+                self._ms_scan_btn.config(state="normal", text="  Run All Screeners"),
+                self._ms_stop_btn.pack_forget(),
+                self._ms_progress_lbl.config(text="All screeners complete. Shortlist updated."),
+            ))
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _ms_insert_shortlist(self, ticker, verdict, catalyst, entry, stop, target, screeners):
+        tag = "buy" if verdict == "BUY" else ("wait" if verdict == "WAIT" else "pass_")
+        cat_short = (catalyst or "")[:100]
+        scr_str = " + ".join(screeners)
+        self._ms_sl_tree.insert("", "end", tags=(tag,), values=(
+            ticker, verdict, cat_short,
+            f"${entry:.2f}" if entry else "--",
+            f"${stop:.2f}"  if stop   else "--",
+            f"${target:.2f}" if target else "--",
+            scr_str,
+        ))
+        # Hide the launch prompt once any result is inserted
+        if getattr(self, "_ms_launch_outer", None):
+            self.after(0, lambda: self._ms_launch_outer.pack_forget())
+
+    def _ms_insert_row(self, r: dict):
+        sigs = r["sigs"]
+        tag = "buy" if r["verdict"] == "BUY" else ("wait" if r["verdict"] == "WAIT" else "pass_")
+        catalyst_short = (r["catalyst"] or "")[:120]
+        self._ms_tree.insert("", "end", tags=(tag,), values=(
+            r["rank"], r["ticker"], r["verdict"],
+            f"{r['score']}/10",
+            f"{sigs.get('chg10d', 0):+.1f}%",
+            f"{sigs.get('rsi', 0):.1f}",
+            f"{sigs.get('vol_ratio', 0):.1f}x",
+            catalyst_short,
+        ))
+        full = (
+            f"{'='*60}\n"
+            f"  {r['ticker']}  |  VERDICT: {r['verdict']}  |  SCORE: {r['score']}/10\n"
+            f"{'='*60}\n"
+            f"  10d change : {sigs.get('chg10d', 0):+.1f}%\n"
+            f"  RSI(14)    : {sigs.get('rsi', 0):.1f}\n"
+            f"  Vol ratio  : {sigs.get('vol_ratio', 0):.1f}x 20-day avg\n"
+            f"  Price vs SMA20: {'above' if sigs.get('above_sma20') else 'below'}\n"
+            f"  Price vs SMA50: {'above' if sigs.get('above_sma50') else 'below'}\n"
+            f"\n  CATALYST   : {r['catalyst']}\n"
+            f"\n  RATIONALE  : {r['rationale']}\n"
+            f"\n  KEY RISK   : {r['risk']}\n\n"
+        )
+        self._ms_detail.config(state="normal")
+        self._ms_detail.insert("end", full)
+        self._ms_detail.config(state="disabled")
+
+    def _ms_on_double_click(self, event):
+        sel = self._ms_tree.selection()
+        if not sel:
+            return
+        vals = self._ms_tree.item(sel[0], "values")
+        if not vals:
+            return
+        ticker = str(vals[1])
+        self._ticker_var.set(ticker)
+        self._nb.select(0)
+        self.after(100, self._run_analysis)
+
+    def _ms_on_double_click_sl(self, event):
+        sel = self._ms_sl_tree.selection()
+        if not sel:
+            return
+        vals = self._ms_sl_tree.item(sel[0], "values")
+        if not vals:
+            return
+        ticker = str(vals[0])
+        self._ticker_var.set(ticker)
+        self._nb.select(0)
+        self.after(100, self._run_analysis)
+
+    def _ms_on_double_click_generic(self, event):
+        widget = event.widget
+        sel = widget.selection()
+        if not sel:
+            return
+        vals = widget.item(sel[0], "values")
+        if not vals:
+            return
+        ticker = str(vals[0])
+        self._ticker_var.set(ticker)
+        self._nb.select(0)
+        self.after(100, self._run_analysis)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # MOMENTUM PANEL — Overview tab helpers
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _momentum_panel_refresh(self):
+        ticker = getattr(self, "_live_dash_ticker", None)
+        if not ticker:
+            return
+        price_df = getattr(self, "_last_dash_price_df", None)
+        info = getattr(self, "_last_info", {})
+        if price_df is None:
+            self._mom_status_lbl.config(text="No data yet — run Search & Analyze first.", fg=DIM)
+            return
+        self._momentum_panel_update(ticker, price_df, info)
+
+    def _momentum_panel_update(self, ticker: str, price_df, info: dict):
+        self._last_dash_price_df = price_df
+        self._mom_status_lbl.config(text=f"Computing momentum signals for {ticker}...", fg=DIM)
+        self._mom_verdict_lbl.config(text="VERDICT: --", fg=DIM)
+        self._mom_score_lbl.config(text="SCORE: --/10", fg=DIM)
+        self._mom_catalyst_lbl.config(text="CATALYST: --", fg=DIM)
+        self._mom_rationale_lbl.config(text="RATIONALE: --", fg=DIM)
+        self._mom_risk_lbl.config(text="KEY RISK: --", fg=DIM)
+        if getattr(self, "_mom_trade_lbl", None):
+            self._mom_trade_lbl.config(text="", fg=DIM)
+
+        def _worker():
+            try:
+                sigs = _compute_momentum_signals(ticker, price_df=price_df, info=info)
+                if sigs is None:
+                    self.after(0, lambda: self._mom_status_lbl.config(
+                        text="Insufficient data to compute momentum signals.", fg=DIM))
+                    return
+                entry  = round(sigs["last_price"], 2)
+                stop   = round(entry * 0.96, 2)
+                target = round(entry * 1.08, 2)
+                risk_per_share = entry - stop
+                shares_for_100 = int(100 / risk_per_share) if risk_per_share > 0 else 0
+                verdict, score, catalyst, rationale, risk = _call_claude_momentum(
+                    ticker, sigs, company_name=info.get("name", ticker))
+                self.after(0, lambda: self._momentum_panel_paint(
+                    ticker, verdict, score, catalyst, rationale, risk,
+                    entry, stop, target, shares_for_100))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._mom_status_lbl.config(
+                    text=f"Error: {e}", fg=RED_C))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _momentum_panel_paint(self, ticker, verdict, score, catalyst, rationale, risk,
+                               entry=None, stop=None, target=None, shares=0):
+        v_color = GREEN_C if verdict == "BUY" else (ORANGE_C if verdict == "WAIT" else DIM)
+        self._mom_verdict_lbl.config(text=f"VERDICT: {verdict}", fg=v_color)
+        self._mom_score_lbl.config(
+            text=f"SCORE: {score}/10",
+            fg=GREEN_C if score >= 7 else (ORANGE_C if score >= 5 else DIM))
+        self._mom_catalyst_lbl.config(text=f"CATALYST: {catalyst}", fg=FG)
+        self._mom_rationale_lbl.config(text=f"RATIONALE: {rationale}", fg=DIM)
+        self._mom_risk_lbl.config(text=f"KEY RISK: {risk}", fg=RED_C)
+        if getattr(self, "_mom_trade_lbl", None) and entry:
+            self._mom_trade_lbl.config(
+                text=(f"Entry: ${entry:.2f}  |  Stop: ${stop:.2f} (-4%)  |  "
+                      f"Target: ${target:.2f} (+8%)  |  "
+                      f"Shares for $100 profit: {shares}"),
+                fg=ORANGE_C)
+        self._mom_status_lbl.config(
+            text=f"Momentum analysis complete for {ticker}  |  Click Refresh to re-run.",
+            fg=DIM)
 
     def _show_investor_recommendations(self, ticker: str):
         """
@@ -16260,7 +17686,7 @@ class StockPredictorApp(tk.Tk):
         if v.peg_ratio:
             stat_items.append((f"{v.peg_ratio:.2f}x", "PEG Ratio", FG))
         if getattr(v, "ev_ebitda", None):
-            stat_items.append((f"{v.ev_ebitda:.1f}x", "EV/EBITDA", ACCENT))
+            stat_items.append((f"{v.ev_ebitda:.1f}x", "Valuation Multiple (EV/EBITDA)", ACCENT))
         if getattr(v, "pfcf", None):
             stat_items.append((f"{v.pfcf:.1f}x", "P/FCF", ACCENT))
         if v.pb_ratio:
@@ -16272,20 +17698,32 @@ class StockPredictorApp(tk.Tk):
         if p_score is not None:
             p_color = GREEN_C if p_score >= 7 else (ORANGE_C if p_score >= 5 else RED_C)
             p_label = "Strong" if p_score >= 7 else ("OK" if p_score >= 5 else "Weak")
-            stat_items.append((f"{p_score}/8 ({p_label})", "Piotroski F-Score", p_color))
+            stat_items.append((f"{p_score}/8 ({p_label})", "Financial Health (0-8)", p_color))
         # Altman Z-Score distress signal
         a_zone = getattr(v, "altman_zone", None)
         a_score = getattr(v, "altman_z_score", None)
         if a_zone and a_zone != "N/A":
             a_color = GREEN_C if a_zone == "Safe" else (ORANGE_C if a_zone == "Grey" else RED_C)
             a_text = f"{a_score:.2f} ({a_zone})" if a_score else a_zone
-            stat_items.append((a_text, "Altman Z-Score", a_color))
+            stat_items.append((a_text, "Bankruptcy Risk Score", a_color))
         dy = getattr(v, "dividend_yield", None)
         if dy is not None and float(dy) > 0:
             stat_items.append((f"{float(dy):.2f}%", "Dividend Yield", FG))
+        _VAL_STAT_TIPS = {
+            "Valuation Multiple (EV/EBITDA)": "How expensive the company is vs its earnings. Lower = cheaper. Compare to sector average.",
+            "Financial Health (0-8)": "Rates financial health 0-8. Above 6 = strong fundamentals. Below 3 = weak.",
+            "Bankruptcy Risk Score": "Bankruptcy risk indicator. Above 3 = safe. Below 1.8 = distress.",
+            "P/E Ratio": "Price divided by earnings per share. Lower = cheaper relative to earnings.",
+            "PEG Ratio": "P/E adjusted for growth. Below 1 = potentially undervalued vs growth rate.",
+            "Price/Book": "Price vs book value of assets. Below 1 = trading below asset value.",
+            "P/FCF": "Price vs free cash flow. Lower = more cash generated per dollar of stock price.",
+        }
         for val, label, clr in stat_items[:9]:
-            _make_stat_box(self._val_stats_frame, val, label, color=clr,
-                           bg=BG_CARD_ALT, border_color="#2d1f4a")
+            _, _vl, _ll = _make_stat_box(self._val_stats_frame, val, label, color=clr,
+                                         bg=BG_CARD_ALT, border_color="#2d1f4a")
+            if label in _VAL_STAT_TIPS:
+                _tip(_vl, _VAL_STAT_TIPS[label])
+                _tip(_ll, _VAL_STAT_TIPS[label])
 
         # Seven-method breakdown cards
         for w in self._val_methods_frame.winfo_children():

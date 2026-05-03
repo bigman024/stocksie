@@ -91,6 +91,49 @@ def _infer_impact(title: str, description: str) -> str:
     return "neutral"
 
 
+def _sentiment_confidence(title: str, description: str) -> str:
+    """Score sentiment confidence as HIGH / MED / LOW based on signal strength.
+
+    Counts: strong-sentiment keywords, negation modifiers, finance-specific terms.
+    HIGH = 3+ signals, MED = 2, LOW = 0-1.
+    """
+    text = (title + " " + (description or "")).lower()
+
+    strong_positive = re.compile(
+        r"\b(beat|beats|record high|all-time high|surge|soar|rally|blowout|"
+        r"exceeds estimates|strong earnings|rate cut|stimulus|buyback|upgrade)\b"
+    )
+    strong_negative = re.compile(
+        r"\b(miss|missed|plunge|crash|recession|layoff|downgrade|bankruptcy|"
+        r"default|collapse|selloff|sell-off|inflation surge|rate hike)\b"
+    )
+    finance_specific = re.compile(
+        r"\b(eps|earnings per share|revenue|guidance|forward pe|ebitda|"
+        r"fed funds|cpi|gdp|unemployment|basis points|yield curve|"
+        r"s&p 500|nasdaq|dow jones|ipo|merger|acquisition|dividend)\b"
+    )
+    negation = re.compile(r"\b(not|no |didn.t|doesn.t|won.t|fails to|missed)\b")
+
+    signals = 0
+    if strong_positive.search(text) or strong_negative.search(text):
+        signals += 1
+    if finance_specific.search(text):
+        signals += 1
+    if negation.search(text):
+        signals += 1
+    # Multiple strong keyword hits add another signal
+    pos_hits = len(strong_positive.findall(text))
+    neg_hits = len(strong_negative.findall(text))
+    if pos_hits + neg_hits >= 2:
+        signals += 1
+
+    if signals >= 3:
+        return "HIGH"
+    if signals >= 2:
+        return "MED"
+    return "LOW"
+
+
 def _extract_tickers_sectors(title: str) -> str:
     # Simple extraction: $TICKER patterns and common sector terms
     tickers = re.findall(r"\$[A-Z]{1,5}\b", title)
