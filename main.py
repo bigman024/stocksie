@@ -108,6 +108,20 @@ from quant_analyst import (
     format_verdict_for_summary,
     METHODOLOGY_FULL,
 )
+try:
+    from quant_brain import (
+        run_quant_brain, run_institutional_analysis, run_sykes_scan,
+        run_macro_framework, load_account_size, save_account_size,
+    )
+    _QUANT_BRAIN_AVAILABLE = True
+except ImportError:
+    _QUANT_BRAIN_AVAILABLE = False
+    def run_quant_brain(*a, **kw): return {}
+    def run_institutional_analysis(*a, **kw): return {}
+    def run_sykes_scan(*a, **kw): return None
+    def run_macro_framework(*a, **kw): return {}
+    def load_account_size(): return 5000.0
+    def save_account_size(s): pass
 from trading_strategy import (
     batch_strategy_for_screener_row,
     batch_strategy_from_dashboard,
@@ -8632,6 +8646,9 @@ class StockPredictorApp(tk.Tk):
             _meaning_lbl.pack(side="left", fill="x", expand=True)
             self._sb_rows[_sig_name] = (_reading_lbl, _meaning_lbl)
 
+        # ── QUANT BRAIN card ──────────────────────────────────────────
+        self._build_quant_brain_card(f)
+
         # Short guide (reduces tab confusion — everything for one stock is on this page)
         _, hint_card = _make_card(
             f, title=None, border_color=BG_CARD_BORDER, padx=16, pady=10,
@@ -16465,6 +16482,387 @@ class StockPredictorApp(tk.Tk):
             for b in (self._sel_dash_btn, self._sel_details_btn):
                 b.pack(side="left", padx=2)
 
+        # ── Launch Quant Brain analysis (additive — runs after main UI is painted) ──
+        threading.Thread(
+            target=lambda t=ticker, p=price_df, i=info: self._run_quant_brain_async(t, p, i),
+            daemon=True,
+        ).start()
+
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # QUANT BRAIN — card builder + async methods
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _toggle_section(self, header_lbl, content_frame, arrow_var):
+        """Toggle a collapsible section: show/hide content_frame."""
+        visible = arrow_var.get()
+        if visible:
+            content_frame.pack_forget()
+            header_lbl.config(text=header_lbl.cget("text").replace("▼", "▶"))
+            arrow_var.set(False)
+        else:
+            content_frame.pack(fill="x", pady=(0, 4))
+            header_lbl.config(text=header_lbl.cget("text").replace("▶", "▼"))
+            arrow_var.set(True)
+
+    def _build_quant_brain_card(self, f):
+        """Build the Quant Brain collapsible card in the Overview tab."""
+        _, qb_card = _make_card(
+            f, title="⚡ QUANT BRAIN",
+            border_color=BLUE_C, padx=16, pady=12,
+            margin_x=16, margin_y=(4, 4))
+
+        placeholder = "Run Search & Analyze to populate."
+
+        def _make_section(parent, title):
+            """Create a collapsible section. Returns (header_lbl, content_frame, arrow_var)."""
+            arrow_var = tk.BooleanVar(value=False)
+            hdr_frame = tk.Frame(parent, bg=BG_CARD)
+            hdr_frame.pack(fill="x", pady=(4, 0))
+            hdr_lbl = tk.Label(
+                hdr_frame, text=f"▶ {title}",
+                font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=ACCENT,
+                cursor="hand2", anchor="w")
+            hdr_lbl.pack(side="left")
+            content = tk.Frame(parent, bg=BG_CARD)
+            # bind toggle
+            hdr_lbl.bind("<Button-1>", lambda e, h=hdr_lbl, c=content, a=arrow_var:
+                         self._toggle_section(h, c, a))
+            return hdr_lbl, content, arrow_var
+
+        # Section 1: Statistical Edge
+        _make_section(qb_card, "STATISTICAL EDGE")
+        self._qb_edge_lbl = tk.Label(
+            qb_card, text=placeholder, font=FONT_SM, bg=BG_CARD, fg=DIM,
+            wraplength=900, justify="left", anchor="w")
+        self._qb_edge_lbl.pack(anchor="w", pady=(0, 2))
+
+        # Section 2: Risk & Sizing
+        _make_section(qb_card, "RISK & SIZING")
+        risk_frame = tk.Frame(qb_card, bg=BG_CARD)
+        risk_frame.pack(fill="x", pady=(0, 2))
+        self._qb_sharpe_lbl = tk.Label(risk_frame, text="Sharpe: —", font=FONT_SM, bg=BG_CARD, fg=DIM)
+        self._qb_sharpe_lbl.pack(side="left", padx=(0, 16))
+        self._qb_sortino_lbl = tk.Label(risk_frame, text="Sortino: —", font=FONT_SM, bg=BG_CARD, fg=DIM)
+        self._qb_sortino_lbl.pack(side="left", padx=(0, 16))
+        self._qb_maxdd_lbl = tk.Label(risk_frame, text="MaxDD: —", font=FONT_SM, bg=BG_CARD, fg=DIM)
+        self._qb_maxdd_lbl.pack(side="left", padx=(0, 16))
+        self._qb_calmar_lbl = tk.Label(risk_frame, text="Calmar: —", font=FONT_SM, bg=BG_CARD, fg=DIM)
+        self._qb_calmar_lbl.pack(side="left")
+        acct_row = tk.Frame(qb_card, bg=BG_CARD)
+        acct_row.pack(fill="x", pady=(2, 0))
+        tk.Label(acct_row, text="Account size $:", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left")
+        self._qb_acct_var = tk.StringVar(value=str(int(load_account_size())))
+        tk.Entry(acct_row, textvariable=self._qb_acct_var, width=10,
+                 bg=BG_SECTION, fg=FG, insertbackground=FG, relief="flat",
+                 font=FONT_SM).pack(side="left", padx=(4, 8))
+        tk.Button(
+            acct_row, text="Save", font=FONT_SM,
+            bg=BG_SECTION, fg=ACCENT, relief="flat", padx=6, pady=1,
+            cursor="hand2",
+            command=lambda: save_account_size(float(self._qb_acct_var.get() or 5000))
+        ).pack(side="left")
+        self._qb_sizing_lbl = tk.Label(
+            qb_card, text="", font=FONT_SM, bg=BG_CARD, fg=FG,
+            wraplength=900, justify="left", anchor="w")
+        self._qb_sizing_lbl.pack(anchor="w", pady=(2, 2))
+
+        # Section 3: Factor Scores
+        _make_section(qb_card, "FACTOR SCORES")
+        self._qb_factors_frame = tk.Frame(qb_card, bg=BG_CARD)
+        self._qb_factors_frame.pack(fill="x", pady=(0, 2))
+        tk.Label(self._qb_factors_frame, text=placeholder,
+                 font=FONT_SM, bg=BG_CARD, fg=DIM).pack(anchor="w")
+
+        # Section 4: Smart Money
+        _make_section(qb_card, "SMART MONEY")
+        self._qb_smart_lbl = tk.Label(
+            qb_card, text=placeholder, font=FONT_SM, bg=BG_CARD, fg=DIM,
+            wraplength=900, justify="left", anchor="w")
+        self._qb_smart_lbl.pack(anchor="w", pady=(0, 2))
+
+        # Always-visible labels below sections
+        sep = tk.Frame(qb_card, bg=BG_CARD_BORDER, height=1)
+        sep.pack(fill="x", pady=(8, 4))
+
+        self._qb_regime_lbl = tk.Label(
+            qb_card, text=placeholder, font=FONT_SM, bg=BG_CARD, fg=DIM,
+            anchor="w", wraplength=900, justify="left")
+        self._qb_regime_lbl.pack(anchor="w")
+
+        self._qb_sykes_lbl = tk.Label(
+            qb_card, text="", font=FONT_SM, bg=BG_CARD, fg=ORANGE_C,
+            anchor="w", wraplength=900, justify="left")
+        # Hidden until small-cap detected
+
+        self._qb_macro_lbl = tk.Label(
+            qb_card, text=placeholder, font=FONT_SM, bg=BG_CARD, fg=DIM,
+            wraplength=900, justify="left", anchor="w")
+        self._qb_macro_lbl.pack(anchor="w", pady=(4, 0))
+
+        self._qb_verdict_lbl = tk.Label(
+            qb_card, text="", font=FONT_H2, bg=BG_CARD, fg=DIM, anchor="w")
+        self._qb_verdict_lbl.pack(anchor="w", pady=(6, 0))
+
+        self._qb_position_lbl = tk.Label(
+            qb_card, text="", font=FONT_SM, bg=BG_CARD, fg=FG, anchor="w")
+        self._qb_position_lbl.pack(anchor="w", pady=(2, 0))
+
+    def _run_quant_brain_async(self, ticker, price_df, info):
+        """Launch background thread to run quant brain analysis."""
+        self.after(0, lambda: self._qb_regime_lbl.config(
+            text="⚡ Computing quant metrics...", fg=DIM))
+
+        def _worker():
+            qb = {}
+            inst = {}
+            sykes = None
+            try:
+                qb = run_quant_brain(ticker, price_df, info)
+            except Exception:
+                pass
+            try:
+                inst = run_institutional_analysis(ticker, price_df, info)
+            except Exception:
+                pass
+            try:
+                sykes = run_sykes_scan(ticker, price_df, info)
+            except Exception:
+                pass
+            # Update fast results first
+            self.after(0, lambda q=qb, i=inst, s=sykes: self._update_quant_brain_ui(q, i, s))
+            # Macro is slow — update separately
+            try:
+                macro = run_macro_framework(ticker, info)
+            except Exception:
+                macro = {"error": "Macro analysis failed."}
+            self.after(0, lambda m=macro: self._update_quant_macro_ui(m))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _update_quant_brain_ui(self, qb, inst, sykes):
+        """Update Quant Brain card labels with computed results."""
+        if not qb:
+            return
+
+        # ── Statistical Edge
+        edge = qb.get("statistical_edge", {})
+        self._qb_edge_lbl.config(
+            text=edge.get("summary", "No edge data."),
+            fg=FG if edge.get("occurrences", 0) > 0 else DIM)
+
+        # ── Risk metrics
+        risk = qb.get("risk_metrics", {})
+        sharpe = risk.get("sharpe", 0)
+        sortino = risk.get("sortino", 0)
+        maxdd = risk.get("max_drawdown", 0)
+        calmar = risk.get("calmar", 0)
+        self._qb_sharpe_lbl.config(
+            text=f"Sharpe: {sharpe:.2f}",
+            fg=GREEN_C if sharpe > 1 else (ORANGE_C if sharpe > 0 else RED_C))
+        self._qb_sortino_lbl.config(
+            text=f"Sortino: {sortino:.2f}",
+            fg=GREEN_C if sortino > 1.5 else (ORANGE_C if sortino > 0 else RED_C))
+        self._qb_maxdd_lbl.config(
+            text=f"MaxDD: {maxdd:.1f}%",
+            fg=RED_C if maxdd < -20 else (ORANGE_C if maxdd < -10 else GREEN_C))
+        self._qb_calmar_lbl.config(
+            text=f"Calmar: {calmar:.2f}",
+            fg=GREEN_C if calmar > 1 else (ORANGE_C if calmar > 0 else RED_C))
+
+        # ── Kelly sizing
+        kelly = qb.get("kelly", {})
+        half_kelly = kelly.get("half_kelly", 0)
+        try:
+            acct = float(self._qb_acct_var.get() or 5000)
+        except Exception:
+            acct = 5000.0
+        # Try to get last price for share count
+        try:
+            last_price = self._last_dash_price or 100.0
+        except Exception:
+            last_price = 100.0
+        pos_dollars = half_kelly * acct
+        pos_shares = int(pos_dollars / last_price) if last_price > 0 else 0
+        if half_kelly > 0:
+            self._qb_sizing_lbl.config(
+                text=(f"Suggested position: ${pos_dollars:,.0f} ({pos_shares} shares) "
+                      f"based on half-Kelly={half_kelly:.1%} and ${acct:,.0f} account."),
+                fg=FG)
+        else:
+            self._qb_sizing_lbl.config(
+                text="Kelly criterion: no edge — skip or size very small.", fg=ORANGE_C)
+
+        self._qb_position_lbl.config(
+            text=(f"Half-Kelly fraction: {half_kelly:.1%}  |  "
+                  f"Full Kelly: {kelly.get('kelly_fraction', 0):.1%}  |  "
+                  f"Account: ${acct:,.0f}"),
+            fg=DIM)
+
+        # ── Factor scores bar chart
+        factors = qb.get("factors", {})
+        for w in self._qb_factors_frame.winfo_children():
+            w.destroy()
+        factor_keys = [("momentum", "Momentum"), ("quality", "Quality"),
+                       ("value", "Value"), ("low_vol", "Low Vol"), ("size", "Size")]
+        composite = factors.get("composite", 5)
+        for key, label in factor_keys:
+            score = int(factors.get(key, 5))
+            bar = "▓" * score + "░" * (10 - score)
+            clr = GREEN_C if score >= 7 else (ORANGE_C if score >= 4 else RED_C)
+            row = tk.Frame(self._qb_factors_frame, bg=BG_CARD)
+            row.pack(fill="x")
+            tk.Label(row, text=f"{label:<12}", font=("Courier New", 8),
+                     bg=BG_CARD, fg=DIM, width=12, anchor="w").pack(side="left")
+            tk.Label(row, text=bar, font=("Courier New", 9),
+                     bg=BG_CARD, fg=clr).pack(side="left")
+            tk.Label(row, text=f"  {score}/10", font=FONT_XS,
+                     bg=BG_CARD, fg=clr).pack(side="left")
+        comp_row = tk.Frame(self._qb_factors_frame, bg=BG_CARD)
+        comp_row.pack(fill="x", pady=(2, 0))
+        tk.Label(comp_row, text=f"{'COMPOSITE':<12}", font=("Courier New", 8, "bold"),
+                 bg=BG_CARD, fg=FG, width=12, anchor="w").pack(side="left")
+        comp_bar_len = int(round(composite))
+        comp_bar = "▓" * comp_bar_len + "░" * (10 - comp_bar_len)
+        comp_clr = GREEN_C if composite >= 7 else (ORANGE_C if composite >= 4 else RED_C)
+        tk.Label(comp_row, text=comp_bar, font=("Courier New", 9, "bold"),
+                 bg=BG_CARD, fg=comp_clr).pack(side="left")
+        tk.Label(comp_row, text=f"  {composite:.1f}/10", font=("Segoe UI", 8, "bold"),
+                 bg=BG_CARD, fg=comp_clr).pack(side="left")
+
+        # ── Smart money
+        if inst:
+            smf = inst.get("smart_money_flow", {})
+            dp = inst.get("dark_pool_proxy", {})
+            sr = inst.get("sector_rotation", {})
+            hf = inst.get("hedge_fund_holders", {})
+            smart_text = (
+                f"Institutional: {smf.get('signal', '—')} | "
+                f"{smf.get('description', '')}\n"
+                f"Dark pool: {dp.get('signal', '—')}\n"
+                f"Sector rotation: {sr.get('description', '—')}\n"
+                f"Funds: {hf.get('signal', '—')}"
+            )
+            self._qb_smart_lbl.config(text=smart_text, fg=FG)
+
+        # ── Regime
+        regime_d = qb.get("regime", {})
+        regime = regime_d.get("regime", "Unknown")
+        regime_clr = (GREEN_C if regime == "Trending Up" else
+                      RED_C if regime == "Trending Down" else
+                      ORANGE_C if regime == "High Volatility" else DIM)
+        self._qb_regime_lbl.config(
+            text=f"Market Regime: {regime} — {regime_d.get('description', '')}",
+            fg=regime_clr)
+
+        # ── Sykes
+        if sykes is not None:
+            self._qb_sykes_lbl.config(
+                text=(f"Sykes Setup: {sykes['setup']} "
+                      f"[{sykes['score']}/{sykes['max_score']}] — "
+                      f"{', '.join(sykes['signals']) or 'No triggers'}"),
+                fg=ORANGE_C)
+            self._qb_sykes_lbl.pack(anchor="w", pady=(2, 0))
+        else:
+            self._qb_sykes_lbl.pack_forget()
+
+        # ── Quant verdict
+        ev = edge.get("expected_value", 0)
+        favorable = regime_d.get("momentum_favorable", False)
+        if ev > 0 and composite >= 6 and favorable:
+            verdict = "STRONG QUANT BUY"
+            v_clr = GREEN_C
+        elif ev <= 0 or regime == "Trending Down":
+            verdict = "QUANT PASS"
+            v_clr = RED_C
+        else:
+            verdict = "QUANT NEUTRAL — wait for better setup"
+            v_clr = ORANGE_C
+        self._qb_verdict_lbl.config(text=verdict, fg=v_clr)
+
+    def _update_quant_macro_ui(self, macro):
+        """Update the macro framework labels in the Quant Brain card."""
+        if not macro:
+            return
+        if "error" in macro:
+            self._qb_macro_lbl.config(
+                text=f"Macro analysis unavailable: {macro['error']}", fg=DIM)
+            return
+        macro_text = (
+            f"Secular Trend: {macro.get('secular_trend', '—')}\n"
+            f"Macro Risk: {macro.get('macro_risk', '—')}\n"
+            f"Conviction: {macro.get('conviction', '—')}  |  "
+            f"Horizon: {macro.get('horizon', '—')}\n"
+            f"Verdict: {macro.get('verdict', '—')}"
+        )
+        self._qb_macro_lbl.config(text=macro_text, fg=FG)
+        # Refresh verdict color based on conviction
+        conviction = (macro.get("conviction") or "").upper()
+        cur_verdict = self._qb_verdict_lbl.cget("text")
+        if conviction == "HIGH" and "PASS" not in cur_verdict:
+            self._qb_verdict_lbl.config(fg=GREEN_C)
+        elif conviction == "LOW":
+            self._qb_verdict_lbl.config(fg=RED_C)
+
+    # ── Momentum screener Quant Mode toggle ──────────────────────────────────
+
+    def _ms_toggle_quant_mode(self):
+        """Toggle Quant Mode on the Momentum screener."""
+        val = not self._ms_quant_mode.get()
+        self._ms_quant_mode.set(val)
+        if val:
+            self._ms_quant_btn.config(bg=BLUE_C, fg="#fff")
+            # Re-filter cached results if available
+            if getattr(self, "_ms_mom_results", None):
+                filtered = self._ms_apply_quant_filter(self._ms_mom_results)
+                self.after(0, lambda r=filtered: self._ms_repopulate_quant(r))
+        else:
+            self._ms_quant_btn.config(bg=BG_SECTION, fg=DIM)
+            # Restore original if available
+            if getattr(self, "_ms_mom_results", None):
+                self.after(0, lambda r=self._ms_mom_results: self._ms_repopulate_quant(r))
+
+    def _ms_apply_quant_filter(self, mom_results):
+        """Filter momentum results using quant brain criteria."""
+        if not self._ms_quant_mode.get():
+            return mom_results
+        filtered = []
+        for r in (mom_results or []):
+            try:
+                tkr = r.get("ticker", "")
+                qb = run_quant_brain(tkr, None, {})
+                ev = qb.get("statistical_edge", {}).get("expected_value", 0)
+                composite = qb.get("factors", {}).get("composite", 0)
+                regime = qb.get("regime", {}).get("regime", "")
+                if ev > 0 and composite > 6 and regime != "Trending Down":
+                    r2 = dict(r)
+                    r2["_qb"] = qb
+                    filtered.append(r2)
+            except Exception:
+                pass
+        filtered.sort(key=lambda x: x.get("_qb", {}).get(
+            "statistical_edge", {}).get("expected_value", 0), reverse=True)
+        return filtered
+
+    def _ms_repopulate_quant(self, results):
+        """Re-populate the momentum tree with quant-filtered or restored results."""
+        try:
+            if not hasattr(self, "_ms_mom_tree"):
+                return
+            for row in self._ms_mom_tree.get_children():
+                self._ms_mom_tree.delete(row)
+            for r in (results or []):
+                ticker = r.get("ticker", "")
+                score = r.get("score", 0)
+                reason = r.get("reason", "")
+                tags = r.get("tags", "")
+                qb_tag = ""
+                if "_qb" in r:
+                    ev = r["_qb"].get("statistical_edge", {}).get("expected_value", 0)
+                    qb_tag = f" [EV:{ev:+.1f}%]"
+                self._ms_mom_tree.insert("", "end", values=(ticker, score, reason + qb_tag, tags))
+        except Exception:
+            pass
 
     # ─────────────────────────────────────────────────────────────────────────
     # MOMENTUM SCREENER  — new tab
@@ -16575,6 +16973,13 @@ class StockPredictorApp(tk.Tk):
             cursor="hand2", command=self._stop_momentum_screener)
         self._ms_stop_btn.pack(side="right", padx=(0, 8))
         self._ms_stop_btn.pack_forget()
+
+        self._ms_quant_mode = tk.BooleanVar(value=False)
+        self._ms_quant_btn = tk.Button(
+            ctrl_top, text="⚡ Quant Mode", font=FONT_SM,
+            bg=BG_SECTION, fg=DIM, relief="flat", padx=10, pady=2,
+            cursor="hand2", command=self._ms_toggle_quant_mode)
+        self._ms_quant_btn.pack(side="right", padx=(0, 8))
 
         tk.Label(ctrl, wraplength=1100, justify="left",
                  font=FONT_SM, bg=BG_CARD, fg=DIM,
