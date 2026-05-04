@@ -16912,6 +16912,13 @@ class StockPredictorApp(tk.Tk):
             hm_top, text="Loading sector heat map...",
             font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w")
         self._hm_status_lbl.pack(side="left", fill="x", expand=True)
+        self._hm_retry_btn = tk.Button(
+            hm_top, text="Retry news", font=FONT_XS, bg=BG_SECTION, fg=DIM,
+            relief="flat", padx=8, pady=1, cursor="hand2",
+            command=self._sector_heatmap_retry_news)
+        # Hidden until needed
+        self._hm_retry_btn.pack(side="right", padx=(0, 6))
+        self._hm_retry_btn.pack_forget()
         tk.Button(
             hm_top, text="Refresh", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
             relief="flat", padx=10, pady=2, cursor="hand2",
@@ -17261,6 +17268,97 @@ class StockPredictorApp(tk.Tk):
             self._hm_status_lbl.config(text="Fetching sector data...", fg=DIM)
         threading.Thread(target=self._sector_heatmap_worker, daemon=True).start()
 
+    def _sector_heatmap_retry_news(self):
+        """Re-run only the news catalyst API calls without re-fetching ETF/earnings data."""
+        sd_ref = getattr(self, "_hm_sector_data", None)
+        if not sd_ref:
+            return
+        self._hm_status_lbl.config(text="Retrying news catalysts...", fg=DIM)
+        self._hm_retry_btn.pack_forget()
+        # Reset any previously added s4 scores and catalysts before retrying
+        for _sd in sd_ref:
+            _sd["catalyst"] = "Fetching news catalysts..."
+
+        import concurrent.futures as _cf2
+
+        _CLAUDE_MAP = {
+            "Technology": "Technology", "Financials": "Financials",
+            "Healthcare": "Healthcare", "Energy": "Energy",
+            "Industrials": "Industrials",
+            "Consumer Discretionary": "Cons. Disc",
+            "Consumer Staples": "Cons. Staples",
+            "Utilities": "Utilities", "Real Estate": "Real Estate",
+            "Communications": "Communications", "Materials": "Materials",
+        }
+        _BATCH_A = ("Technology", "Financials", "Healthcare", "Energy",
+                    "Industrials", "Consumer Discretionary")
+        _BATCH_B = ("Consumer Staples", "Utilities", "Real Estate",
+                    "Communications", "Materials")
+        _today = dt.date.today()
+
+        def _retry_worker():
+            def _call_batch(sector_names):
+                import anthropic as _ant
+                _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+                _sec_list = ", ".join(sector_names)
+                _prompt = (
+                    f"Today is {_today.strftime('%Y-%m-%d')}. Search for the most important sector-moving news "
+                    f"from the past 5 days. For each of these sectors return a news score 0-2 "
+                    f"and one sentence catalyst: {_sec_list}. "
+                    f"Format each line exactly as: SECTOR|SCORE|CATALYST"
+                )
+                _msg = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).messages.create(
+                    model="claude-opus-4-5", max_tokens=400,
+                    tools=[{"type": "web_search_20250305", "name": "web_search"}],
+                    messages=[{"role": "user", "content": _prompt}],
+                )
+                return "".join(b.text for b in _msg.content if hasattr(b, "text"))
+
+            news_scores = {}
+            news_catalysts = {}
+            any_partial = False
+            with _cf2.ThreadPoolExecutor(max_workers=2) as _pool:
+                _fut_a = _pool.submit(_call_batch, _BATCH_A)
+                _fut_b = _pool.submit(_call_batch, _BATCH_B)
+                for _fut, _batch in ((_fut_a, _BATCH_A), (_fut_b, _BATCH_B)):
+                    try:
+                        _text = _fut.result(timeout=120)
+                        for _line in _text.splitlines():
+                            _parts = _line.strip().split("|")
+                            if len(_parts) >= 3:
+                                _m = _CLAUDE_MAP.get(_parts[0].strip(), "")
+                                if _m:
+                                    try:
+                                        news_scores[_m] = max(0, min(2, int(_parts[1].strip())))
+                                    except ValueError:
+                                        pass
+                                    news_catalysts[_m] = _parts[2].strip()
+                    except Exception:
+                        any_partial = True
+                        for _sn in _batch:
+                            _m = _CLAUDE_MAP.get(_sn, "")
+                            if _m and _m not in news_catalysts:
+                                news_catalysts[_m] = "Unavailable"
+
+            for _sd in sd_ref:
+                _sn = _sd["name"]
+                _sd["composite"] = _sd["composite"] + news_scores.get(_sn, 0)
+                _sd["catalyst"] = news_catalysts.get(_sn, "")
+            sd_ref.sort(key=lambda x: x["composite"], reverse=True)
+            self.after(0, lambda d=list(sd_ref): self._sector_heatmap_paint(d))
+            if any_partial:
+                self.after(0, lambda: (
+                    self._hm_status_lbl.config(text="⚠ Some news data unavailable", fg=ORANGE_C),
+                    self._hm_retry_btn.pack(side="right", padx=(0, 6)),
+                ))
+            else:
+                self.after(0, lambda: (
+                    self._hm_status_lbl.config(text="", fg=DIM),
+                    self._hm_retry_btn.pack_forget(),
+                ))
+
+        threading.Thread(target=_retry_worker, daemon=True).start()
+
     def _sector_heatmap_worker(self):
         import concurrent.futures as _cf
         SECTOR_ETFS = {
@@ -17408,77 +17506,98 @@ class StockPredictorApp(tk.Tk):
                     text="Fetching news catalysts...", fg=DIM))
 
             # ── Phase 2: Anthropic API (deferred, 30s timeout) ───────────
-            def _fetch_catalysts():
-                import concurrent.futures as _cf2
-                news_scores = {s: 0 for s in SECTOR_ETFS}
-                news_catalysts = {s: "" for s in SECTOR_ETFS}
+            # Store sector_data on self so the retry button can reach it
+            self._hm_sector_data = sector_data
 
-                def _do_api_call():
+            def _fetch_catalysts(sd_ref=None):
+                """Fetch news for all 11 sectors via two parallel API calls."""
+                import concurrent.futures as _cf2
+                if sd_ref is None:
+                    sd_ref = self._hm_sector_data
+
+                _CLAUDE_MAP = {
+                    "Technology": "Technology", "Financials": "Financials",
+                    "Healthcare": "Healthcare", "Energy": "Energy",
+                    "Industrials": "Industrials",
+                    "Consumer Discretionary": "Cons. Disc",
+                    "Consumer Staples": "Cons. Staples",
+                    "Utilities": "Utilities", "Real Estate": "Real Estate",
+                    "Communications": "Communications", "Materials": "Materials",
+                }
+
+                _BATCH_A = ("Technology", "Financials", "Healthcare", "Energy",
+                            "Industrials", "Consumer Discretionary")
+                _BATCH_B = ("Consumer Staples", "Utilities", "Real Estate",
+                            "Communications", "Materials")
+
+                def _call_batch(sector_names):
                     import anthropic as _ant
                     _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
                     _today_str = _today.strftime("%Y-%m-%d")
+                    _sec_list = ", ".join(sector_names)
                     _prompt = (
                         f"Today is {_today_str}. Search for the most important sector-moving news "
-                        f"from the past 5 days. For each of these 11 sectors return a news score 0-2 "
-                        f"and one sentence catalyst: Technology, Financials, Healthcare, Energy, "
-                        f"Industrials, Consumer Discretionary, Consumer Staples, Utilities, Real Estate, "
-                        f"Communications, Materials. Format each line exactly as: SECTOR|SCORE|CATALYST"
+                        f"from the past 5 days. For each of these sectors return a news score 0-2 "
+                        f"and one sentence catalyst: {_sec_list}. "
+                        f"Format each line exactly as: SECTOR|SCORE|CATALYST"
                     )
                     _msg = _client.messages.create(
                         model="claude-opus-4-5",
-                        max_tokens=600,
+                        max_tokens=400,
                         tools=[{"type": "web_search_20250305", "name": "web_search"}],
                         messages=[{"role": "user", "content": _prompt}],
                     )
                     return "".join(b.text for b in _msg.content if hasattr(b, "text"))
 
-                try:
-                    with _cf2.ThreadPoolExecutor(max_workers=1) as _api_ex:
-                        _api_fut = _api_ex.submit(_do_api_call)
-                        try:
-                            _text = _api_fut.result(timeout=30)
-                        except (_cf2.TimeoutError, Exception):
-                            _text = ""
-                            for sd in sector_data:
-                                sd["catalyst"] = "News data unavailable"
-                            sector_data.sort(key=lambda x: x["composite"], reverse=True)
-                            self.after(0, lambda d=sector_data: self._sector_heatmap_paint(d))
-                            if getattr(self, "_hm_status_lbl", None):
-                                self.after(0, lambda: self._hm_status_lbl.config(text="", fg=DIM))
-                            return
-                    _claude_map = {
-                        "Technology": "Technology", "Financials": "Financials",
-                        "Healthcare": "Healthcare", "Energy": "Energy",
-                        "Industrials": "Industrials",
-                        "Consumer Discretionary": "Cons. Disc",
-                        "Consumer Staples": "Cons. Staples",
-                        "Utilities": "Utilities", "Real Estate": "Real Estate",
-                        "Communications": "Communications", "Materials": "Materials",
-                    }
-                    for _line in _text.splitlines():
-                        _parts = _line.strip().split("|")
-                        if len(_parts) >= 3:
-                            _mapped = _claude_map.get(_parts[0].strip(), "")
-                            if _mapped:
-                                try:
-                                    news_scores[_mapped] = max(0, min(2, int(_parts[1].strip())))
-                                except ValueError:
-                                    pass
-                                news_catalysts[_mapped] = _parts[2].strip()
-                except Exception:
-                    pass
+                news_scores = {s: 0 for s in SECTOR_ETFS}
+                news_catalysts = {s: "" for s in SECTOR_ETFS}
+                any_partial = False
 
-                # Update sector_data in place, repaint
-                for sd in sector_data:
-                    sn = sd["name"]
-                    s4 = news_scores.get(sn, 0)
-                    sd["composite"] = sd["composite"] + s4
-                    sd["catalyst"] = news_catalysts.get(sn, "")
-                sector_data.sort(key=lambda x: x["composite"], reverse=True)
-                self.after(0, lambda d=sector_data: self._sector_heatmap_paint(d))
+                with _cf2.ThreadPoolExecutor(max_workers=2) as _pool:
+                    _fut_a = _pool.submit(_call_batch, _BATCH_A)
+                    _fut_b = _pool.submit(_call_batch, _BATCH_B)
+                    for _fut, _batch_label in ((_fut_a, "A"), (_fut_b, "B")):
+                        try:
+                            _text = _fut.result(timeout=120)
+                            for _line in _text.splitlines():
+                                _parts = _line.strip().split("|")
+                                if len(_parts) >= 3:
+                                    _mapped = _CLAUDE_MAP.get(_parts[0].strip(), "")
+                                    if _mapped:
+                                        try:
+                                            news_scores[_mapped] = max(0, min(2, int(_parts[1].strip())))
+                                        except ValueError:
+                                            pass
+                                        news_catalysts[_mapped] = _parts[2].strip()
+                        except Exception:
+                            any_partial = True
+                            # Mark affected sectors as unavailable for this batch
+                            _batch_sectors = _BATCH_A if _batch_label == "A" else _BATCH_B
+                            for _sn_raw in _batch_sectors:
+                                _mapped = _CLAUDE_MAP.get(_sn_raw, "")
+                                if _mapped and not news_catalysts.get(_mapped):
+                                    news_catalysts[_mapped] = "Unavailable"
+
+                # Apply results to sector_data in place and repaint
+                for _sd in sd_ref:
+                    _sn = _sd["name"]
+                    s4 = news_scores.get(_sn, 0)
+                    _sd["composite"] = _sd["composite"] + s4
+                    _sd["catalyst"] = news_catalysts.get(_sn, "")
+                sd_ref.sort(key=lambda x: x["composite"], reverse=True)
+                self.after(0, lambda d=list(sd_ref): self._sector_heatmap_paint(d))
                 if getattr(self, "_hm_status_lbl", None):
-                    self.after(0, lambda: self._hm_status_lbl.config(
-                        text="", fg=DIM))
+                    if any_partial:
+                        self.after(0, lambda: (
+                            self._hm_status_lbl.config(
+                                text="⚠ Some news data unavailable", fg=ORANGE_C),
+                            self._hm_retry_btn.pack(side="right", padx=(0, 6)),
+                        ))
+                    else:
+                        self.after(0, lambda: (
+                            self._hm_status_lbl.config(text="", fg=DIM),
+                            self._hm_retry_btn.pack_forget(),
+                        ))
 
             threading.Thread(target=_fetch_catalysts, daemon=True).start()
 
