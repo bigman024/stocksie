@@ -16677,6 +16677,8 @@ class StockPredictorApp(tk.Tk):
         pe_f.grid_rowconfigure(0, weight=1)
         pe_f.grid_columnconfigure(0, weight=1)
         self._ms_pe_tree.bind("<Double-1>", self._ms_on_double_click_generic)
+        self._ms_pe_status_lbl = tk.Label(pe_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
+        self._ms_pe_status_lbl.pack(anchor="w", pady=(2, 0))
 
         # ── Relative Strength Ranker ──────────────────────────────────
         _, rs_card = _make_card(f, title="Relative Strength vs Sector ETF",
@@ -16705,6 +16707,8 @@ class StockPredictorApp(tk.Tk):
         rs_f.grid_rowconfigure(0, weight=1)
         rs_f.grid_columnconfigure(0, weight=1)
         self._ms_rs_tree.bind("<Double-1>", self._ms_on_double_click_generic)
+        self._ms_rs_status_lbl = tk.Label(rs_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
+        self._ms_rs_status_lbl.pack(anchor="w", pady=(2, 0))
 
         # ── Gap Scanner ───────────────────────────────────────────────
         _, gap_card = _make_card(f, title="Gap Scanner  (gapped up this week, still holding)",
@@ -16733,6 +16737,8 @@ class StockPredictorApp(tk.Tk):
         gap_f.grid_rowconfigure(0, weight=1)
         gap_f.grid_columnconfigure(0, weight=1)
         self._ms_gap_tree.bind("<Double-1>", self._ms_on_double_click_generic)
+        self._ms_gap_status_lbl = tk.Label(gap_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
+        self._ms_gap_status_lbl.pack(anchor="w", pady=(2, 0))
 
         # ── Original Momentum Screener results ────────────────────────
         _, res_card = _make_card(f, title="Momentum Filter  (10d chg 5-40%, RSI 55-75, above SMA20+50, elevated vol)",
@@ -16822,6 +16828,8 @@ class StockPredictorApp(tk.Tk):
         ms_tree_f.grid_rowconfigure(0, weight=1)
         ms_tree_f.grid_columnconfigure(0, weight=1)
         self._ms_tree.bind("<Double-1>", self._ms_on_double_click)
+        self._ms_mom_status_lbl = tk.Label(res_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
+        self._ms_mom_status_lbl.pack(anchor="w", pady=(2, 0))
 
         # ── Claude Analysis Detail ────────────────────────────────────
         _, det_card = _make_card(f, title="Claude Analysis Detail",
@@ -16851,6 +16859,7 @@ class StockPredictorApp(tk.Tk):
         threading.Thread(target=self._sector_heatmap_worker, daemon=True).start()
 
     def _sector_heatmap_worker(self):
+        import concurrent.futures as _cf
         SECTOR_ETFS = {
             "Technology": "XLK", "Financials": "XLF", "Healthcare": "XLV",
             "Energy": "XLE", "Industrials": "XLI", "Cons. Disc": "XLY",
@@ -16890,6 +16899,7 @@ class StockPredictorApp(tk.Tk):
                 sub_etf_list.extend(v)
             all_fetch = list(set(all_etfs + sub_etf_list))
 
+            # ── Phase 1: ETF price data (fast batch download) ─────────
             raw = yf.download(all_fetch, period="1mo", interval="1d",
                               progress=False, auto_adjust=True)
             if isinstance(raw.columns, pd.MultiIndex):
@@ -16902,76 +16912,46 @@ class StockPredictorApp(tk.Tk):
             spy_close = closes["SPY"].dropna() if "SPY" in closes.columns else pd.Series(dtype=float)
             spy_5d = float((spy_close.iloc[-1] / spy_close.iloc[-6] - 1) * 100) if len(spy_close) >= 6 else 0.0
 
-            # Earnings cluster
+            # ── Earnings cluster — parallel fetch (replaces sequential loop) ──
             from scanner import SP500_FALLBACK
             _sp_sample = SP500_FALLBACK[:200] if SP500_FALLBACK else []
             sector_earnings = {s: 0 for s in SECTOR_ETFS}
             _today = dt.date.today()
-            for _t in _sp_sample:
+            _earnings_lock = threading.Lock()
+
+            def _fetch_earnings(_t):
                 try:
-                    _info = yf.Ticker(_t).info
-                    _sector_yf = (_info.get("sector") or "")
-                    _next_e = _info.get("earningsTimestamp") or _info.get("earningsDate")
+                    _info = yf.Ticker(_t).fast_info
+                    # fast_info doesn't have earnings; fall back to a light info call
+                    _full = yf.Ticker(_t).get_info()
+                    _sector_yf = (_full.get("sector") or "")
+                    _next_e = _full.get("earningsTimestamp") or _full.get("earningsDate")
                     if _next_e:
                         if isinstance(_next_e, (int, float)):
                             _next_d = dt.date.fromtimestamp(_next_e)
                         elif hasattr(_next_e, "date"):
                             _next_d = _next_e.date()
                         else:
-                            continue
+                            return
                         if 0 <= (_next_d - _today).days <= 7:
                             for _sn, _yf_names in SECTOR_YF_MAP.items():
                                 if any(_sector_yf.lower() in yn.lower() or yn.lower() in _sector_yf.lower()
                                        for yn in _yf_names):
-                                    sector_earnings[_sn] += 1
+                                    with _earnings_lock:
+                                        sector_earnings[_sn] += 1
                                     break
                 except Exception:
                     pass
 
-            # News catalyst via Anthropic
-            news_scores = {s: 0 for s in SECTOR_ETFS}
-            news_catalysts = {s: "" for s in SECTOR_ETFS}
-            try:
-                import anthropic as _ant
-                _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-                _today_str = _today.strftime("%Y-%m-%d")
-                _prompt = (
-                    f"Today is {_today_str}. Search for the most important sector-moving news "
-                    f"from the past 5 days. For each of these 11 sectors return a news score 0-2 "
-                    f"and one sentence catalyst: Technology, Financials, Healthcare, Energy, "
-                    f"Industrials, Consumer Discretionary, Consumer Staples, Utilities, Real Estate, "
-                    f"Communications, Materials. Format each line exactly as: SECTOR|SCORE|CATALYST"
-                )
-                _msg = _client.messages.create(
-                    model="claude-opus-4-5",
-                    max_tokens=600,
-                    tools=[{"type": "web_search_20250305", "name": "web_search"}],
-                    messages=[{"role": "user", "content": _prompt}],
-                )
-                _text = "".join(b.text for b in _msg.content if hasattr(b, "text"))
-                _claude_map = {
-                    "Technology": "Technology", "Financials": "Financials",
-                    "Healthcare": "Healthcare", "Energy": "Energy",
-                    "Industrials": "Industrials",
-                    "Consumer Discretionary": "Cons. Disc",
-                    "Consumer Staples": "Cons. Staples",
-                    "Utilities": "Utilities", "Real Estate": "Real Estate",
-                    "Communications": "Communications", "Materials": "Materials",
-                }
-                for _line in _text.splitlines():
-                    _parts = _line.strip().split("|")
-                    if len(_parts) >= 3:
-                        _mapped = _claude_map.get(_parts[0].strip(), "")
-                        if _mapped:
-                            try:
-                                news_scores[_mapped] = max(0, min(2, int(_parts[1].strip())))
-                            except ValueError:
-                                pass
-                            news_catalysts[_mapped] = _parts[2].strip()
-            except Exception:
-                pass
+            with _cf.ThreadPoolExecutor(max_workers=20) as _ep:
+                _efuts = [_ep.submit(_fetch_earnings, t) for t in _sp_sample]
+                for _ef in _cf.as_completed(_efuts, timeout=30):
+                    try:
+                        _ef.result(timeout=5)
+                    except Exception:
+                        pass
 
-            # Build per-sector data
+            # ── Build sector_data with price/earnings signals (no Anthropic yet) ──
             sector_data = []
             for sec_name, etf in SECTOR_ETFS.items():
                 try:
@@ -16987,24 +16967,14 @@ class StockPredictorApp(tk.Tk):
                         if avg20 > 0:
                             vol_ratio = float(etf_vol.iloc[-1]) / avg20
 
-                    # Signal 1: ETF price action (max 4 pts)
                     s1 = (2 if chg_5d > 3 else (1 if chg_5d > 1 else 0))
                     s1 += (2 if vol_ratio > 1.5 else (1 if vol_ratio > 1.2 else 0))
-
-                    # Signal 2: RS vs SPY (max 3 pts)
                     rs = chg_5d - spy_5d
                     s2 = 3 if rs > 2 else (2 if rs > 1 else (1 if rs > 0 else 0))
-
-                    # Signal 3: Earnings cluster (max 2 pts)
                     ec = sector_earnings.get(sec_name, 0)
                     s3 = 2 if ec >= 5 else (1 if ec >= 2 else 0)
+                    composite = s1 + s2 + s3  # s4 (news) added after Anthropic
 
-                    # Signal 4: News (max 2 pts)
-                    s4 = news_scores.get(sec_name, 0)
-
-                    composite = s1 + s2 + s3 + s4
-
-                    # Sub-sector ETF 5-day changes (top 2)
                     sub_data = []
                     for sub_etf in SUB_ETFS.get(sec_name, []):
                         try:
@@ -17021,14 +16991,76 @@ class StockPredictorApp(tk.Tk):
                         "chg_5d": chg_5d, "chg_10d": chg_10d, "vol_ratio": vol_ratio,
                         "rs_vs_spy": rs, "earnings_count": ec,
                         "composite": composite,
-                        "catalyst": news_catalysts.get(sec_name, ""),
+                        "catalyst": "Fetching news catalysts...",
                         "sub_etfs": sub_data[:2],
                     })
                 except Exception:
                     continue
 
             sector_data.sort(key=lambda x: x["composite"], reverse=True)
+            # Paint immediately with price/earnings data — no waiting for Anthropic
             self.after(0, lambda d=sector_data: self._sector_heatmap_paint(d))
+            if getattr(self, "_hm_status_lbl", None):
+                self.after(0, lambda: self._hm_status_lbl.config(
+                    text="Fetching news catalysts...", fg=DIM))
+
+            # ── Phase 2: Anthropic API (deferred, updates catalyst labels) ───
+            def _fetch_catalysts():
+                news_scores = {s: 0 for s in SECTOR_ETFS}
+                news_catalysts = {s: "" for s in SECTOR_ETFS}
+                try:
+                    import anthropic as _ant
+                    _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+                    _today_str = _today.strftime("%Y-%m-%d")
+                    _prompt = (
+                        f"Today is {_today_str}. Search for the most important sector-moving news "
+                        f"from the past 5 days. For each of these 11 sectors return a news score 0-2 "
+                        f"and one sentence catalyst: Technology, Financials, Healthcare, Energy, "
+                        f"Industrials, Consumer Discretionary, Consumer Staples, Utilities, Real Estate, "
+                        f"Communications, Materials. Format each line exactly as: SECTOR|SCORE|CATALYST"
+                    )
+                    _msg = _client.messages.create(
+                        model="claude-opus-4-5",
+                        max_tokens=600,
+                        tools=[{"type": "web_search_20250305", "name": "web_search"}],
+                        messages=[{"role": "user", "content": _prompt}],
+                    )
+                    _text = "".join(b.text for b in _msg.content if hasattr(b, "text"))
+                    _claude_map = {
+                        "Technology": "Technology", "Financials": "Financials",
+                        "Healthcare": "Healthcare", "Energy": "Energy",
+                        "Industrials": "Industrials",
+                        "Consumer Discretionary": "Cons. Disc",
+                        "Consumer Staples": "Cons. Staples",
+                        "Utilities": "Utilities", "Real Estate": "Real Estate",
+                        "Communications": "Communications", "Materials": "Materials",
+                    }
+                    for _line in _text.splitlines():
+                        _parts = _line.strip().split("|")
+                        if len(_parts) >= 3:
+                            _mapped = _claude_map.get(_parts[0].strip(), "")
+                            if _mapped:
+                                try:
+                                    news_scores[_mapped] = max(0, min(2, int(_parts[1].strip())))
+                                except ValueError:
+                                    pass
+                                news_catalysts[_mapped] = _parts[2].strip()
+                except Exception:
+                    pass
+
+                # Update sector_data in place, repaint
+                for sd in sector_data:
+                    sn = sd["name"]
+                    s4 = news_scores.get(sn, 0)
+                    sd["composite"] = sd["composite"] + s4
+                    sd["catalyst"] = news_catalysts.get(sn, "")
+                sector_data.sort(key=lambda x: x["composite"], reverse=True)
+                self.after(0, lambda d=sector_data: self._sector_heatmap_paint(d))
+                if getattr(self, "_hm_status_lbl", None):
+                    self.after(0, lambda: self._hm_status_lbl.config(
+                        text="", fg=DIM))
+
+            threading.Thread(target=_fetch_catalysts, daemon=True).start()
 
         except Exception as exc:
             self.after(0, lambda e=exc: self._hm_status_lbl.config(
@@ -17370,138 +17402,212 @@ class StockPredictorApp(tk.Tk):
                 threading.Thread(target=self._ms_build_and_run_universe, daemon=True).start()
 
     def _momentum_screener_worker(self, universe: list):
+        """Launch 4 fully independent screener threads; each updates its own status label."""
         import concurrent.futures as _cf
         from scanner import (scan_post_earnings_momentum,
                              scan_relative_strength, scan_gaps)
 
-        self.after(0, lambda: self._ms_progress_lbl.config(
-            text="Running Post-Earnings, RS, and Gap screeners in parallel..."))
+        # Shared state for coordinating shortlist build
+        _results_lock = threading.Lock()
+        _completed = {"pe": None, "rs": None, "gap": None, "mom": None}
 
-        # Run the three scanner.py screeners in parallel threads
-        pe_results, rs_results, gap_results = [], [], []
-        with _cf.ThreadPoolExecutor(max_workers=3) as pool:
-            fut_pe  = pool.submit(scan_post_earnings_momentum, universe, workers=20)
-            fut_rs  = pool.submit(scan_relative_strength, universe, workers=20)
-            fut_gap = pool.submit(scan_gaps, universe, workers=20)
+        def _check_all_done():
+            with _results_lock:
+                if all(v is not None for v in _completed.values()):
+                    pe = _completed["pe"]
+                    rs = _completed["rs"]
+                    gap = _completed["gap"]
+                    mom = _completed["mom"]
+                    self._ms_scan_cache = {"pe": pe, "rs": rs, "gap": gap, "mom": mom}
+                    self._ms_scan_cache_time = dt.datetime.now()
+                    _ts = self._ms_scan_cache_time.strftime("%H:%M:%S")
+                    self.after(0, lambda ts=_ts: (
+                        self._ms_last_scan_lbl.config(text=f"Last scanned: {ts}", fg=DIM),
+                        self._ms_progress_bar.pack_forget()
+                        if getattr(self, "_ms_progress_bar", None) else None,
+                        self._ms_progress_lbl.config(text="Building shortlist..."),
+                    ))
+                    self._ms_build_shortlist_async(pe, rs, gap, mom)
+
+        def _run_pe():
+            t0 = dt.datetime.now()
+            self.after(0, lambda: self._ms_pe_status_lbl.config(
+                text="🔄 Scanning...", fg=ORANGE_C))
             try:
-                pe_results  = fut_pe.result()
-            except Exception:
-                pass
+                res = []
+                fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
+                    scan_post_earnings_momentum, universe, workers=20)
+                res = fut.result(timeout=60)
+                elapsed = (dt.datetime.now() - t0).seconds
+                self._ms_pe_results = res
+                self.after(0, lambda r=res, e=elapsed: (
+                    self._ms_populate_pe(r),
+                    self._ms_pe_status_lbl.config(
+                        text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C),
+                ))
+            except _cf.TimeoutError:
+                self.after(0, lambda: self._ms_pe_status_lbl.config(
+                    text="⚠ Timed out after 60s — click Run to retry", fg=RED_C))
+                res = []
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._ms_pe_status_lbl.config(
+                    text=f"⚠ Error: {e}", fg=RED_C))
+                res = []
+            with _results_lock:
+                _completed["pe"] = res
+            _check_all_done()
+
+        def _run_rs():
+            t0 = dt.datetime.now()
+            self.after(0, lambda: self._ms_rs_status_lbl.config(
+                text="🔄 Scanning...", fg=ORANGE_C))
             try:
-                rs_results  = fut_rs.result()
-            except Exception:
-                pass
+                fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
+                    scan_relative_strength, universe, workers=20)
+                res = fut.result(timeout=60)
+                elapsed = (dt.datetime.now() - t0).seconds
+                self._ms_rs_results = res
+                self.after(0, lambda r=res, e=elapsed: (
+                    self._ms_populate_rs(r),
+                    self._ms_rs_status_lbl.config(
+                        text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C),
+                ))
+            except _cf.TimeoutError:
+                self.after(0, lambda: self._ms_rs_status_lbl.config(
+                    text="⚠ Timed out after 60s — click Run to retry", fg=RED_C))
+                res = []
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._ms_rs_status_lbl.config(
+                    text=f"⚠ Error: {e}", fg=RED_C))
+                res = []
+            with _results_lock:
+                _completed["rs"] = res
+            _check_all_done()
+
+        def _run_gap():
+            t0 = dt.datetime.now()
+            self.after(0, lambda: self._ms_gap_status_lbl.config(
+                text="🔄 Scanning...", fg=ORANGE_C))
             try:
-                gap_results = fut_gap.result()
-            except Exception:
-                pass
+                fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
+                    scan_gaps, universe, workers=20)
+                res = fut.result(timeout=60)
+                elapsed = (dt.datetime.now() - t0).seconds
+                self._ms_gap_results = res
+                self.after(0, lambda r=res, e=elapsed: (
+                    self._ms_populate_gap(r),
+                    self._ms_gap_status_lbl.config(
+                        text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C),
+                ))
+            except _cf.TimeoutError:
+                self.after(0, lambda: self._ms_gap_status_lbl.config(
+                    text="⚠ Timed out after 60s — click Run to retry", fg=RED_C))
+                res = []
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._ms_gap_status_lbl.config(
+                    text=f"⚠ Error: {e}", fg=RED_C))
+                res = []
+            with _results_lock:
+                _completed["gap"] = res
+            _check_all_done()
 
-        self._ms_pe_results  = pe_results
-        self._ms_rs_results  = rs_results
-        self._ms_gap_results = gap_results
-
-        self.after(0, lambda: self._ms_populate_pe(pe_results))
-        self.after(0, lambda: self._ms_populate_rs(rs_results))
-        self.after(0, lambda: self._ms_populate_gap(gap_results))
-
-        # Momentum filter — batch price download then parallel signal computation
-        total = len(universe)
-        self.after(0, lambda: self._ms_progress_lbl.config(
-            text=f"Downloading price data for {total} tickers..."))
-        if getattr(self, "_ms_progress_bar", None):
+        def _run_mom():
+            t0 = dt.datetime.now()
+            total = len(universe)
             self.after(0, lambda: (
-                self._ms_progress_bar.config(maximum=total),
-                self._ms_progress_bar.__setitem__("value", 0),
+                self._ms_mom_status_lbl.config(text="🔄 Downloading price data...", fg=ORANGE_C),
+                self._ms_progress_lbl.config(text=f"Downloading price data for {total} tickers..."),
+                (self._ms_progress_bar.config(maximum=total),
+                 self._ms_progress_bar.config(value=0))
+                if getattr(self, "_ms_progress_bar", None) else None,
             ))
-
-        # Batch download all price histories in one yfinance call (much faster than sequential)
-        try:
-            batch_raw = yf.download(
-                universe, period="6mo", interval="1d",
-                progress=False, auto_adjust=True, threads=True)
-        except Exception:
-            batch_raw = None
-
-        _done_count = [0]
-        _done_lock = threading.Lock()
-        passing = []
-        _pass_lock = threading.Lock()
-
-        def _fetch_one_mom(ticker):
             try:
-                price_df = None
-                if batch_raw is not None and not batch_raw.empty:
-                    if isinstance(batch_raw.columns, pd.MultiIndex):
-                        lvl1 = batch_raw.columns.get_level_values(1)
-                        if ticker in lvl1:
-                            price_df = batch_raw.xs(ticker, axis=1, level=1).copy()
-                    else:
-                        price_df = batch_raw.copy()
-                return _compute_momentum_signals(ticker, price_df=price_df)
+                batch_raw = yf.download(
+                    universe, period="6mo", interval="1d",
+                    progress=False, auto_adjust=True, threads=True)
             except Exception:
-                return None
+                batch_raw = None
 
-        with _cf.ThreadPoolExecutor(max_workers=20) as ex:
-            futs = {ex.submit(_fetch_one_mom, t): t for t in universe}
-            for fut in _cf.as_completed(futs):
+            _done_count = [0]
+            _done_lock = threading.Lock()
+            passing = []
+            _pass_lock = threading.Lock()
+
+            def _fetch_one_mom(ticker):
+                try:
+                    price_df = None
+                    if batch_raw is not None and not batch_raw.empty:
+                        if isinstance(batch_raw.columns, pd.MultiIndex):
+                            lvl1 = batch_raw.columns.get_level_values(1)
+                            if ticker in lvl1:
+                                price_df = batch_raw.xs(ticker, axis=1, level=1).copy()
+                        else:
+                            price_df = batch_raw.copy()
+                    return _compute_momentum_signals(ticker, price_df=price_df)
+                except Exception:
+                    return None
+
+            try:
+                with _cf.ThreadPoolExecutor(max_workers=20) as ex:
+                    futs = {ex.submit(_fetch_one_mom, t): t for t in universe}
+                    deadline = dt.datetime.now() + dt.timedelta(seconds=60)
+                    for fut in _cf.as_completed(futs, timeout=60):
+                        if self._ms_stop_flag or dt.datetime.now() > deadline:
+                            break
+                        ticker = futs[fut]
+                        try:
+                            sigs = fut.result(timeout=5)
+                            if sigs is not None:
+                                with _pass_lock:
+                                    passing.append((ticker, sigs))
+                        except Exception:
+                            pass
+                        with _done_lock:
+                            _done_count[0] += 1
+                            done = _done_count[0]
+                        if done % 10 == 0:
+                            self.after(0, lambda d=done, t=total, p=len(passing): (
+                                self._ms_progress_lbl.config(
+                                    text=f"Scanning {d}/{t}  |  {p} passing"),
+                                self._ms_progress_bar.config(value=d)
+                                if getattr(self, "_ms_progress_bar", None) else None,
+                            ))
+            except _cf.TimeoutError:
+                pass
+
+            mom_results = []
+            for rank, (ticker, sigs) in enumerate(passing, 1):
                 if self._ms_stop_flag:
                     break
-                ticker = futs[fut]
+                self.after(0, lambda r=rank, t=ticker, tot=len(passing):
+                           self._ms_progress_lbl.config(
+                               text=f"Claude: momentum {r}/{tot}: {t}"))
                 try:
-                    sigs = fut.result(timeout=5)
-                    if sigs is not None:
-                        with _pass_lock:
-                            passing.append((ticker, sigs))
-                except Exception:
-                    pass
-                with _done_lock:
-                    _done_count[0] += 1
-                    done = _done_count[0]
-                if done % 10 == 0:
-                    self.after(0, lambda d=done, t=total, p=len(passing): (
-                        self._ms_progress_lbl.config(
-                            text=f"Scanning {d}/{t} tickers  |  {p} passing momentum filter"),
-                        self._ms_progress_bar.config(value=d)
-                        if getattr(self, "_ms_progress_bar", None) else None,
-                    ))
+                    verdict, score, catalyst, rationale, risk = _call_claude_momentum(
+                        ticker, sigs, company_name=sigs.get("name", ticker))
+                except Exception as exc:
+                    verdict, score, catalyst, rationale, risk = "PASS", 5, "n/a", str(exc)[:80], "n/a"
+                row = {"rank": rank, "ticker": ticker, "verdict": verdict,
+                       "score": score, "sigs": sigs,
+                       "catalyst": catalyst, "rationale": rationale, "risk": risk}
+                mom_results.append(row)
+                self.after(0, lambda r=dict(row): self._ms_insert_row(r))
 
-        mom_results = []
-        for rank, (ticker, sigs) in enumerate(passing, 1):
-            if self._ms_stop_flag:
-                break
-            self.after(0, lambda r=rank, t=ticker, tot=len(passing):
-                       self._ms_progress_lbl.config(
-                           text=f"Claude: momentum {r}/{tot}: {t}"))
-            try:
-                verdict, score, catalyst, rationale, risk = _call_claude_momentum(
-                    ticker, sigs, company_name=sigs.get("name", ticker))
-            except Exception as exc:
-                verdict, score, catalyst, rationale, risk = "PASS", 5, "n/a", str(exc)[:80], "n/a"
-            row = {"rank": rank, "ticker": ticker, "verdict": verdict,
-                   "score": score, "sigs": sigs,
-                   "catalyst": catalyst, "rationale": rationale, "risk": risk}
-            mom_results.append(row)
-            self.after(0, lambda r=dict(row): self._ms_insert_row(r))
+            self._ms_mom_results = mom_results
+            elapsed = (dt.datetime.now() - t0).seconds
+            self.after(0, lambda r=mom_results, e=elapsed: self._ms_mom_status_lbl.config(
+                text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C))
+            with _results_lock:
+                _completed["mom"] = mom_results
+            _check_all_done()
 
-        self._ms_mom_results = mom_results
-
-        # Cache scan results + timestamp
-        self._ms_scan_cache = {
-            "pe": pe_results, "rs": rs_results,
-            "gap": gap_results, "mom": mom_results,
-        }
-        self._ms_scan_cache_time = dt.datetime.now()
-        _scan_ts = self._ms_scan_cache_time.strftime("%H:%M:%S")
-        self.after(0, lambda ts=_scan_ts: (
-            self._ms_last_scan_lbl.config(text=f"Last scanned: {ts}", fg=DIM),
-            self._ms_progress_bar.pack_forget()
-            if getattr(self, "_ms_progress_bar", None) else None,
-        ))
-
-        # Build shortlist: tickers in 2+ screeners
         self.after(0, lambda: self._ms_progress_lbl.config(
-            text="Building shortlist and running Claude on top picks..."))
-        self._ms_build_shortlist_async(pe_results, rs_results, gap_results, mom_results)
+            text="Running screeners (4 independent threads)..."))
+
+        threading.Thread(target=_run_pe,  daemon=True).start()
+        threading.Thread(target=_run_rs,  daemon=True).start()
+        threading.Thread(target=_run_gap, daemon=True).start()
+        threading.Thread(target=_run_mom, daemon=True).start()
 
     def _ms_populate_pe(self, results: list):
         for r in results:
