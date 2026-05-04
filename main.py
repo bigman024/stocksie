@@ -7654,6 +7654,70 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
         return None
 
 
+def _compute_raw_momentum_metrics(ticker: str, price_df=None, info: dict = None) -> dict | None:
+    """Like _compute_momentum_signals but never filters out stocks — always returns raw metrics.
+    Returns None only if there is genuinely insufficient price data.
+    """
+    try:
+        if price_df is None:
+            import yfinance as _yf
+            raw = _yf.download(ticker, period="6mo", interval="1d",
+                               progress=False, auto_adjust=True)
+            if raw is None or len(raw) < 55:
+                return None
+            price_df = raw
+        if len(price_df) < 55:
+            return None
+
+        close = price_df["Close"].squeeze()
+        volume = price_df["Volume"].squeeze()
+
+        if len(close) < 11:
+            return None
+        chg10d = float((close.iloc[-1] / close.iloc[-11] - 1) * 100)
+
+        tech = add_technical_indicators(price_df)
+        rsi_s = tech.get("RSI_14")
+        rsi = float(rsi_s.dropna().iloc[-1]) if (rsi_s is not None and not rsi_s.dropna().empty) else None
+
+        sma20_s = tech.get("SMA_20")
+        sma50_s = tech.get("SMA_50")
+        sma20 = float(sma20_s.dropna().iloc[-1]) if (sma20_s is not None and not sma20_s.dropna().empty) else None
+        sma50 = float(sma50_s.dropna().iloc[-1]) if (sma50_s is not None and not sma50_s.dropna().empty) else None
+        last_price = float(close.iloc[-1])
+        above_sma20 = (last_price > sma20) if sma20 else None
+        above_sma50 = (last_price > sma50) if sma50 else None
+
+        vol20 = float(volume.iloc[-21:-1].mean()) if len(volume) >= 21 else float(volume.mean())
+        last_vol = float(volume.iloc[-1])
+        vol_ratio = last_vol / vol20 if vol20 > 0 else 1.0
+
+        passes = (
+            5.0 <= chg10d <= 40.0
+            and rsi is not None and 55.0 <= rsi <= 75.0
+            and above_sma20 and above_sma50
+            and vol_ratio >= 1.1
+        )
+
+        name = (info or {}).get("name", ticker) or ticker
+        sector = (info or {}).get("sector", "Unknown") or "Unknown"
+        return {
+            "name": name,
+            "sector": sector,
+            "chg10d": chg10d,
+            "rsi": rsi,
+            "sma20": sma20,
+            "sma50": sma50,
+            "last_price": last_price,
+            "above_sma20": above_sma20,
+            "above_sma50": above_sma50,
+            "vol_ratio": vol_ratio,
+            "passes_screener": passes,
+        }
+    except Exception:
+        return None
+
+
 def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
     """Call Anthropic claude-opus-4-5 with web_search to evaluate a momentum stock.
     Returns (verdict, score, catalyst, rationale, risk).
@@ -9163,6 +9227,27 @@ class StockPredictorApp(tk.Tk):
             mom_card, text="",
             font=FONT_SM, bg=BG_CARD, fg=ORANGE_C, anchor="w", wraplength=900, justify="left")
         self._mom_trade_lbl.pack(fill="x", pady=(4, 0))
+
+        # Metric rows: 10d chg, RSI, SMA status, rel vol, screener pass
+        mom_metrics_frame = tk.Frame(mom_card, bg=BG_CARD)
+        mom_metrics_frame.pack(fill="x", pady=(8, 0))
+        tk.Frame(mom_metrics_frame, bg=BG_CARD_BORDER, height=1).pack(fill="x", pady=(0, 6))
+        self._mom_metrics_rows = {}
+        for _key, _label in (
+            ("chg10d",    "10-Day Change"),
+            ("rsi",       "RSI (14)"),
+            ("sma_status","vs SMA20 / SMA50"),
+            ("vol_ratio", "Rel. Volume"),
+            ("screener",  "Screener Pass"),
+        ):
+            _row = tk.Frame(mom_metrics_frame, bg=BG_CARD)
+            _row.pack(fill="x", pady=1)
+            tk.Label(_row, text=f"{_label}:", font=FONT_SM, bg=BG_CARD,
+                     fg=DIM, width=18, anchor="w").pack(side="left")
+            _val = tk.Label(_row, text="—", font=("Segoe UI", 9, "bold"),
+                            bg=BG_CARD, fg=DIM, anchor="w")
+            _val.pack(side="left")
+            self._mom_metrics_rows[_key] = _val
 
         # ── ANALYSIS SUMMARY BOX ─────────────────────────────────────
         _, summary_card = _make_card(f, title="Analysis Summary",
@@ -16410,6 +16495,45 @@ class StockPredictorApp(tk.Tk):
         self._ms_rs_results = []    # relative strength
         self._ms_gap_results = []   # gap scanner
         self._ms_mom_results = []   # original momentum screener
+        # heat map + filter state
+        self._hm_sector_data = []
+        self._hm_top3_sectors = set()
+        self._ms_active_sectors = {"All"}
+        self._ms_qf_vars = {}
+        self._ms_qf_btns = {}
+        self._ms_sector_btns = {}
+        self._ms_sort_var = tk.StringVar(value="Momentum Score")
+
+        # ── SECTOR HEAT MAP ANNOUNCEMENT BOARD ───────────────────────
+        self._hm_outer, hm_card = _make_card(
+            f, title="WHERE MOMENTUM IS THIS WEEK",
+            border_color=ACCENT, padx=14, pady=12,
+            margin_x=12, margin_y=(8, 4))
+        hm_top = tk.Frame(hm_card, bg=BG_CARD)
+        hm_top.pack(fill="x")
+        self._hm_status_lbl = tk.Label(
+            hm_top, text="Loading sector heat map...",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w")
+        self._hm_status_lbl.pack(side="left", fill="x", expand=True)
+        tk.Button(
+            hm_top, text="Refresh", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+            relief="flat", padx=10, pady=2, cursor="hand2",
+            command=self._sector_heatmap_refresh).pack(side="right")
+        # Horizontal scrollable area for sector cards
+        hm_scroll_outer = tk.Frame(hm_card, bg=BG_CARD)
+        hm_scroll_outer.pack(fill="x", pady=(8, 0))
+        hm_canvas = tk.Canvas(hm_scroll_outer, bg=BG_CARD, highlightthickness=0, height=150)
+        hm_xscroll = ttk.Scrollbar(hm_scroll_outer, orient="horizontal", command=hm_canvas.xview)
+        self._hm_cards_frame = tk.Frame(hm_canvas, bg=BG_CARD)
+        self._hm_cards_frame.bind(
+            "<Configure>",
+            lambda e: hm_canvas.configure(scrollregion=hm_canvas.bbox("all")))
+        hm_canvas.create_window((0, 0), window=self._hm_cards_frame, anchor="nw")
+        hm_canvas.configure(xscrollcommand=hm_xscroll.set)
+        hm_canvas.pack(fill="x", expand=True)
+        hm_xscroll.pack(fill="x")
+        # Auto-load on app open
+        self.after(800, self._sector_heatmap_refresh)
 
         # ── Launch-screen prompt (shown until first scan runs) ─────────
         self._ms_launch_outer, lp_card = _make_card(
@@ -16593,6 +16717,64 @@ class StockPredictorApp(tk.Tk):
         _, res_card = _make_card(f, title="Momentum Filter  (10d chg 5-40%, RSI 55-75, above SMA20+50, elevated vol)",
                                  border_color=BG_CARD_BORDER,
                                  padx=12, pady=8, margin_x=12, margin_y=(4, 4))
+
+        # ── Filter bar ────────────────────────────────────────────────
+        filter_outer = tk.Frame(res_card, bg=BG_CARD)
+        filter_outer.pack(fill="x", pady=(0, 8))
+
+        # Row 1: Sector toggle buttons
+        sec_row = tk.Frame(filter_outer, bg=BG_CARD)
+        sec_row.pack(fill="x", pady=(0, 3))
+        tk.Label(sec_row, text="Sector:", font=FONT_XS, bg=BG_CARD,
+                 fg=DIM, width=7, anchor="w").pack(side="left")
+        _sectors_list = ["All", "Technology", "Financials", "Healthcare", "Energy",
+                         "Industrials", "Cons. Disc", "Cons. Staples", "Utilities",
+                         "Real Estate", "Communications", "Materials"]
+        for _sec in _sectors_list:
+            _s = _sec
+            _btn = tk.Button(
+                sec_row, text=_sec, font=FONT_XS,
+                bg=ACCENT if _sec == "All" else BG_SECTION,
+                fg="#000" if _sec == "All" else DIM,
+                relief="flat", padx=5, pady=1, cursor="hand2",
+                command=lambda s=_s: self._ms_toggle_sector(s))
+            _btn.pack(side="left", padx=(0, 2))
+            self._ms_sector_btns[_sec] = _btn
+
+        # Row 2: Quick filters
+        qf_row = tk.Frame(filter_outer, bg=BG_CARD)
+        qf_row.pack(fill="x", pady=(0, 3))
+        tk.Label(qf_row, text="Quick:", font=FONT_XS, bg=BG_CARD,
+                 fg=DIM, width=7, anchor="w").pack(side="left")
+        for _key, _label in (
+            ("hot_sectors",   "🔥 Hot Sectors Only"),
+            ("post_earnings", "📈 Post-Earnings Only"),
+            ("gap_hold",      "⚡ Gap & Hold Only"),
+            ("top_rs",        "💪 Top RS Only"),
+        ):
+            _k = _key
+            _var = tk.BooleanVar(value=False)
+            self._ms_qf_vars[_key] = _var
+            _btn = tk.Button(
+                qf_row, text=_label, font=FONT_XS,
+                bg=BG_SECTION, fg=DIM,
+                relief="flat", padx=6, pady=1, cursor="hand2",
+                command=lambda k=_k: self._ms_toggle_qf(k))
+            _btn.pack(side="left", padx=(0, 4))
+            self._ms_qf_btns[_key] = _btn
+
+        # Row 3: Sort by
+        sort_row = tk.Frame(filter_outer, bg=BG_CARD)
+        sort_row.pack(fill="x")
+        tk.Label(sort_row, text="Sort by:", font=FONT_XS, bg=BG_CARD,
+                 fg=DIM, width=7, anchor="w").pack(side="left")
+        _sort_cb = ttk.Combobox(sort_row, textvariable=self._ms_sort_var,
+                                values=["Momentum Score", "10-Day Change", "RSI",
+                                        "Volume Ratio", "Relative Strength"],
+                                state="readonly", width=20)
+        _sort_cb.pack(side="left")
+        _sort_cb.bind("<<ComboboxSelected>>", lambda e: self._ms_apply_filters())
+
         ms_cols = ("rank", "ticker", "verdict", "score", "chg10d", "rsi", "vol_ratio", "catalyst")
         self._ms_tree = ttk.Treeview(res_card, columns=ms_cols,
                                      show="headings", height=10, selectmode="browse")
@@ -16639,6 +16821,375 @@ class StockPredictorApp(tk.Tk):
             "  4. Gap Scanner      — gapped up this week, gap still intact\n\n"
             "Stocks in 2+ screeners go to the Weekly Trade Shortlist with Claude entry/stop/target.\n"
             "Double-click any row to analyze it in the Overview tab.")
+
+    # ── Sector Heat Map ────────────────────────────────────────────────
+
+    def _sector_heatmap_refresh(self):
+        if getattr(self, "_hm_status_lbl", None):
+            self._hm_status_lbl.config(text="Fetching sector data...", fg=DIM)
+        threading.Thread(target=self._sector_heatmap_worker, daemon=True).start()
+
+    def _sector_heatmap_worker(self):
+        SECTOR_ETFS = {
+            "Technology": "XLK", "Financials": "XLF", "Healthcare": "XLV",
+            "Energy": "XLE", "Industrials": "XLI", "Cons. Disc": "XLY",
+            "Cons. Staples": "XLP", "Utilities": "XLU", "Real Estate": "XLRE",
+            "Communications": "XLC", "Materials": "XLB",
+        }
+        SUB_ETFS = {
+            "Technology":    ["SOXX", "IGV", "HACK", "SKYY"],
+            "Financials":    ["KRE", "KBE", "IAI"],
+            "Healthcare":    ["IBB", "XBI", "IHI"],
+            "Energy":        ["XOP", "OIH", "AMLP"],
+            "Industrials":   ["ITA", "XTN", "PAVE"],
+            "Cons. Disc":    ["XRT", "JETS"],
+            "Communications":["FONE", "SOCL"],
+            "Materials":     ["SLX", "COPX", "GDX"],
+            "Utilities":     ["UTG", "FUTY"],
+            "Real Estate":   ["MORT", "REZ"],
+            "Cons. Staples": ["PBJ", "PSCC"],
+        }
+        SECTOR_YF_MAP = {
+            "Technology": ["Technology"],
+            "Financials": ["Financial Services", "Financial"],
+            "Healthcare": ["Healthcare"],
+            "Energy": ["Energy"],
+            "Industrials": ["Industrials"],
+            "Cons. Disc": ["Consumer Cyclical", "Consumer Discretionary"],
+            "Cons. Staples": ["Consumer Defensive", "Consumer Staples"],
+            "Utilities": ["Utilities"],
+            "Real Estate": ["Real Estate"],
+            "Communications": ["Communication Services", "Communications"],
+            "Materials": ["Basic Materials", "Materials"],
+        }
+        try:
+            all_etfs = list(SECTOR_ETFS.values()) + ["SPY"]
+            sub_etf_list = []
+            for v in SUB_ETFS.values():
+                sub_etf_list.extend(v)
+            all_fetch = list(set(all_etfs + sub_etf_list))
+
+            raw = yf.download(all_fetch, period="1mo", interval="1d",
+                              progress=False, auto_adjust=True)
+            if isinstance(raw.columns, pd.MultiIndex):
+                closes = raw["Close"]
+                volumes = raw["Volume"]
+            else:
+                closes = raw[["Close"]].rename(columns={"Close": all_fetch[0]})
+                volumes = raw[["Volume"]].rename(columns={"Volume": all_fetch[0]})
+
+            spy_close = closes["SPY"].dropna() if "SPY" in closes.columns else pd.Series(dtype=float)
+            spy_5d = float((spy_close.iloc[-1] / spy_close.iloc[-6] - 1) * 100) if len(spy_close) >= 6 else 0.0
+
+            # Earnings cluster
+            from scanner import SP500_FALLBACK
+            _sp_sample = SP500_FALLBACK[:200] if SP500_FALLBACK else []
+            sector_earnings = {s: 0 for s in SECTOR_ETFS}
+            _today = dt.date.today()
+            for _t in _sp_sample:
+                try:
+                    _info = yf.Ticker(_t).info
+                    _sector_yf = (_info.get("sector") or "")
+                    _next_e = _info.get("earningsTimestamp") or _info.get("earningsDate")
+                    if _next_e:
+                        if isinstance(_next_e, (int, float)):
+                            _next_d = dt.date.fromtimestamp(_next_e)
+                        elif hasattr(_next_e, "date"):
+                            _next_d = _next_e.date()
+                        else:
+                            continue
+                        if 0 <= (_next_d - _today).days <= 7:
+                            for _sn, _yf_names in SECTOR_YF_MAP.items():
+                                if any(_sector_yf.lower() in yn.lower() or yn.lower() in _sector_yf.lower()
+                                       for yn in _yf_names):
+                                    sector_earnings[_sn] += 1
+                                    break
+                except Exception:
+                    pass
+
+            # News catalyst via Anthropic
+            news_scores = {s: 0 for s in SECTOR_ETFS}
+            news_catalysts = {s: "" for s in SECTOR_ETFS}
+            try:
+                import anthropic as _ant
+                _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+                _today_str = _today.strftime("%Y-%m-%d")
+                _prompt = (
+                    f"Today is {_today_str}. Search for the most important sector-moving news "
+                    f"from the past 5 days. For each of these 11 sectors return a news score 0-2 "
+                    f"and one sentence catalyst: Technology, Financials, Healthcare, Energy, "
+                    f"Industrials, Consumer Discretionary, Consumer Staples, Utilities, Real Estate, "
+                    f"Communications, Materials. Format each line exactly as: SECTOR|SCORE|CATALYST"
+                )
+                _msg = _client.messages.create(
+                    model="claude-opus-4-5",
+                    max_tokens=600,
+                    tools=[{"type": "web_search_20250305", "name": "web_search"}],
+                    messages=[{"role": "user", "content": _prompt}],
+                )
+                _text = "".join(b.text for b in _msg.content if hasattr(b, "text"))
+                _claude_map = {
+                    "Technology": "Technology", "Financials": "Financials",
+                    "Healthcare": "Healthcare", "Energy": "Energy",
+                    "Industrials": "Industrials",
+                    "Consumer Discretionary": "Cons. Disc",
+                    "Consumer Staples": "Cons. Staples",
+                    "Utilities": "Utilities", "Real Estate": "Real Estate",
+                    "Communications": "Communications", "Materials": "Materials",
+                }
+                for _line in _text.splitlines():
+                    _parts = _line.strip().split("|")
+                    if len(_parts) >= 3:
+                        _mapped = _claude_map.get(_parts[0].strip(), "")
+                        if _mapped:
+                            try:
+                                news_scores[_mapped] = max(0, min(2, int(_parts[1].strip())))
+                            except ValueError:
+                                pass
+                            news_catalysts[_mapped] = _parts[2].strip()
+            except Exception:
+                pass
+
+            # Build per-sector data
+            sector_data = []
+            for sec_name, etf in SECTOR_ETFS.items():
+                try:
+                    etf_close = closes[etf].dropna() if etf in closes.columns else pd.Series(dtype=float)
+                    etf_vol = volumes[etf].dropna() if etf in volumes.columns else pd.Series(dtype=float)
+                    if len(etf_close) < 11:
+                        continue
+                    chg_5d  = float((etf_close.iloc[-1] / etf_close.iloc[-6]  - 1) * 100)
+                    chg_10d = float((etf_close.iloc[-1] / etf_close.iloc[-11] - 1) * 100)
+                    vol_ratio = 1.0
+                    if len(etf_vol) >= 21:
+                        avg20 = float(etf_vol.iloc[-21:-1].mean())
+                        if avg20 > 0:
+                            vol_ratio = float(etf_vol.iloc[-1]) / avg20
+
+                    # Signal 1: ETF price action (max 4 pts)
+                    s1 = (2 if chg_5d > 3 else (1 if chg_5d > 1 else 0))
+                    s1 += (2 if vol_ratio > 1.5 else (1 if vol_ratio > 1.2 else 0))
+
+                    # Signal 2: RS vs SPY (max 3 pts)
+                    rs = chg_5d - spy_5d
+                    s2 = 3 if rs > 2 else (2 if rs > 1 else (1 if rs > 0 else 0))
+
+                    # Signal 3: Earnings cluster (max 2 pts)
+                    ec = sector_earnings.get(sec_name, 0)
+                    s3 = 2 if ec >= 5 else (1 if ec >= 2 else 0)
+
+                    # Signal 4: News (max 2 pts)
+                    s4 = news_scores.get(sec_name, 0)
+
+                    composite = s1 + s2 + s3 + s4
+
+                    # Sub-sector ETF 5-day changes (top 2)
+                    sub_data = []
+                    for sub_etf in SUB_ETFS.get(sec_name, []):
+                        try:
+                            if sub_etf in closes.columns:
+                                _sc = closes[sub_etf].dropna()
+                                if len(_sc) >= 6:
+                                    sub_data.append((sub_etf, float((_sc.iloc[-1] / _sc.iloc[-6] - 1) * 100)))
+                        except Exception:
+                            pass
+                    sub_data.sort(key=lambda x: x[1], reverse=True)
+
+                    sector_data.append({
+                        "name": sec_name, "etf": etf,
+                        "chg_5d": chg_5d, "chg_10d": chg_10d, "vol_ratio": vol_ratio,
+                        "rs_vs_spy": rs, "earnings_count": ec,
+                        "composite": composite,
+                        "catalyst": news_catalysts.get(sec_name, ""),
+                        "sub_etfs": sub_data[:2],
+                    })
+                except Exception:
+                    continue
+
+            sector_data.sort(key=lambda x: x["composite"], reverse=True)
+            self.after(0, lambda d=sector_data: self._sector_heatmap_paint(d))
+
+        except Exception as exc:
+            self.after(0, lambda e=exc: self._hm_status_lbl.config(
+                text=f"Heat map error: {e}", fg=RED_C))
+
+    def _sector_heatmap_paint(self, sector_data: list):
+        for w in self._hm_cards_frame.winfo_children():
+            w.destroy()
+        self._hm_sector_data = sector_data
+        top3    = {d["name"] for d in sector_data[:3]}
+        bottom3 = {d["name"] for d in sector_data[-3:]}
+        self._hm_top3_sectors = top3
+
+        for d in sector_data:
+            score = d["composite"]
+            score_color = GREEN_C if score >= 7 else (ORANGE_C if score >= 4 else DIM)
+            in_top    = d["name"] in top3
+            in_bottom = d["name"] in bottom3
+            card_bg = "#112211" if in_top else ("#221111" if in_bottom else BG_CARD)
+            border_c = GREEN_C if in_top else (RED_C if in_bottom else BG_CARD_BORDER)
+
+            card = tk.Frame(self._hm_cards_frame, bg=card_bg,
+                            highlightthickness=1, highlightbackground=border_c,
+                            padx=10, pady=8)
+            card.pack(side="left", padx=(0, 6), pady=2)
+
+            tk.Label(card, text=d["name"], font=("Segoe UI", 10, "bold"),
+                     bg=card_bg, fg=score_color).pack(anchor="w")
+            tk.Label(card, text=f"Score: {score}/11", font=FONT_XS,
+                     bg=card_bg, fg=score_color).pack(anchor="w")
+
+            if in_top:
+                tk.Label(card, text="🔥 HOT THIS WEEK", font=FONT_XS,
+                         bg=card_bg, fg=GREEN_C).pack(anchor="w")
+            elif in_bottom:
+                tk.Label(card, text="⚠ AVOID", font=FONT_XS,
+                         bg=card_bg, fg=RED_C).pack(anchor="w")
+
+            tk.Label(card,
+                     text=f"ETF: {d['chg_5d']:+.1f}%  |  RS: {d['rs_vs_spy']:+.1f}% vs SPY",
+                     font=FONT_XS, bg=card_bg, fg=FG).pack(anchor="w", pady=(2, 0))
+
+            cat = (d.get("catalyst") or "")
+            if cat:
+                tk.Label(card, text=cat[:72] + ("…" if len(cat) > 72 else ""),
+                         font=FONT_XS, bg=card_bg, fg=DIM,
+                         wraplength=170, justify="left").pack(anchor="w", pady=(2, 0))
+
+            if in_top and d.get("sub_etfs"):
+                chips = tk.Frame(card, bg=card_bg)
+                chips.pack(anchor="w", pady=(4, 0))
+                for sub_etf, sub_chg in d["sub_etfs"]:
+                    arrow = "↑" if sub_chg >= 0 else "↓"
+                    chip_fg = GREEN_C if sub_chg >= 0 else RED_C
+                    tk.Label(chips, text=f"{sub_etf} {sub_chg:+.1f}% {arrow}",
+                             font=FONT_XS, bg=BG_SECTION, fg=chip_fg,
+                             padx=4, pady=1, relief="flat").pack(side="left", padx=(0, 3))
+
+        self._hm_status_lbl.config(
+            text=(f"Updated {dt.datetime.now().strftime('%H:%M')}  |  "
+                  f"Hot: {', '.join(d['name'] for d in sector_data[:3])}  |  "
+                  f"Avoid: {', '.join(d['name'] for d in sector_data[-3:])}"),
+            fg=DIM)
+
+    # ── Sector / Quick Filters ─────────────────────────────────────────
+
+    def _ms_toggle_sector(self, sector: str):
+        if sector == "All":
+            self._ms_active_sectors = {"All"}
+            for s, btn in self._ms_sector_btns.items():
+                btn.config(bg=ACCENT if s == "All" else BG_SECTION,
+                           fg="#000" if s == "All" else DIM)
+        else:
+            self._ms_active_sectors.discard("All")
+            self._ms_sector_btns["All"].config(bg=BG_SECTION, fg=DIM)
+            if sector in self._ms_active_sectors:
+                self._ms_active_sectors.discard(sector)
+                self._ms_sector_btns[sector].config(bg=BG_SECTION, fg=DIM)
+            else:
+                self._ms_active_sectors.add(sector)
+                self._ms_sector_btns[sector].config(bg=ACCENT, fg="#000")
+            if not self._ms_active_sectors:
+                self._ms_active_sectors = {"All"}
+                self._ms_sector_btns["All"].config(bg=ACCENT, fg="#000")
+        self._ms_apply_filters()
+
+    def _ms_toggle_qf(self, key: str):
+        var = self._ms_qf_vars.get(key)
+        if var is None:
+            return
+        new_val = not var.get()
+        var.set(new_val)
+        btn = self._ms_qf_btns.get(key)
+        if btn:
+            btn.config(bg=ACCENT if new_val else BG_SECTION,
+                       fg="#000" if new_val else DIM)
+        self._ms_apply_filters()
+
+    def _ms_apply_filters(self):
+        rows = getattr(self, "_ms_mom_results", [])
+        if not rows:
+            return
+        SECTOR_DISPLAY_MAP = {
+            "Technology":    ["Technology"],
+            "Financials":    ["Financial Services", "Financial"],
+            "Healthcare":    ["Healthcare", "Health"],
+            "Energy":        ["Energy"],
+            "Industrials":   ["Industrials"],
+            "Cons. Disc":    ["Consumer Cyclical", "Consumer Discretionary"],
+            "Cons. Staples": ["Consumer Defensive", "Consumer Staples"],
+            "Utilities":     ["Utilities"],
+            "Real Estate":   ["Real Estate"],
+            "Communications":["Communication Services", "Communication"],
+            "Materials":     ["Basic Materials", "Materials"],
+        }
+        active_sectors = getattr(self, "_ms_active_sectors", {"All"})
+        qf_vars       = getattr(self, "_ms_qf_vars", {})
+        sort_key      = getattr(self, "_ms_sort_var", None)
+        sort_key      = sort_key.get() if sort_key else "Momentum Score"
+
+        hot_only = qf_vars.get("hot_sectors",   tk.BooleanVar()).get()
+        pe_only  = qf_vars.get("post_earnings",  tk.BooleanVar()).get()
+        gap_only = qf_vars.get("gap_hold",       tk.BooleanVar()).get()
+        rs_only  = qf_vars.get("top_rs",         tk.BooleanVar()).get()
+
+        pe_tickers  = {r["ticker"] for r in getattr(self, "_ms_pe_results",  [])}
+        gap_tickers = {r["ticker"] for r in getattr(self, "_ms_gap_results", [])}
+        rs_tickers  = {r["ticker"] for r in getattr(self, "_ms_rs_results",  [])}
+        top3_sectors = getattr(self, "_hm_top3_sectors", set())
+
+        def _sector_matches(ticker_sector: str, sel_sectors) -> bool:
+            for sel in sel_sectors:
+                for yf_name in SECTOR_DISPLAY_MAP.get(sel, [sel]):
+                    if yf_name.lower() in ticker_sector.lower():
+                        return True
+            return False
+
+        filtered = []
+        for r in rows:
+            sigs = r.get("sigs", {})
+            ticker = r["ticker"]
+            ticker_sector = sigs.get("sector", "")
+
+            if "All" not in active_sectors:
+                if not _sector_matches(ticker_sector, active_sectors):
+                    continue
+            if hot_only and top3_sectors:
+                if not _sector_matches(ticker_sector, top3_sectors):
+                    continue
+            if pe_only  and ticker not in pe_tickers:  continue
+            if gap_only and ticker not in gap_tickers: continue
+            if rs_only  and ticker not in rs_tickers:  continue
+
+            filtered.append(r)
+
+        def _sort_fn(r):
+            sigs = r.get("sigs", {})
+            if sort_key == "10-Day Change":     return sigs.get("chg10d",    0)
+            if sort_key == "RSI":               return sigs.get("rsi",       0)
+            if sort_key == "Volume Ratio":      return sigs.get("vol_ratio", 0)
+            if sort_key == "Relative Strength":
+                for rs_r in getattr(self, "_ms_rs_results", []):
+                    if rs_r["ticker"] == r["ticker"]:
+                        return rs_r.get("composite_rs_score", 0) or 0
+                return 0
+            return r.get("score", 0)  # Momentum Score (default)
+
+        filtered.sort(key=_sort_fn, reverse=True)
+
+        for row in self._ms_tree.get_children():
+            self._ms_tree.delete(row)
+        for rank, r in enumerate(filtered, 1):
+            sigs = r["sigs"]
+            tag = "buy" if r["verdict"] == "BUY" else ("wait" if r["verdict"] == "WAIT" else "pass_")
+            self._ms_tree.insert("", "end", tags=(tag,), values=(
+                rank, r["ticker"], r["verdict"],
+                f"{r['score']}/10",
+                f"{sigs.get('chg10d', 0):+.1f}%",
+                f"{sigs.get('rsi', 0):.1f}",
+                f"{sigs.get('vol_ratio', 0):.1f}x",
+                (r["catalyst"] or "")[:120],
+            ))
 
     def _stop_momentum_screener(self):
         self._ms_stop_flag = True
@@ -16951,14 +17502,22 @@ class StockPredictorApp(tk.Tk):
         self._mom_risk_lbl.config(text="KEY RISK: --", fg=DIM)
         if getattr(self, "_mom_trade_lbl", None):
             self._mom_trade_lbl.config(text="", fg=DIM)
+        for _v in getattr(self, "_mom_metrics_rows", {}).values():
+            _v.config(text="—", fg=DIM)
 
         def _worker():
             try:
-                sigs = _compute_momentum_signals(ticker, price_df=price_df, info=info)
-                if sigs is None:
+                metrics = _compute_raw_momentum_metrics(ticker, price_df=price_df, info=info)
+                if metrics is None:
                     self.after(0, lambda: self._mom_status_lbl.config(
-                        text="Insufficient data to compute momentum signals.", fg=DIM))
+                        text="Insufficient price data to compute momentum signals.", fg=DIM))
                     return
+                self.after(0, lambda m=metrics: self._momentum_panel_paint_metrics(m))
+                if not metrics.get("passes_screener"):
+                    self.after(0, lambda: self._mom_status_lbl.config(
+                        text=f"{ticker} does not pass the momentum screener — metrics shown above.", fg=ORANGE_C))
+                    return
+                sigs = {k: v for k, v in metrics.items() if k != "passes_screener"}
                 entry  = round(sigs["last_price"], 2)
                 stop   = round(entry * 0.96, 2)
                 target = round(entry * 1.08, 2)
@@ -16974,6 +17533,41 @@ class StockPredictorApp(tk.Tk):
                     text=f"Error: {e}", fg=RED_C))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _momentum_panel_paint_metrics(self, m: dict):
+        rows = getattr(self, "_mom_metrics_rows", {})
+        if not rows:
+            return
+
+        chg = m.get("chg10d")
+        if chg is not None:
+            chg_str = f"{chg:+.1f}%"
+            chg_color = GREEN_C if chg >= 5 else (RED_C if chg < 0 else ORANGE_C)
+            rows["chg10d"].config(text=chg_str, fg=chg_color)
+
+        rsi = m.get("rsi")
+        if rsi is not None:
+            rsi_str = f"{rsi:.1f}"
+            rsi_color = GREEN_C if 55 <= rsi <= 75 else (RED_C if rsi > 80 or rsi < 40 else ORANGE_C)
+            rows["rsi"].config(text=rsi_str, fg=rsi_color)
+
+        a20 = m.get("above_sma20")
+        a50 = m.get("above_sma50")
+        if a20 is not None and a50 is not None:
+            sma_str = f"{'Above' if a20 else 'Below'} / {'Above' if a50 else 'Below'}"
+            sma_color = GREEN_C if (a20 and a50) else (RED_C if (not a20 and not a50) else ORANGE_C)
+            rows["sma_status"].config(text=sma_str, fg=sma_color)
+
+        vr = m.get("vol_ratio")
+        if vr is not None:
+            vr_str = f"{vr:.1f}×"
+            vr_color = GREEN_C if vr >= 1.5 else (ORANGE_C if vr >= 1.0 else RED_C)
+            rows["vol_ratio"].config(text=vr_str, fg=vr_color)
+
+        passes = m.get("passes_screener", False)
+        rows["screener"].config(
+            text="✓ Passes" if passes else "✗ Does not pass",
+            fg=GREEN_C if passes else RED_C)
 
     def _momentum_panel_paint(self, ticker, verdict, score, catalyst, rationale, risk,
                                entry=None, stop=None, target=None, shares=0):
