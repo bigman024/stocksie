@@ -7598,23 +7598,23 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
         close = price_df["Close"].squeeze()
         volume = price_df["Volume"].squeeze()
 
-        # 10-day price change
+        # 10-day price change (loosened: 2-50%)
         if len(close) < 11:
             return None
         chg10d = float((close.iloc[-1] / close.iloc[-11] - 1) * 100)
-        if not (5.0 <= chg10d <= 40.0):
+        if not (2.0 <= chg10d <= 50.0):
             return None
 
-        # RSI(14)
+        # RSI(14) (loosened: 45-80)
         tech = add_technical_indicators(price_df)
         rsi_s = tech.get("RSI_14")
         if rsi_s is None or rsi_s.dropna().empty:
             return None
         rsi = float(rsi_s.dropna().iloc[-1])
-        if not (55.0 <= rsi <= 75.0):
+        if not (45.0 <= rsi <= 80.0):
             return None
 
-        # SMA20, SMA50
+        # SMA20, SMA50 — soft signals only (no hard exclusion)
         sma20_s = tech.get("SMA_20")
         sma50_s = tech.get("SMA_50")
         if sma20_s is None or sma50_s is None:
@@ -7626,14 +7626,12 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
         last_price = float(close.iloc[-1])
         above_sma20 = last_price > sma20
         above_sma50 = last_price > sma50
-        if not (above_sma20 and above_sma50):
-            return None
 
-        # Volume elevated vs 20-day average
+        # Volume elevated vs 20-day average (loosened: 1.2x)
         vol20 = float(volume.iloc[-21:-1].mean()) if len(volume) >= 21 else float(volume.mean())
         last_vol = float(volume.iloc[-1])
         vol_ratio = last_vol / vol20 if vol20 > 0 else 1.0
-        if vol_ratio < 1.1:
+        if vol_ratio < 1.2:
             return None
 
         name = (info or {}).get("name", ticker) or ticker
@@ -17004,11 +17002,13 @@ class StockPredictorApp(tk.Tk):
                 self.after(0, lambda: self._hm_status_lbl.config(
                     text="Fetching news catalysts...", fg=DIM))
 
-            # ── Phase 2: Anthropic API (deferred, updates catalyst labels) ───
+            # ── Phase 2: Anthropic API (deferred, 30s timeout) ───────────
             def _fetch_catalysts():
+                import concurrent.futures as _cf2
                 news_scores = {s: 0 for s in SECTOR_ETFS}
                 news_catalysts = {s: "" for s in SECTOR_ETFS}
-                try:
+
+                def _do_api_call():
                     import anthropic as _ant
                     _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
                     _today_str = _today.strftime("%Y-%m-%d")
@@ -17025,7 +17025,22 @@ class StockPredictorApp(tk.Tk):
                         tools=[{"type": "web_search_20250305", "name": "web_search"}],
                         messages=[{"role": "user", "content": _prompt}],
                     )
-                    _text = "".join(b.text for b in _msg.content if hasattr(b, "text"))
+                    return "".join(b.text for b in _msg.content if hasattr(b, "text"))
+
+                try:
+                    with _cf2.ThreadPoolExecutor(max_workers=1) as _api_ex:
+                        _api_fut = _api_ex.submit(_do_api_call)
+                        try:
+                            _text = _api_fut.result(timeout=30)
+                        except (_cf2.TimeoutError, Exception):
+                            _text = ""
+                            for sd in sector_data:
+                                sd["catalyst"] = "News data unavailable"
+                            sector_data.sort(key=lambda x: x["composite"], reverse=True)
+                            self.after(0, lambda d=sector_data: self._sector_heatmap_paint(d))
+                            if getattr(self, "_hm_status_lbl", None):
+                                self.after(0, lambda: self._hm_status_lbl.config(text="", fg=DIM))
+                            return
                     _claude_map = {
                         "Technology": "Technology", "Financials": "Financials",
                         "Healthcare": "Healthcare", "Energy": "Energy",
@@ -17514,6 +17529,7 @@ class StockPredictorApp(tk.Tk):
         def _run_mom():
             t0 = dt.datetime.now()
             total = len(universe)
+            _timed_out = [False]
             self.after(0, lambda: (
                 self._ms_mom_status_lbl.config(text="🔄 Downloading price data...", fg=ORANGE_C),
                 self._ms_progress_lbl.config(text=f"Downloading price data for {total} tickers..."),
@@ -17523,8 +17539,9 @@ class StockPredictorApp(tk.Tk):
             ))
             try:
                 batch_raw = yf.download(
-                    universe, period="6mo", interval="1d",
-                    progress=False, auto_adjust=True, threads=True)
+                    " ".join(universe), period="60d",
+                    group_by="ticker", auto_adjust=True,
+                    threads=True, progress=False)
             except Exception:
                 batch_raw = None
 
@@ -17537,26 +17554,37 @@ class StockPredictorApp(tk.Tk):
                 try:
                     price_df = None
                     if batch_raw is not None and not batch_raw.empty:
-                        if isinstance(batch_raw.columns, pd.MultiIndex):
-                            lvl1 = batch_raw.columns.get_level_values(1)
-                            if ticker in lvl1:
-                                price_df = batch_raw.xs(ticker, axis=1, level=1).copy()
-                        else:
-                            price_df = batch_raw.copy()
+                        try:
+                            if isinstance(batch_raw.columns, pd.MultiIndex):
+                                if ticker in batch_raw.columns.get_level_values(0):
+                                    price_df = batch_raw[ticker].copy()
+                                    if price_df.empty:
+                                        price_df = None
+                                else:
+                                    lvl1 = batch_raw.columns.get_level_values(1)
+                                    if ticker in lvl1:
+                                        price_df = batch_raw.xs(ticker, axis=1, level=1).copy()
+                            else:
+                                price_df = batch_raw.copy()
+                        except Exception:
+                            price_df = None
                     return _compute_momentum_signals(ticker, price_df=price_df)
                 except Exception:
                     return None
 
+            # 90-second hard deadline for the entire momentum scan
+            _deadline = dt.datetime.now() + dt.timedelta(seconds=90)
             try:
                 with _cf.ThreadPoolExecutor(max_workers=20) as ex:
                     futs = {ex.submit(_fetch_one_mom, t): t for t in universe}
-                    deadline = dt.datetime.now() + dt.timedelta(seconds=60)
-                    for fut in _cf.as_completed(futs, timeout=60):
-                        if self._ms_stop_flag or dt.datetime.now() > deadline:
+                    remaining = max(1.0, (_deadline - dt.datetime.now()).total_seconds())
+                    for fut in _cf.as_completed(futs, timeout=remaining):
+                        if self._ms_stop_flag or dt.datetime.now() > _deadline:
+                            _timed_out[0] = True
                             break
                         ticker = futs[fut]
                         try:
-                            sigs = fut.result(timeout=5)
+                            sigs = fut.result(timeout=8)
                             if sigs is not None:
                                 with _pass_lock:
                                     passing.append((ticker, sigs))
@@ -17573,7 +17601,11 @@ class StockPredictorApp(tk.Tk):
                                 if getattr(self, "_ms_progress_bar", None) else None,
                             ))
             except _cf.TimeoutError:
-                pass
+                _timed_out[0] = True
+
+            if _timed_out[0]:
+                self.after(0, lambda: self._ms_mom_status_lbl.config(
+                    text="⚠ Scan timed out — showing partial results", fg=ORANGE_C))
 
             mom_results = []
             for rank, (ticker, sigs) in enumerate(passing, 1):
@@ -17595,8 +17627,9 @@ class StockPredictorApp(tk.Tk):
 
             self._ms_mom_results = mom_results
             elapsed = (dt.datetime.now() - t0).seconds
-            self.after(0, lambda r=mom_results, e=elapsed: self._ms_mom_status_lbl.config(
-                text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C))
+            if not _timed_out[0]:
+                self.after(0, lambda r=mom_results, e=elapsed: self._ms_mom_status_lbl.config(
+                    text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C))
             with _results_lock:
                 _completed["mom"] = mom_results
             _check_all_done()
