@@ -16606,6 +16606,18 @@ class StockPredictorApp(tk.Tk):
             font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w")
         self._ms_progress_lbl.pack(anchor="w", pady=(6, 0))
 
+        self._ms_progress_bar = ttk.Progressbar(
+            ctrl, orient="horizontal", mode="determinate", length=600)
+        # Hidden until scan starts
+
+        self._ms_last_scan_lbl = tk.Label(
+            ctrl, text="", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
+        self._ms_last_scan_lbl.pack(anchor="w")
+
+        # scan result cache
+        self._ms_scan_cache = None       # dict with results + timestamp
+        self._ms_scan_cache_time = None  # datetime of last completed scan
+
         # ── Weekly Trade Shortlist ────────────────────────────────────
         self._ms_shortlist_outer, sl_card = _make_card(
             f, title="This Week's Trades  (2+ screener hits  +  Claude verdict)",
@@ -17224,24 +17236,36 @@ class StockPredictorApp(tk.Tk):
             raw_universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
 
         self.after(0, lambda n=len(raw_universe): self._ms_universe_lbl.config(
-            text=f"Universe: filtering {n} tickers for liquidity...", fg=DIM))
+            text=f"Universe: filtering {n} tickers for liquidity (parallel)...", fg=DIM))
 
-        # Liquidity filter: market cap > $500M and average daily volume > $1M
+        # Liquidity filter — parallel with ThreadPoolExecutor + 5s timeout per ticker
+        _liq_lock = threading.Lock()
         liquid = []
-        for t in raw_universe:
-            if self._ms_stop_flag:
-                break
-            try:
-                info = yf.Ticker(t).info
-                mcap = info.get("marketCap") or 0
-                avgvol = info.get("averageVolume") or info.get("averageDailyVolume10Day") or 0
-                if mcap >= 500_000_000 and avgvol >= 1_000_000:
-                    liquid.append(t)
-            except Exception:
-                liquid.append(t)  # include on error rather than silently drop
 
-        if not liquid:
-            liquid = raw_universe  # fallback: no filter applied
+        def _check_liquidity(t):
+            try:
+                info = yf.Ticker(t).fast_info  # fast_info is lighter than .info
+                mcap   = getattr(info, "market_cap", None) or 0
+                avgvol = getattr(info, "three_month_average_volume", None) or 0
+                return t if (mcap >= 500_000_000 and avgvol >= 1_000_000) else None
+            except Exception:
+                return t  # include on error
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+            futs = {ex.submit(_check_liquidity, t): t for t in raw_universe}
+            for fut in concurrent.futures.as_completed(futs):
+                if self._ms_stop_flag:
+                    break
+                try:
+                    result = fut.result(timeout=5)
+                    if result:
+                        with _liq_lock:
+                            liquid.append(result)
+                except Exception:
+                    with _liq_lock:
+                        liquid.append(futs[fut])  # include on timeout
+
+        liquid = sorted(liquid) if liquid else raw_universe
 
         self._ms_cached_universe = liquid
         self.after(0, lambda n=len(liquid): self._ms_universe_lbl.config(
@@ -17255,10 +17279,69 @@ class StockPredictorApp(tk.Tk):
     def _run_momentum_screener(self):
         if self._ms_running:
             return
+        # Cache freshness check: if results < 15 min old, ask user
+        cache_time = getattr(self, "_ms_scan_cache_time", None)
+        if cache_time and (dt.datetime.now() - cache_time).total_seconds() < 900:
+            age_min = int((dt.datetime.now() - cache_time).total_seconds() // 60)
+            age_str = cache_time.strftime("%H:%M")
+            dlg = tk.Toplevel(self)
+            dlg.title("Use Cached Results?")
+            dlg.configure(bg=BG_CARD)
+            dlg.resizable(False, False)
+            tk.Label(dlg, text=f"Results from {age_str} are cached ({age_min}m ago).",
+                     font=FONT_SM, bg=BG_CARD, fg=FG).pack(padx=20, pady=(16, 6))
+            tk.Label(dlg, text="Re-scan (slow) or restore from cache (instant)?",
+                     font=FONT_XS, bg=BG_CARD, fg=DIM).pack(padx=20, pady=(0, 12))
+            btn_row = tk.Frame(dlg, bg=BG_CARD)
+            btn_row.pack(pady=(0, 16))
+            def _use_cache():
+                dlg.destroy()
+                self._ms_restore_from_cache()
+            def _rescan():
+                dlg.destroy()
+                self._run_momentum_screener_now()
+            tk.Button(btn_row, text="Use Cached", font=FONT_SM, bg=ACCENT, fg="#000",
+                      relief="flat", padx=12, pady=4, cursor="hand2",
+                      command=_use_cache).pack(side="left", padx=6)
+            tk.Button(btn_row, text="Re-scan", font=FONT_SM, bg=BG_SECTION, fg=FG,
+                      relief="flat", padx=12, pady=4, cursor="hand2",
+                      command=_rescan).pack(side="left", padx=6)
+            dlg.transient(self)
+            dlg.grab_set()
+            return
+        self._run_momentum_screener_now()
+
+    def _ms_restore_from_cache(self):
+        cache = getattr(self, "_ms_scan_cache", None)
+        if not cache:
+            return
+        for tree in (self._ms_tree, self._ms_pe_tree, self._ms_rs_tree,
+                     self._ms_gap_tree, self._ms_sl_tree):
+            for row in tree.get_children():
+                tree.delete(row)
+        self._ms_pe_results  = cache.get("pe", [])
+        self._ms_rs_results  = cache.get("rs", [])
+        self._ms_gap_results = cache.get("gap", [])
+        self._ms_mom_results = cache.get("mom", [])
+        self._ms_populate_pe(self._ms_pe_results)
+        self._ms_populate_rs(self._ms_rs_results)
+        self._ms_populate_gap(self._ms_gap_results)
+        for r in self._ms_mom_results:
+            self._ms_insert_row(r)
+        self._ms_progress_lbl.config(
+            text=f"Restored from cache ({self._ms_scan_cache_time.strftime('%H:%M')}). "
+                 f"Click 'Run All Screeners' to refresh.")
+
+    def _run_momentum_screener_now(self):
         self._ms_running = True
         self._ms_stop_flag = False
         self._ms_scan_btn.config(state="disabled", text="Scanning...")
         self._ms_stop_btn.pack(side="right", padx=(0, 8))
+        # Show and reset progress bar
+        if getattr(self, "_ms_progress_bar", None):
+            self._ms_progress_bar["value"] = 0
+            self._ms_progress_bar["maximum"] = 100
+            self._ms_progress_bar.pack(anchor="w", pady=(4, 0))
         for tree in (self._ms_tree, self._ms_pe_tree, self._ms_rs_tree,
                      self._ms_gap_tree, self._ms_sl_tree):
             for row in tree.get_children():
@@ -17297,9 +17380,9 @@ class StockPredictorApp(tk.Tk):
         # Run the three scanner.py screeners in parallel threads
         pe_results, rs_results, gap_results = [], [], []
         with _cf.ThreadPoolExecutor(max_workers=3) as pool:
-            fut_pe  = pool.submit(scan_post_earnings_momentum, universe)
-            fut_rs  = pool.submit(scan_relative_strength, universe)
-            fut_gap = pool.submit(scan_gaps, universe)
+            fut_pe  = pool.submit(scan_post_earnings_momentum, universe, workers=20)
+            fut_rs  = pool.submit(scan_relative_strength, universe, workers=20)
+            fut_gap = pool.submit(scan_gaps, universe, workers=20)
             try:
                 pe_results  = fut_pe.result()
             except Exception:
@@ -17321,24 +17404,66 @@ class StockPredictorApp(tk.Tk):
         self.after(0, lambda: self._ms_populate_rs(rs_results))
         self.after(0, lambda: self._ms_populate_gap(gap_results))
 
-        # Momentum filter (original screener)
-        self.after(0, lambda: self._ms_progress_lbl.config(
-            text=f"Running momentum filter on {len(universe)} tickers..."))
-        passing = []
+        # Momentum filter — batch price download then parallel signal computation
         total = len(universe)
-        for i, ticker in enumerate(universe):
-            if self._ms_stop_flag:
-                break
-            if i % 20 == 0:
-                self.after(0, lambda i=i, p=len(passing): self._ms_progress_lbl.config(
-                    text=f"Momentum filter: {i}/{total}  |  {p} passing"))
+        self.after(0, lambda: self._ms_progress_lbl.config(
+            text=f"Downloading price data for {total} tickers..."))
+        if getattr(self, "_ms_progress_bar", None):
+            self.after(0, lambda: (
+                self._ms_progress_bar.config(maximum=total),
+                self._ms_progress_bar.__setitem__("value", 0),
+            ))
+
+        # Batch download all price histories in one yfinance call (much faster than sequential)
+        try:
+            batch_raw = yf.download(
+                universe, period="6mo", interval="1d",
+                progress=False, auto_adjust=True, threads=True)
+        except Exception:
+            batch_raw = None
+
+        _done_count = [0]
+        _done_lock = threading.Lock()
+        passing = []
+        _pass_lock = threading.Lock()
+
+        def _fetch_one_mom(ticker):
             try:
-                sigs = _compute_momentum_signals(ticker)
-                if sigs is None:
-                    continue
-                passing.append((ticker, sigs))
+                price_df = None
+                if batch_raw is not None and not batch_raw.empty:
+                    if isinstance(batch_raw.columns, pd.MultiIndex):
+                        lvl1 = batch_raw.columns.get_level_values(1)
+                        if ticker in lvl1:
+                            price_df = batch_raw.xs(ticker, axis=1, level=1).copy()
+                    else:
+                        price_df = batch_raw.copy()
+                return _compute_momentum_signals(ticker, price_df=price_df)
             except Exception:
-                continue
+                return None
+
+        with _cf.ThreadPoolExecutor(max_workers=20) as ex:
+            futs = {ex.submit(_fetch_one_mom, t): t for t in universe}
+            for fut in _cf.as_completed(futs):
+                if self._ms_stop_flag:
+                    break
+                ticker = futs[fut]
+                try:
+                    sigs = fut.result(timeout=5)
+                    if sigs is not None:
+                        with _pass_lock:
+                            passing.append((ticker, sigs))
+                except Exception:
+                    pass
+                with _done_lock:
+                    _done_count[0] += 1
+                    done = _done_count[0]
+                if done % 10 == 0:
+                    self.after(0, lambda d=done, t=total, p=len(passing): (
+                        self._ms_progress_lbl.config(
+                            text=f"Scanning {d}/{t} tickers  |  {p} passing momentum filter"),
+                        self._ms_progress_bar.config(value=d)
+                        if getattr(self, "_ms_progress_bar", None) else None,
+                    ))
 
         mom_results = []
         for rank, (ticker, sigs) in enumerate(passing, 1):
@@ -17359,6 +17484,19 @@ class StockPredictorApp(tk.Tk):
             self.after(0, lambda r=dict(row): self._ms_insert_row(r))
 
         self._ms_mom_results = mom_results
+
+        # Cache scan results + timestamp
+        self._ms_scan_cache = {
+            "pe": pe_results, "rs": rs_results,
+            "gap": gap_results, "mom": mom_results,
+        }
+        self._ms_scan_cache_time = dt.datetime.now()
+        _scan_ts = self._ms_scan_cache_time.strftime("%H:%M:%S")
+        self.after(0, lambda ts=_scan_ts: (
+            self._ms_last_scan_lbl.config(text=f"Last scanned: {ts}", fg=DIM),
+            self._ms_progress_bar.pack_forget()
+            if getattr(self, "_ms_progress_bar", None) else None,
+        ))
 
         # Build shortlist: tickers in 2+ screeners
         self.after(0, lambda: self._ms_progress_lbl.config(
