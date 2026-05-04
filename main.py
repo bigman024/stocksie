@@ -16490,6 +16490,7 @@ class StockPredictorApp(tk.Tk):
         f = self._ms_inner
         self._ms_running = False
         self._ms_stop_flag = False
+        self._ms_cached_universe = None  # expanded universe, built once per session
         # track results per sub-screener for shortlist aggregation
         self._ms_pe_results = []    # post-earnings
         self._ms_rs_results = []    # relative strength
@@ -16534,6 +16535,9 @@ class StockPredictorApp(tk.Tk):
         hm_xscroll.pack(fill="x")
         # Auto-load on app open
         self.after(800, self._sector_heatmap_refresh)
+        # Pre-build the expanded universe in the background so count shows before first scan
+        self.after(1200, lambda: threading.Thread(
+            target=self._ms_prefetch_universe, daemon=True).start())
 
         # ── Launch-screen prompt (shown until first scan runs) ─────────
         self._ms_launch_outer, lp_card = _make_card(
@@ -16585,12 +16589,17 @@ class StockPredictorApp(tk.Tk):
 
         opts_row = tk.Frame(ctrl, bg=BG_CARD)
         opts_row.pack(fill="x", pady=(8, 0))
-        tk.Label(opts_row, text="Tickers (comma-sep, blank = S&P500+momentum):",
+        tk.Label(opts_row, text="Tickers (comma-sep, blank = S&P 500 + Nasdaq 100 + Dow 30):",
                  font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left")
         self._ms_tickers_var = tk.StringVar()
         tk.Entry(opts_row, textvariable=self._ms_tickers_var,
                  font=FONT_MONO_SM, width=50, bg=BG_SECTION, fg=FG,
                  insertbackground=FG, relief="flat").pack(side="left", padx=(6, 0))
+
+        self._ms_universe_lbl = tk.Label(
+            ctrl, text="Universe: building... (S&P 500 + Nasdaq 100 + Dow 30, deduplicated)",
+            font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
+        self._ms_universe_lbl.pack(anchor="w", pady=(2, 0))
 
         self._ms_progress_lbl = tk.Label(
             ctrl, text="Click 'Run All Screeners' to begin.",
@@ -17191,6 +17200,54 @@ class StockPredictorApp(tk.Tk):
                 (r["catalyst"] or "")[:120],
             ))
 
+    def _ms_prefetch_universe(self):
+        """Pre-build the expanded universe label without running the screener."""
+        if self._ms_cached_universe:
+            return
+        try:
+            from scanner import load_expanded_universe
+            raw = load_expanded_universe()
+        except Exception:
+            from scanner import SP500_FALLBACK, MOMENTUM_EXTRAS
+            raw = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
+        self.after(0, lambda n=len(raw): self._ms_universe_lbl.config(
+            text=f"Universe: ~{n} tickers before liquidity filter (S&P 500 + Nasdaq 100 + Dow 30, deduplicated)",
+            fg=DIM))
+
+    def _ms_build_and_run_universe(self):
+        """Background: fetch expanded universe, apply liquidity filter, cache, then run screener."""
+        try:
+            from scanner import load_expanded_universe
+            raw_universe = load_expanded_universe()
+        except Exception:
+            from scanner import SP500_FALLBACK, MOMENTUM_EXTRAS
+            raw_universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
+
+        self.after(0, lambda n=len(raw_universe): self._ms_universe_lbl.config(
+            text=f"Universe: filtering {n} tickers for liquidity...", fg=DIM))
+
+        # Liquidity filter: market cap > $500M and average daily volume > $1M
+        liquid = []
+        for t in raw_universe:
+            if self._ms_stop_flag:
+                break
+            try:
+                info = yf.Ticker(t).info
+                mcap = info.get("marketCap") or 0
+                avgvol = info.get("averageVolume") or info.get("averageDailyVolume10Day") or 0
+                if mcap >= 500_000_000 and avgvol >= 1_000_000:
+                    liquid.append(t)
+            except Exception:
+                liquid.append(t)  # include on error rather than silently drop
+
+        if not liquid:
+            liquid = raw_universe  # fallback: no filter applied
+
+        self._ms_cached_universe = liquid
+        self.after(0, lambda n=len(liquid): self._ms_universe_lbl.config(
+            text=f"Universe: {n} tickers (S&P 500 + Nasdaq 100 + Dow 30, deduplicated)", fg=DIM))
+        self._momentum_screener_worker(liquid)
+
     def _stop_momentum_screener(self):
         self._ms_stop_flag = True
         self._ms_progress_lbl.config(text="Stopping...")
@@ -17218,12 +17275,16 @@ class StockPredictorApp(tk.Tk):
         raw = self._ms_tickers_var.get().strip()
         if raw:
             universe = [t.strip().upper() for t in raw.replace(";", ",").split(",") if t.strip()]
+            threading.Thread(target=self._momentum_screener_worker,
+                             args=(universe,), daemon=True).start()
         else:
-            from scanner import SP500_FALLBACK, MOMENTUM_EXTRAS
-            universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
-
-        threading.Thread(target=self._momentum_screener_worker,
-                         args=(universe,), daemon=True).start()
+            # Use cached expanded universe, or build it now
+            if getattr(self, "_ms_cached_universe", None):
+                threading.Thread(target=self._momentum_screener_worker,
+                                 args=(self._ms_cached_universe,), daemon=True).start()
+            else:
+                self._ms_progress_lbl.config(text="Building universe (S&P 500 + Nasdaq 100 + Dow 30)...")
+                threading.Thread(target=self._ms_build_and_run_universe, daemon=True).start()
 
     def _momentum_screener_worker(self, universe: list):
         import concurrent.futures as _cf
