@@ -18,6 +18,7 @@ Usage:
 import argparse
 import json
 import logging
+from price_cache import bulk_cache_universe
 import os
 import sys
 import time
@@ -687,39 +688,12 @@ def scan_post_earnings_momentum(
     if universe is None:
         universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
 
-    # Batch-download all price history upfront (avoids per-ticker download in threads)
-    hist_map: dict = {}
-    CHUNK = 100
-    for ci in range(0, len(universe), CHUNK):
-        chunk = universe[ci:ci + CHUNK]
-        try:
-            raw = yf.download(chunk, period="3mo", group_by="ticker",
-                              auto_adjust=True, threads=True, progress=False)
-            if raw is None or raw.empty:
-                continue
-            for t in chunk:
-                try:
-                    if isinstance(raw.columns, pd.MultiIndex):
-                        lvl0 = set(raw.columns.get_level_values(0))
-                        lvl1 = set(raw.columns.get_level_values(1))
-                        if t in lvl0:
-                            df = raw[t].copy()
-                        elif t in lvl1:
-                            df = raw.xs(t, axis=1, level=1).copy()
-                        else:
-                            continue
-                    elif len(chunk) == 1:
-                        df = raw.copy()
-                    else:
-                        continue
-                    if isinstance(df.columns, pd.MultiIndex):
-                        df.columns = [c[0] for c in df.columns]
-                    if len(df) >= 22:
-                        hist_map[t] = df
-                except Exception:
-                    pass
-        except Exception:
-            pass
+    # Load price history from cache (populates prices.db on first run)
+    _raw_map = bulk_cache_universe(universe, period="90d")
+    hist_map: dict = {
+        t: df for t, df in _raw_map.items()
+        if df is not None and not df.empty and len(df) >= 22
+    }
 
     results: List[dict] = []
     lock = __import__("threading").Lock()
@@ -820,38 +794,18 @@ def scan_relative_strength(
     if spy_closes is None or len(spy_closes) < max(periods) + 1:
         return []
 
-    # Batch-download all tickers in chunks of 100
+    # Load price data from cache (populates prices.db on first run)
+    _raw_map = bulk_cache_universe(universe, period="90d")
     price_map: dict = {}
-    CHUNK = 100
-    for i in range(0, len(universe), CHUNK):
-        chunk = universe[i:i + CHUNK]
+    for t, df in _raw_map.items():
+        if df is None or df.empty:
+            continue
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = [c[0] for c in df.columns]
         try:
-            raw = yf.download(chunk, period="2mo", group_by="ticker",
-                              auto_adjust=True, threads=True, progress=False)
-            if raw is None or raw.empty:
-                continue
-            for t in chunk:
-                try:
-                    if isinstance(raw.columns, pd.MultiIndex):
-                        lvl0 = set(raw.columns.get_level_values(0))
-                        lvl1 = set(raw.columns.get_level_values(1))
-                        if t in lvl0:
-                            df = raw[t].copy()
-                        elif t in lvl1:
-                            df = raw.xs(t, axis=1, level=1).copy()
-                        else:
-                            continue
-                    elif len(chunk) == 1:
-                        df = raw.copy()
-                    else:
-                        continue
-                    if isinstance(df.columns, pd.MultiIndex):
-                        df.columns = [c[0] for c in df.columns]
-                    closes = df["Close"].squeeze().dropna()
-                    if len(closes) >= max(periods) + 1:
-                        price_map[t] = closes
-                except Exception:
-                    pass
+            closes = df["Close"].squeeze().dropna()
+            if len(closes) >= max(periods) + 1:
+                price_map[t] = closes
         except Exception:
             pass
 
@@ -896,39 +850,12 @@ def scan_gaps(
 
     cutoff = pd.Timestamp.now() - pd.Timedelta(days=7)
 
-    # Batch-download all tickers in chunks of 100
-    hist_map: dict = {}
-    CHUNK = 100
-    for i in range(0, len(universe), CHUNK):
-        chunk = universe[i:i + CHUNK]
-        try:
-            raw = yf.download(chunk, period="3mo", group_by="ticker",
-                              auto_adjust=True, threads=True, progress=False)
-            if raw is None or raw.empty:
-                continue
-            for t in chunk:
-                try:
-                    if isinstance(raw.columns, pd.MultiIndex):
-                        lvl0 = set(raw.columns.get_level_values(0))
-                        lvl1 = set(raw.columns.get_level_values(1))
-                        if t in lvl0:
-                            df = raw[t].copy()
-                        elif t in lvl1:
-                            df = raw.xs(t, axis=1, level=1).copy()
-                        else:
-                            continue
-                    elif len(chunk) == 1:
-                        df = raw.copy()
-                    else:
-                        continue
-                    if isinstance(df.columns, pd.MultiIndex):
-                        df.columns = [c[0] for c in df.columns]
-                    if len(df) >= 22:
-                        hist_map[t] = df
-                except Exception:
-                    pass
-        except Exception:
-            pass
+    # Load price history from cache (populates prices.db on first run)
+    _raw_map = bulk_cache_universe(universe, period="90d")
+    hist_map: dict = {
+        t: df for t, df in _raw_map.items()
+        if df is not None and not df.empty and len(df) >= 22
+    }
 
     results: List[dict] = []
     for ticker, hist_raw in hist_map.items():
