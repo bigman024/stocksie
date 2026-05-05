@@ -18050,7 +18050,8 @@ class StockPredictorApp(tk.Tk):
             try:
                 res = []
                 fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
-                    scan_post_earnings_momentum, universe, workers=20)
+                    scan_post_earnings_momentum, universe,
+                    days_back=15, min_vol_ratio=1.5, workers=20)
                 res = fut.result(timeout=120)
                 elapsed = (dt.datetime.now() - t0).seconds
                 self._ms_pe_results = res
@@ -18214,6 +18215,28 @@ class StockPredictorApp(tk.Tk):
             if _timed_out[0]:
                 self.after(0, lambda: self._ms_mom_status_lbl.config(
                     text="⚠ Scan timed out — showing partial results", fg=ORANGE_C))
+
+            # Fetch sector/name for the small set of passing tickers only
+            if passing:
+                import yfinance as _yf2
+                def _get_sector(t):
+                    try:
+                        info = _yf2.Ticker(t).info or {}
+                        return t, info.get("sector", "Unknown") or "Unknown", info.get("shortName", t) or t
+                    except Exception:
+                        return t, "Unknown", t
+                with _cf.ThreadPoolExecutor(max_workers=min(len(passing), 10)) as _sex:
+                    _sfuts = {_sex.submit(_get_sector, t): t for t, _ in passing}
+                    _smap = {}
+                    for _sf in _cf.as_completed(_sfuts, timeout=30):
+                        try:
+                            _t, _sec, _nm = _sf.result(timeout=5)
+                            _smap[_t] = (_sec, _nm)
+                        except Exception:
+                            pass
+                passing = [(t, {**sigs, "sector": _smap.get(t, ("Unknown", t))[0],
+                                "name": _smap.get(t, ("Unknown", t))[1]})
+                           for t, sigs in passing]
 
             mom_results = []
             for rank, (ticker, sigs) in enumerate(passing, 1):

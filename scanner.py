@@ -810,22 +810,22 @@ def scan_relative_strength(
 
     def _check(ticker: str):
         try:
-            t = yf.Ticker(ticker)
-            info = t.info or {}
-            sector = info.get("sector") or "Unknown"
-            etf = SECTOR_ETF_MAP.get(sector, _DEFAULT_ETF)
-            etf_closes = etf_returns.get(etf) or etf_returns.get(_DEFAULT_ETF)
+            # Use SPY as benchmark — avoids slow per-ticker .info call
+            etf_closes = etf_returns.get("SPY") or etf_returns.get(_DEFAULT_ETF)
             if etf_closes is None or len(etf_closes) < max(periods):
                 return
 
-            hist = t.history(period="2mo", interval="1d", auto_adjust=True)
+            hist = yf.download(ticker, period="2mo", interval="1d",
+                               progress=False, auto_adjust=True)
             if hist is None or len(hist) < max(periods) + 1:
                 return
-            closes = hist["Close"].dropna()
+            if isinstance(hist.columns, pd.MultiIndex):
+                hist.columns = [c[0] for c in hist.columns]
+            closes = hist["Close"].squeeze().dropna()
             if len(closes) < max(periods) + 1:
                 return
 
-            row: dict = {"ticker": ticker, "sector": sector}
+            row: dict = {"ticker": ticker, "sector": "Market"}
             scores = []
             for p in periods:
                 if len(closes) < p + 1 or len(etf_closes) < p + 1:
