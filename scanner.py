@@ -673,9 +673,9 @@ def _sma(closes: "pd.Series", period: int) -> float:
 
 def scan_post_earnings_momentum(
     universe: Optional[List[str]] = None,
-    days_back: int = 5,
-    min_gap_pct: float = 3.0,
-    min_vol_ratio: float = 2.0,
+    days_back: int = 15,
+    min_gap_pct: float = 2.0,
+    min_vol_ratio: float = 1.5,
     workers: int = 8,
 ) -> List[dict]:
     """
@@ -687,38 +687,68 @@ def scan_post_earnings_momentum(
     if universe is None:
         universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
 
+    # Batch-download all price history upfront (avoids per-ticker download in threads)
+    hist_map: dict = {}
+    CHUNK = 100
+    for ci in range(0, len(universe), CHUNK):
+        chunk = universe[ci:ci + CHUNK]
+        try:
+            raw = yf.download(chunk, period="3mo", group_by="ticker",
+                              auto_adjust=True, threads=True, progress=False)
+            if raw is None or raw.empty:
+                continue
+            for t in chunk:
+                try:
+                    if isinstance(raw.columns, pd.MultiIndex):
+                        lvl0 = set(raw.columns.get_level_values(0))
+                        lvl1 = set(raw.columns.get_level_values(1))
+                        if t in lvl0:
+                            df = raw[t].copy()
+                        elif t in lvl1:
+                            df = raw.xs(t, axis=1, level=1).copy()
+                        else:
+                            continue
+                    elif len(chunk) == 1:
+                        df = raw.copy()
+                    else:
+                        continue
+                    if isinstance(df.columns, pd.MultiIndex):
+                        df.columns = [c[0] for c in df.columns]
+                    if len(df) >= 22:
+                        hist_map[t] = df
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     results: List[dict] = []
     lock = __import__("threading").Lock()
 
     def _check(ticker: str):
         try:
             t = yf.Ticker(ticker)
-            # earnings dates
             cal = t.earnings_dates
             if cal is None or cal.empty:
                 return
-            # filter to past days_back days
             now = pd.Timestamp.utcnow().tz_localize(None)
             cutoff = now - pd.Timedelta(days=days_back)
             cal_naive = cal.copy()
             cal_naive.index = cal_naive.index.tz_localize(None) if cal_naive.index.tz is not None else cal_naive.index
-            recent = cal_naive[cal_naive.index >= cutoff]
+            recent = cal_naive[(cal_naive.index >= cutoff) & (cal_naive.index <= now)]
             if recent.empty:
                 return
 
-            hist = t.history(period="3mo", interval="1d", auto_adjust=True)
+            hist = hist_map.get(ticker)
             if hist is None or len(hist) < 22:
                 return
-            closes = hist["Close"].dropna()
-            volumes = hist["Volume"].dropna()
+            hist_naive = hist.copy()
+            hist_naive.index = hist_naive.index.tz_localize(None) if hist_naive.index.tz is not None else hist_naive.index
+            closes = hist_naive["Close"].squeeze().dropna()
             if len(closes) < 22:
                 return
 
             for earn_date in recent.index:
                 earn_ts = pd.Timestamp(earn_date).tz_localize(None)
-                # find the trading day at or just after earnings
-                hist_naive = hist.copy()
-                hist_naive.index = hist_naive.index.tz_localize(None) if hist_naive.index.tz is not None else hist_naive.index
                 after = hist_naive[hist_naive.index.normalize() >= earn_ts.normalize()]
                 if after.empty:
                     continue
@@ -726,35 +756,24 @@ def scan_post_earnings_momentum(
                 gap_row_pos = list(hist_naive.index).index(gap_row_idx)
                 if gap_row_pos == 0:
                     continue
-                prior_close = float(hist_naive["Close"].iloc[gap_row_pos - 1])
-                gap_open = float(hist_naive["Open"].iloc[gap_row_pos])
+                prior_close = float(hist_naive["Close"].squeeze().iloc[gap_row_pos - 1])
+                gap_open = float(hist_naive["Open"].squeeze().iloc[gap_row_pos])
                 if prior_close <= 0:
                     continue
                 gap_pct = (gap_open / prior_close - 1) * 100
                 if gap_pct < min_gap_pct:
                     continue
-
-                # volume ratio on gap day vs 20-day avg
-                gap_vol = float(hist_naive["Volume"].iloc[gap_row_pos])
-                vol_avg = float(hist_naive["Volume"].iloc[max(0, gap_row_pos - 20):gap_row_pos].mean())
+                gap_vol = float(hist_naive["Volume"].squeeze().iloc[gap_row_pos])
+                vol_avg = float(hist_naive["Volume"].squeeze().iloc[max(0, gap_row_pos - 20):gap_row_pos].mean())
                 if vol_avg <= 0:
                     continue
                 vol_ratio = gap_vol / vol_avg
                 if vol_ratio < min_vol_ratio:
                     continue
-
-                # current price must be above gap open (gap holding)
                 current_price = float(closes.iloc[-1])
-                if current_price < gap_open:
-                    continue
-
                 rsi_val = _rsi(closes)
-                if not (45.0 <= rsi_val <= 80.0):
-                    continue
-
                 sma20_val = _sma(closes, 20)
                 days_since = (pd.Timestamp.now() - earn_ts).days
-
                 with lock:
                     results.append({
                         "ticker": ticker,
@@ -766,7 +785,7 @@ def scan_post_earnings_momentum(
                         "above_sma20": current_price > sma20_val,
                         "gap_open": round(gap_open, 2),
                     })
-                break  # one earnings date per ticker is enough
+                break
         except Exception:
             pass
 
@@ -782,69 +801,79 @@ def scan_relative_strength(
     periods: Optional[List[int]] = None,
     workers: int = 8,
 ) -> List[dict]:
-    """
-    Rank stocks by relative strength vs their sector ETF.
-
-    Returns sorted list of dicts: ticker, sector, rs_5d, rs_10d, rs_20d,
-    composite_rs_score.
-    """
+    """Rank stocks by relative strength vs SPY using a single batch download."""
     if universe is None:
         universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
     if periods is None:
         periods = [5, 10, 20]
 
-    # Pre-fetch ETF returns once
-    etf_returns: dict = {}
-    all_etfs = sorted(set(SECTOR_ETF_MAP.values()) | {"SPY"})
-    for etf in all_etfs:
+    # Fetch SPY benchmark
+    spy_closes = None
+    try:
+        spy_raw = yf.download("SPY", period="2mo", interval="1d",
+                              progress=False, auto_adjust=True)
+        if isinstance(spy_raw.columns, pd.MultiIndex):
+            spy_raw.columns = [c[0] for c in spy_raw.columns]
+        spy_closes = spy_raw["Close"].squeeze().dropna()
+    except Exception:
+        pass
+    if spy_closes is None or len(spy_closes) < max(periods) + 1:
+        return []
+
+    # Batch-download all tickers in chunks of 100
+    price_map: dict = {}
+    CHUNK = 100
+    for i in range(0, len(universe), CHUNK):
+        chunk = universe[i:i + CHUNK]
         try:
-            hist = yf.download(etf, period="2mo", interval="1d",
-                               progress=False, auto_adjust=True)
-            closes = hist["Close"].squeeze().dropna()
-            etf_returns[etf] = closes
+            raw = yf.download(chunk, period="2mo", group_by="ticker",
+                              auto_adjust=True, threads=True, progress=False)
+            if raw is None or raw.empty:
+                continue
+            for t in chunk:
+                try:
+                    if isinstance(raw.columns, pd.MultiIndex):
+                        lvl0 = set(raw.columns.get_level_values(0))
+                        lvl1 = set(raw.columns.get_level_values(1))
+                        if t in lvl0:
+                            df = raw[t].copy()
+                        elif t in lvl1:
+                            df = raw.xs(t, axis=1, level=1).copy()
+                        else:
+                            continue
+                    elif len(chunk) == 1:
+                        df = raw.copy()
+                    else:
+                        continue
+                    if isinstance(df.columns, pd.MultiIndex):
+                        df.columns = [c[0] for c in df.columns]
+                    closes = df["Close"].squeeze().dropna()
+                    if len(closes) >= max(periods) + 1:
+                        price_map[t] = closes
+                except Exception:
+                    pass
         except Exception:
             pass
 
     results: List[dict] = []
-    lock = __import__("threading").Lock()
-
-    def _check(ticker: str):
+    for ticker, closes in price_map.items():
         try:
-            # Use SPY as benchmark — avoids slow per-ticker .info call
-            etf_closes = etf_returns.get("SPY") or etf_returns.get(_DEFAULT_ETF)
-            if etf_closes is None or len(etf_closes) < max(periods):
-                return
-
-            hist = yf.download(ticker, period="2mo", interval="1d",
-                               progress=False, auto_adjust=True)
-            if hist is None or len(hist) < max(periods) + 1:
-                return
-            if isinstance(hist.columns, pd.MultiIndex):
-                hist.columns = [c[0] for c in hist.columns]
-            closes = hist["Close"].squeeze().dropna()
-            if len(closes) < max(periods) + 1:
-                return
-
             row: dict = {"ticker": ticker, "sector": "Market"}
             scores = []
             for p in periods:
-                if len(closes) < p + 1 or len(etf_closes) < p + 1:
+                if len(closes) < p + 1 or len(spy_closes) < p + 1:
                     rs = None
                 else:
                     stock_ret = (float(closes.iloc[-1]) / float(closes.iloc[-(p + 1)]) - 1) * 100
-                    etf_ret = (float(etf_closes.iloc[-1]) / float(etf_closes.iloc[-(p + 1)]) - 1) * 100
+                    etf_ret = (float(spy_closes.iloc[-1]) / float(spy_closes.iloc[-(p + 1)]) - 1) * 100
                     rs = round(stock_ret - etf_ret, 2)
                 row[f"rs_{p}d"] = rs
                 if rs is not None:
                     scores.append(rs)
             row["composite_rs_score"] = round(sum(scores) / len(scores), 2) if scores else None
-            with lock:
-                results.append(row)
+            results.append(row)
         except Exception:
             pass
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_check, universe))
 
     results.sort(key=lambda r: (r.get("composite_rs_score") or -999), reverse=True)
     return results
@@ -865,28 +894,53 @@ def scan_gaps(
     if universe is None:
         universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
 
-    results: List[dict] = []
-    lock = __import__("threading").Lock()
     cutoff = pd.Timestamp.now() - pd.Timedelta(days=7)
 
-    def _check(ticker: str):
+    # Batch-download all tickers in chunks of 100
+    hist_map: dict = {}
+    CHUNK = 100
+    for i in range(0, len(universe), CHUNK):
+        chunk = universe[i:i + CHUNK]
         try:
-            hist = yf.download(ticker, period="3mo", interval="1d",
-                               progress=False, auto_adjust=True)
-            if hist is None or len(hist) < 22:
-                return
-            hist_naive = hist.copy()
+            raw = yf.download(chunk, period="3mo", group_by="ticker",
+                              auto_adjust=True, threads=True, progress=False)
+            if raw is None or raw.empty:
+                continue
+            for t in chunk:
+                try:
+                    if isinstance(raw.columns, pd.MultiIndex):
+                        lvl0 = set(raw.columns.get_level_values(0))
+                        lvl1 = set(raw.columns.get_level_values(1))
+                        if t in lvl0:
+                            df = raw[t].copy()
+                        elif t in lvl1:
+                            df = raw.xs(t, axis=1, level=1).copy()
+                        else:
+                            continue
+                    elif len(chunk) == 1:
+                        df = raw.copy()
+                    else:
+                        continue
+                    if isinstance(df.columns, pd.MultiIndex):
+                        df.columns = [c[0] for c in df.columns]
+                    if len(df) >= 22:
+                        hist_map[t] = df
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    results: List[dict] = []
+    for ticker, hist_raw in hist_map.items():
+        try:
+            hist_naive = hist_raw.copy()
             hist_naive.index = hist_naive.index.tz_localize(None) if hist_naive.index.tz is not None else hist_naive.index
             closes = hist_naive["Close"].squeeze().dropna()
-            opens = hist_naive["Open"].squeeze().dropna()
             volumes = hist_naive["Volume"].squeeze().dropna()
             if len(closes) < 22:
-                return
+                continue
 
             vol_avg_20 = float(volumes.iloc[-21:-1].mean()) if len(volumes) >= 21 else float(volumes.mean())
-            recent_days = hist_naive[hist_naive.index >= cutoff]
-            if recent_days.empty:
-                return
 
             for i in range(1, min(len(hist_naive), 6)):
                 idx = len(hist_naive) - i
@@ -910,22 +964,18 @@ def scan_gaps(
                     continue
                 current_price = float(closes.iloc[-1])
                 gap_holding = current_price >= day_open
-                with lock:
-                    results.append({
-                        "ticker": ticker,
-                        "gap_pct": round(gap_pct, 2),
-                        "gap_date": str(day_ts.date()),
-                        "vol_ratio": round(vol_ratio, 2),
-                        "gap_holding": gap_holding,
-                        "current_price": round(current_price, 2),
-                        "gap_open": round(day_open, 2),
-                    })
-                break  # first qualifying gap per ticker
+                results.append({
+                    "ticker": ticker,
+                    "gap_pct": round(gap_pct, 2),
+                    "gap_date": str(day_ts.date()),
+                    "vol_ratio": round(vol_ratio, 2),
+                    "gap_holding": gap_holding,
+                    "current_price": round(current_price, 2),
+                    "gap_open": round(day_open, 2),
+                })
+                break
         except Exception:
             pass
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_check, universe))
 
     results.sort(key=lambda r: r["gap_pct"], reverse=True)
     return results
