@@ -11143,10 +11143,10 @@ class StockPredictorApp(tk.Tk):
         # API key row
         key_row = tk.Frame(f, bg=BG, pady=4)
         key_row.pack(fill="x", padx=16)
-        tk.Label(key_row, text="OpenRouter API Key:", font=("Segoe UI", 9),
+        tk.Label(key_row, text="Anthropic API Key:", font=("Segoe UI", 9),
                  bg=BG, fg=DIM).pack(side="left")
         self._chat_apikey_var = tk.StringVar(
-            value=__import__("os").environ.get("OPENROUTER_API_KEY", ""))
+            value=__import__("os").environ.get("ANTHROPIC_API_KEY", ""))
         tk.Entry(key_row, textvariable=self._chat_apikey_var, show="*",
                  bg=BG_CARD, fg="#cdd6f4", font=("Segoe UI", 9),
                  relief="flat", bd=4, width=42).pack(side="left", padx=(6, 0), ipady=3)
@@ -11295,7 +11295,7 @@ class StockPredictorApp(tk.Tk):
                     import time as _time
                     from llm_clients import create_llm_client
                     _t0 = _time.time()
-                    client = create_llm_client("openrouter_free", max_tokens=1500,
+                    client = create_llm_client("anthropic", max_tokens=1500,
                                                api_key=_api_key or None)
                     system_prompt = (
                         "You are an expert stock market analyst and financial advisor. "
@@ -12458,9 +12458,9 @@ class StockPredictorApp(tk.Tk):
                  fg=FG, insertbackground=FG, relief="flat", width=10).pack(side="left", padx=(4, 16))
 
         tk.Label(row1, text="Provider:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
-        self._ai_provider_var = tk.StringVar(value="local (no API)")
+        self._ai_provider_var = tk.StringVar(value="anthropic")
         ttk.Combobox(row1, textvariable=self._ai_provider_var,
-                     values=["local (no API)", "openai", "anthropic", "google", "openrouter (free)", "openrouter (paid)"],
+                     values=["anthropic", "openai", "google", "local (no API)"],
                      state="readonly", width=18).pack(side="left", padx=(4, 16))
 
         tk.Label(row1, text="Depth:", font=FONT, bg=BG_CARD, fg=FG).pack(side="left")
@@ -12581,8 +12581,7 @@ class StockPredictorApp(tk.Tk):
         resolved_key = ""
         if not _is_local:
             # Resolve API key: inline field takes priority, then env var
-            _env_vars = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GOOGLE_API_KEY",
-                         "openrouter (free)": "OPENROUTER_API_KEY", "openrouter (paid)": "OPENROUTER_API_KEY"}
+            _env_vars = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "google": "GOOGLE_API_KEY"}
             _env_var = _env_vars.get(provider, "OPENROUTER_API_KEY")
             inline_key = self._ai_apikey_var.get().strip()
             resolved_key = inline_key or os.environ.get(_env_var, "")

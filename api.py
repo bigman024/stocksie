@@ -1176,7 +1176,7 @@ def _run_chat(message: str, history: list, api_key: str) -> dict:
     start_t = time.time()
 
     try:
-        client = create_llm_client("openrouter_free", max_tokens=300, api_key=api_key or None)
+        client = create_llm_client("anthropic", max_tokens=300, api_key=api_key or None)
     except Exception as exc:
         return {"response": f"[LLM client error: {exc}]", "stocks_used": 0, "elapsed_seconds": 0}
 
