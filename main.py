@@ -17164,8 +17164,14 @@ class StockPredictorApp(tk.Tk):
         self._ms_shortlist_outer, sl_card = _make_card(
             f, title="This Week's Trades  (2+ screener hits  +  Claude verdict)",
             border_color=GREEN_C, padx=12, pady=10, margin_x=12, margin_y=(4, 4))
-        tk.Label(sl_card, font=FONT_SM, bg=BG_CARD, fg=DIM,
-                 text="Stocks appearing in 2+ screeners below. Claude adds catalyst, entry, stop, target.").pack(anchor="w")
+        sl_hdr = tk.Frame(sl_card, bg=BG_CARD)
+        sl_hdr.pack(fill="x")
+        tk.Label(sl_hdr, font=FONT_SM, bg=BG_CARD, fg=DIM,
+                 text="Stocks appearing in 2+ screeners below. Claude adds catalyst, entry, stop, target.").pack(side="left")
+        tk.Button(sl_hdr, text="⛶ Full Screen", font=FONT_XS, bg=BG_SECTION, fg=ACCENT,
+                  relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=lambda: self._ms_open_fullscreen(
+                      self._ms_sl_tree, "This Week's Trades — Full Screen")).pack(side="right")
         sl_cols = ("ticker", "verdict", "catalyst", "entry", "stop", "target", "screeners")
         self._ms_sl_tree = ttk.Treeview(sl_card, columns=sl_cols,
                                         show="headings", height=6, selectmode="browse")
@@ -17197,8 +17203,14 @@ class StockPredictorApp(tk.Tk):
         _, pe_card = _make_card(f, title="Post-Earnings Momentum  (gapped up 3%+ on earnings, holding)",
                                 border_color=BLUE_C, padx=12, pady=8,
                                 margin_x=12, margin_y=(4, 4))
-        tk.Label(pe_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
-                 text="Earnings in past 5 days  |  Gap 3%+  |  Volume 2x+  |  Price still above gap open  |  RSI 45-80").pack(anchor="w")
+        pe_hdr = tk.Frame(pe_card, bg=BG_CARD)
+        pe_hdr.pack(fill="x")
+        tk.Label(pe_hdr, font=FONT_XS, bg=BG_CARD, fg=DIM,
+                 text="Earnings in past 5 days  |  Gap 3%+  |  Volume 2x+  |  Price still above gap open  |  RSI 45-80").pack(side="left")
+        tk.Button(pe_hdr, text="⛶ Full Screen", font=FONT_XS, bg=BG_SECTION, fg=ACCENT,
+                  relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=lambda: self._ms_open_fullscreen(
+                      self._ms_pe_tree, "Post-Earnings Momentum — Full Screen")).pack(side="right")
         pe_cols = ("ticker", "gap_pct", "vol_ratio", "rsi", "days_since", "price", "sma20")
         pe_f = tk.Frame(pe_card, bg=BG_CARD)
         pe_f.pack(fill="both", expand=True, pady=(4, 0))
@@ -17226,8 +17238,14 @@ class StockPredictorApp(tk.Tk):
         _, rs_card = _make_card(f, title="Relative Strength vs Sector ETF",
                                 border_color=ACCENT, padx=12, pady=8,
                                 margin_x=12, margin_y=(4, 4))
-        tk.Label(rs_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
-                 text="RS = stock return minus sector ETF return for each period. Sorted by composite score descending.").pack(anchor="w")
+        rs_hdr = tk.Frame(rs_card, bg=BG_CARD)
+        rs_hdr.pack(fill="x")
+        tk.Label(rs_hdr, font=FONT_XS, bg=BG_CARD, fg=DIM,
+                 text="RS = stock return minus sector ETF return for each period. Sorted by composite score descending.").pack(side="left")
+        tk.Button(rs_hdr, text="⛶ Full Screen", font=FONT_XS, bg=BG_SECTION, fg=ACCENT,
+                  relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=lambda: self._ms_open_fullscreen(
+                      self._ms_rs_tree, "Relative Strength — Full Screen")).pack(side="right")
         rs_cols = ("ticker", "sector", "rs_5d", "rs_10d", "rs_20d", "score")
         rs_f = tk.Frame(rs_card, bg=BG_CARD)
         rs_f.pack(fill="both", expand=True, pady=(4, 0))
@@ -17256,8 +17274,14 @@ class StockPredictorApp(tk.Tk):
         _, gap_card = _make_card(f, title="Gap Scanner  (gapped up this week, still holding)",
                                  border_color=ORANGE_C, padx=12, pady=8,
                                  margin_x=12, margin_y=(4, 4))
-        tk.Label(gap_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
-                 text="Gap 3%+  |  Volume 1.5x+ 20-day avg  |  Current price >= gap open").pack(anchor="w")
+        gap_hdr = tk.Frame(gap_card, bg=BG_CARD)
+        gap_hdr.pack(fill="x")
+        tk.Label(gap_hdr, font=FONT_XS, bg=BG_CARD, fg=DIM,
+                 text="Gap 3%+  |  Volume 1.5x+ 20-day avg  |  Current price >= gap open").pack(side="left")
+        tk.Button(gap_hdr, text="⛶ Full Screen", font=FONT_XS, bg=BG_SECTION, fg=ACCENT,
+                  relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=lambda: self._ms_open_fullscreen(
+                      self._ms_gap_tree, "Gap Scanner — Full Screen")).pack(side="right")
         gap_cols = ("ticker", "gap_pct", "gap_date", "vol_ratio", "holding", "price")
         gap_f = tk.Frame(gap_card, bg=BG_CARD)
         gap_f.pack(fill="both", expand=True, pady=(4, 0))
@@ -17343,6 +17367,10 @@ class StockPredictorApp(tk.Tk):
                                 state="readonly", width=20)
         _sort_cb.pack(side="left")
         _sort_cb.bind("<<ComboboxSelected>>", lambda e: self._ms_apply_filters())
+        tk.Button(sort_row, text="⛶ Full Screen", font=FONT_XS, bg=BG_SECTION, fg=ACCENT,
+                  relief="flat", padx=8, pady=1, cursor="hand2",
+                  command=lambda: self._ms_open_fullscreen(
+                      self._ms_tree, "Momentum Filter — Full Screen")).pack(side="right")
 
         ms_cols = ("rank", "ticker", "verdict", "score", "chg10d", "rsi", "vol_ratio", "catalyst")
         _ms_style = ttk.Style()
@@ -18377,6 +18405,73 @@ class StockPredictorApp(tk.Tk):
                 "Yes" if r.get("gap_holding") else "No",
                 f"${r['current_price']:.2f}",
             ))
+
+    def _ms_open_fullscreen(self, tree: "ttk.Treeview", title: str) -> None:
+        """Open a maximized Toplevel showing a snapshot of the given Treeview."""
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.configure(bg=BG)
+        try:
+            win.state("zoomed")
+        except tk.TclError:
+            try:
+                win.attributes("-zoomed", True)
+            except tk.TclError:
+                win.geometry("1400x860")
+
+        bar = tk.Frame(win, bg=BG_CARD_ALT, highlightthickness=1,
+                       highlightbackground=BG_CARD_BORDER)
+        bar.pack(fill="x")
+        tk.Label(bar, text=title, font=FONT_SM, bg=BG_CARD_ALT, fg=ACCENT).pack(
+            side="left", padx=12, pady=8)
+        tk.Button(bar, text="Close  (Esc)", font=FONT_SM, bg=BG_SECTION, fg=ACCENT,
+                  relief="flat", padx=14, pady=4, cursor="hand2",
+                  command=win.destroy).pack(side="right", padx=10, pady=6)
+        win.bind("<Escape>", lambda _: win.destroy())
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=10, pady=10)
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+
+        cols = tree["columns"]
+        vsb = ttk.Scrollbar(body, orient="vertical")
+        hsb = ttk.Scrollbar(body, orient="horizontal")
+        pop = ttk.Treeview(body, columns=cols, show="headings",
+                           selectmode="browse", yscrollcommand=vsb.set,
+                           xscrollcommand=hsb.set)
+        vsb.config(command=pop.yview)
+        hsb.config(command=pop.xview)
+        pop.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+
+        for col in cols:
+            try:
+                heading = tree.heading(col)["text"]
+                width   = tree.column(col)["width"]
+                anchor  = tree.column(col)["anchor"]
+            except tk.TclError:
+                heading, width, anchor = col, 100, "center"
+            pop.heading(col, text=heading)
+            pop.column(col, width=width, anchor=anchor)
+
+        for iid in tree.get_children():
+            vals = tree.item(iid, "values")
+            tags = tree.item(iid, "tags")
+            pop.insert("", "end", values=vals, tags=tags)
+
+        for tag in ("buy", "wait", "pass_", "strong", "weak",
+                    "holding", "not_holding", "yes"):
+            try:
+                cfg = tree.tag_configure(tag)
+                if cfg:
+                    pop.tag_configure(tag, **{k: v for k, v in cfg.items() if v})
+            except tk.TclError:
+                pass
+
+        pop.bind("<Double-1>", self._ms_on_double_click_generic)
 
     def _ms_build_shortlist_async(self, pe, rs, gap, mom):
         def _worker():
