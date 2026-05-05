@@ -7825,10 +7825,19 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
         f"KEY RISK: one sentence\n"
     )
 
-    raw = _llm_call(prompt, max_tokens=512)
     verdict, score, catalyst, rationale, risk = "PASS", 5, "none identified", "", "n/a"
-    if not raw:
-        return verdict, score, "No LLM provider configured", "Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY in .env", risk
+    try:
+        import anthropic
+        client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+        msg = client.messages.create(
+            model="claude-opus-4-5",
+            max_tokens=512,
+            tools=[{"type": "web_search_20250305", "name": "web_search"}],
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = "".join(b.text for b in msg.content if hasattr(b, "text"))
+    except Exception as exc:
+        return verdict, score, f"API error: {exc}", "", risk
 
     for line in raw.splitlines():
         l = line.strip()
@@ -7867,11 +7876,20 @@ def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float
         f"TARGET: suggested target price\n"
     )
 
-    raw = _llm_call(prompt, max_tokens=400)
     verdict, catalyst = "PASS", "none identified"
     out_entry, out_stop, out_target = entry, stop, target
-    if not raw:
-        return verdict, "No LLM provider configured", out_entry, out_stop, out_target
+    try:
+        import anthropic
+        client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+        msg = client.messages.create(
+            model="claude-opus-4-5",
+            max_tokens=400,
+            tools=[{"type": "web_search_20250305", "name": "web_search"}],
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = "".join(b.text for b in msg.content if hasattr(b, "text"))
+    except Exception as exc:
+        return verdict, f"API error: {exc}", out_entry, out_stop, out_target
 
     for line in raw.splitlines():
         l = line.strip()
@@ -18016,7 +18034,7 @@ class StockPredictorApp(tk.Tk):
                 res = []
                 fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
                     scan_post_earnings_momentum, universe, workers=20)
-                res = fut.result(timeout=60)
+                res = fut.result(timeout=120)
                 elapsed = (dt.datetime.now() - t0).seconds
                 self._ms_pe_results = res
                 self.after(0, lambda r=res, e=elapsed: (
@@ -18026,7 +18044,7 @@ class StockPredictorApp(tk.Tk):
                 ))
             except _cf.TimeoutError:
                 self.after(0, lambda: self._ms_pe_status_lbl.config(
-                    text="⚠ Timed out after 60s — click Run to retry", fg=RED_C))
+                    text="⚠ Timed out after 120s — click Run to retry", fg=RED_C))
                 res = []
             except Exception as exc:
                 self.after(0, lambda e=exc: self._ms_pe_status_lbl.config(
