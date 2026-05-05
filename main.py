@@ -3877,10 +3877,23 @@ def screen_single_stock(ticker: str, progress_callback=None) -> Optional[Screene
         # Insider score
         scores = _score_insider_activity(insider_df, price_df)
 
-        # ML prediction — same pipeline as the Overview combined score
+        # ML prediction — fit ensemble + predict only (skip discarded train_and_evaluate).
+        # Cache (direction, confidence) per (ticker, latest-bar-date) and short-circuit
+        # the expensive build_feature_matrix call entirely on cache hit.
         try:
-            feature_df = build_feature_matrix(price_df, insider_df, target_horizon=5)
-            _, _, direction, confidence = MLPipeline().train_and_predict(feature_df, fast=True)
+            _last_bar = price_df.index[-1].strftime("%Y-%m-%d")
+            _ml_key = f"{_screener_key}:{_last_bar}"
+            _ml_cached = _cache_mod.get("ml_pred", _ml_key)
+            if _ml_cached is not None:
+                direction, confidence = _ml_cached
+            else:
+                feature_df = build_feature_matrix(price_df, insider_df, target_horizon=5)
+                _META = MLPipeline._META_COLS
+                _feat_cols = [c for c in feature_df.columns if c not in _META]
+                _model = build_ensemble(fast=True)
+                _model.fit(feature_df[_feat_cols], feature_df["Target"])
+                direction, confidence = predict_next(_model, feature_df[_feat_cols])
+                _cache_mod.set("ml_pred", _ml_key, (int(direction), float(confidence)), 12 * 3600)
             ml_pct = round(confidence * 100 if direction == 1 else (1.0 - confidence) * 100, 1)
         except Exception:
             ml_pct = 50.0
