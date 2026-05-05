@@ -18331,27 +18331,14 @@ class StockPredictorApp(tk.Tk):
                 self.after(0, lambda: self._ms_mom_status_lbl.config(
                     text="⚠ Scan timed out — showing partial results", fg=ORANGE_C))
 
-            # Fetch sector/name for the small set of passing tickers only
+            # Fetch sector/name for the small set of passing tickers only (cached, 7-day TTL)
             if passing:
-                import yfinance as _yf2
-                def _get_sector(t):
-                    try:
-                        info = _yf2.Ticker(t).info or {}
-                        return t, info.get("sector", "Unknown") or "Unknown", info.get("shortName", t) or t, info.get("industry", "") or ""
-                    except Exception:
-                        return t, "Unknown", t, ""
-                with _cf.ThreadPoolExecutor(max_workers=min(len(passing), 10)) as _sex:
-                    _sfuts = {_sex.submit(_get_sector, t): t for t, _ in passing}
-                    _smap = {}
-                    for _sf in _cf.as_completed(_sfuts, timeout=30):
-                        try:
-                            _t, _sec, _nm, _ind = _sf.result(timeout=5)
-                            _smap[_t] = (_sec, _nm, _ind)
-                        except Exception:
-                            pass
-                passing = [(t, {**sigs, "sector": _smap.get(t, ("Unknown", t, ""))[0],
-                                "name": _smap.get(t, ("Unknown", t, ""))[1],
-                                "industry": _smap.get(t, ("Unknown", t, ""))[2]})
+                from price_cache import get_sector_info
+                _sinfo = get_sector_info([t for t, _ in passing])
+                passing = [(t, {**sigs,
+                                "sector":   _sinfo.get(t, {}).get("sector", "Unknown"),
+                                "name":     _sinfo.get(t, {}).get("name", t),
+                                "industry": _sinfo.get(t, {}).get("industry", "")})
                            for t, sigs in passing]
 
             mom_results = []

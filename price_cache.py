@@ -80,6 +80,73 @@ _sqlite_init()
 
 _log_cache_reads = [0]
 
+# ── Sector / industry JSON cache (7-day TTL, avoids repeated yfinance .info calls) ──
+
+_SECTOR_CACHE_PATH = _CACHE_DIR / "sectors.json"
+_SECTOR_TTL_DAYS = 7
+
+
+def _sector_cache_load() -> dict:
+    try:
+        if _SECTOR_CACHE_PATH.exists():
+            return json.loads(_SECTOR_CACHE_PATH.read_text())
+    except Exception:
+        pass
+    return {}
+
+
+def _sector_cache_save(data: dict) -> None:
+    try:
+        _SECTOR_CACHE_PATH.write_text(json.dumps(data))
+    except Exception:
+        pass
+
+
+def get_sector_info(tickers: list) -> dict:
+    """Return {ticker: {"sector": ..., "industry": ..., "name": ...}} for each ticker.
+
+    Serves from a JSON file cache (7-day TTL) to avoid hammering Yahoo Finance.
+    Only fetches tickers that are missing or stale.
+    """
+    cache = _sector_cache_load()
+    today = dt.date.today().isoformat()
+    cutoff = (dt.date.today() - dt.timedelta(days=_SECTOR_TTL_DAYS)).isoformat()
+
+    result = {}
+    to_fetch = []
+    for t in tickers:
+        entry = cache.get(t)
+        if entry and entry.get("fetched_on", "") >= cutoff:
+            result[t] = entry
+        else:
+            to_fetch.append(t)
+
+    if to_fetch:
+        import concurrent.futures as _cf
+        import yfinance as _yf
+
+        def _fetch_one(ticker):
+            try:
+                info = _yf.Ticker(ticker).info or {}
+                return ticker, {
+                    "sector":   info.get("sector", "Unknown") or "Unknown",
+                    "industry": info.get("industry", "") or "",
+                    "name":     info.get("shortName", ticker) or ticker,
+                    "fetched_on": today,
+                }
+            except Exception:
+                return ticker, {"sector": "Unknown", "industry": "", "name": ticker, "fetched_on": today}
+
+        # 3 workers max to avoid Yahoo Finance rate limits
+        with _cf.ThreadPoolExecutor(max_workers=3) as ex:
+            for ticker, entry in ex.map(_fetch_one, to_fetch):
+                result[ticker] = entry
+                cache[ticker] = entry
+
+        _sector_cache_save(cache)
+
+    return result
+
 
 def _sqlite_is_fresh(ticker: str) -> bool:
     today = dt.date.today().isoformat()
