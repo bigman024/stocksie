@@ -17,6 +17,37 @@ import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
+# ── Parquet file cache ──────────────────────────────────────────────────────
+
+_PARQUET_DIR = Path.home() / ".stock_predictor_cache"
+_PARQUET_DIR.mkdir(exist_ok=True)
+
+def _parquet_path(ticker: str) -> Path:
+    safe = ticker.replace("/", "_").replace(".", "_")
+    return _PARQUET_DIR / f"{safe}.parquet"
+
+def _parquet_is_fresh(ticker: str) -> bool:
+    p = _parquet_path(ticker)
+    if not p.exists():
+        return False
+    age = dt.datetime.utcnow() - dt.datetime.utcfromtimestamp(p.stat().st_mtime)
+    return age.total_seconds() < get_cache_ttl_hours() * 3600
+
+def _parquet_read(ticker: str) -> Optional[pd.DataFrame]:
+    try:
+        df = pd.read_parquet(_parquet_path(ticker))
+        return df if not df.empty else None
+    except Exception:
+        return None
+
+def _parquet_write(ticker: str, df: pd.DataFrame) -> None:
+    if df is None or df.empty:
+        return
+    try:
+        df.to_parquet(_parquet_path(ticker))
+    except Exception as exc:
+        print(f"price_cache: parquet write failed for {ticker}: {exc}")
+
 # ── Config ─────────────────────────────────────────────────────────────────
 
 _CONFIG_PATH = Path(__file__).with_name("config.json")
@@ -267,7 +298,7 @@ def get_cached_price_data(ticker: str, period: str = "60d") -> pd.DataFrame:
     """
     Return price DataFrame for ticker. Reads from cache if fresh, else
     fetches from yfinance, stores to cache, and returns.
-    Falls back to direct yfinance fetch if DB unavailable.
+    Falls back to parquet file cache, then direct yfinance fetch if DB unavailable.
     """
     if not is_cache_enabled():
         return _fetch_yf(ticker, period)
@@ -278,9 +309,18 @@ def get_cached_price_data(ticker: str, period: str = "60d") -> pd.DataFrame:
         if df is not None and len(df) >= 10:
             return df
 
+    # Parquet fallback when no DB
+    if not pool and _parquet_is_fresh(ticker):
+        df = _parquet_read(ticker)
+        if df is not None and len(df) >= 5:
+            return df
+
     df = _fetch_yf(ticker, period)
-    if pool and df is not None and not df.empty:
-        update_price_cache(ticker, df)
+    if df is not None and not df.empty:
+        if pool:
+            update_price_cache(ticker, df)
+        else:
+            _parquet_write(ticker, df)
     return df
 
 
@@ -307,7 +347,7 @@ def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
 
     pool = _get_pool()
     if not pool:
-        return _bulk_yf_download(tickers, period)
+        return _bulk_parquet_cache(tickers, period)
 
     # Reset cache-read log counter for this scan
     _log_cache_reads[0] = 0
@@ -356,6 +396,35 @@ def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
         result[t] = df if (df is not None and not df.empty) else stale_data.get(t, pd.DataFrame())
 
     result.update(stale_data)
+    return result
+
+
+def _bulk_parquet_cache(tickers: list, period: str) -> dict:
+    """Parquet-backed bulk cache. Fresh tickers load from disk; stale ones batch-download."""
+    _log_cache_reads[0] = 0
+    fresh = [t for t in tickers if _parquet_is_fresh(t)]
+    stale = [t for t in tickers if not _parquet_is_fresh(t)]
+    print(f"Cache: {len(fresh)} fresh (parquet), {len(stale)} downloading from Yahoo Finance...")
+
+    result: dict = {}
+    for t in fresh:
+        df = _parquet_read(t)
+        if df is not None and not df.empty:
+            result[t] = df
+            if _log_cache_reads[0] < 3:
+                print(f"price_cache: loaded {t} from parquet: {len(df)} rows")
+                _log_cache_reads[0] += 1
+
+    if stale:
+        stale_data = _bulk_yf_download(stale, period)
+        cached_count = 0
+        for t, df in stale_data.items():
+            if df is not None and not df.empty:
+                _parquet_write(t, df)
+                cached_count += 1
+        if cached_count:
+            print(f"price_cache: parquet wrote {cached_count} tickers to {_PARQUET_DIR}")
+        result.update(stale_data)
     return result
 
 
