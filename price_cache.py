@@ -65,19 +65,24 @@ _ensure_config_defaults()
 
 _db_pool = None
 
+_log_cache_reads = [0]  # counter for limiting "Loaded from cache" prints
+
 def _get_pool():
     global _db_pool
     if _db_pool is not None:
         return _db_pool
     db_url = os.environ.get("DATABASE_URL")
     if not db_url:
+        print("price_cache: DATABASE_URL not set — running without DB cache")
         return None
     try:
         import psycopg2.pool
         _db_pool = psycopg2.pool.ThreadedConnectionPool(1, 5, db_url)
+        print("price_cache: DB connected")
         logger.info("price_cache: DB pool created")
         _init_schema()
     except Exception as exc:
+        print(f"price_cache: DB connection failed: {exc}")
         logger.warning("price_cache: DB pool creation failed: %s", exc)
     return _db_pool
 
@@ -174,6 +179,9 @@ def _read_cached(ticker: str, period: str, pool) -> Optional[pd.DataFrame]:
         df = pd.DataFrame(rows, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
         df["Date"] = pd.to_datetime(df["Date"])
         df.set_index("Date", inplace=True)
+        if _log_cache_reads[0] < 3:
+            print(f"price_cache: loaded {ticker} from cache: {len(df)} rows")
+            _log_cache_reads[0] += 1
         return df
     except Exception as exc:
         logger.debug("price_cache read error for %s: %s", ticker, exc)
@@ -226,8 +234,10 @@ def update_price_cache(ticker: str, df: pd.DataFrame) -> None:
                     updated_at = NOW()
             """, rows)
         conn.commit()
+        print(f"price_cache: cached {len(rows)} rows for {ticker}")
         logger.debug("price_cache: upserted %d rows for %s", len(rows), ticker)
     except Exception as exc:
+        print(f"price_cache: upsert FAILED for {ticker}: {exc}")
         logger.warning("price_cache upsert failed for %s: %s", ticker, exc)
         try:
             conn.rollback()
@@ -299,6 +309,9 @@ def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
     if not pool:
         return _bulk_yf_download(tickers, period)
 
+    # Reset cache-read log counter for this scan
+    _log_cache_reads[0] = 0
+
     # Classify tickers
     fresh, stale = [], []
     for t in tickers:
@@ -321,9 +334,15 @@ def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
             stale_data = {}
 
         # Upsert downloaded data to cache
+        cached_tickers = 0
+        cached_rows = 0
         for t, df in stale_data.items():
             if df is not None and not df.empty:
                 update_price_cache(t, df)
+                cached_tickers += 1
+                cached_rows += len(df)
+        if cached_tickers:
+            print(f"price_cache: bulk upsert complete — {cached_rows} rows for {cached_tickers} tickers")
 
         # For stale tickers that didn't come back in batch, try individually
         for t in stale:

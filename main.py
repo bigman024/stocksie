@@ -19644,34 +19644,13 @@ class StockPredictorApp(tk.Tk):
         import numpy as _np
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
+        BATCH_SIZE = 50
+        PERIOD = "20d"
         total = len(universe)
+        batches = [universe[i:i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
+        n_batches = len(batches)
 
-        # ── Phase 1: price data ──────────────────────────────────────────
-        self.after(0, lambda: self._se_status_lbl.config(
-            text="Fetching price data…", fg=DIM))
-        bulk_data: dict = {}
-        try:
-            from price_cache import bulk_cache_universe
-            bulk_data = bulk_cache_universe(universe, period="60d")
-        except Exception:
-            try:
-                import yfinance as _yf2
-                from price_cache import _split_batch
-                _raw = _yf2.download(
-                    " ".join(universe), period="60d",
-                    group_by="ticker", auto_adjust=True,
-                    threads=True, progress=False)
-                bulk_data = _split_batch(_raw, universe)
-            except Exception:
-                bulk_data = {}
-
-        if self._se_stop_flag:
-            self._se_done()
-            return
-
-        # ── Phase 2: fundamentals (parallel, skip cached) ────────────────
-        to_fetch = [t for t in universe if t not in self._se_fund_cache]
-        done_count = [0]
+        self._se_raw_results = []
 
         def _fetch_info(ticker):
             try:
@@ -19680,48 +19659,7 @@ class StockPredictorApp(tk.Tk):
             except Exception:
                 return ticker, {}
 
-        if to_fetch:
-            self.after(0, lambda n=len(to_fetch): self._se_status_lbl.config(
-                text=f"Fetching fundamentals for {n} tickers…", fg=DIM))
-            with ThreadPoolExecutor(max_workers=20) as ex:
-                futs = {ex.submit(_fetch_info, t): t for t in to_fetch}
-                try:
-                    for fut in as_completed(futs, timeout=180):
-                        if self._se_stop_flag:
-                            break
-                        try:
-                            t, info = fut.result(timeout=10)
-                            self._se_fund_cache[t] = info
-                        except Exception:
-                            pass
-                        done_count[0] += 1
-                        n = done_count[0]
-                        if n % 20 == 0 or n == len(to_fetch):
-                            self.after(0, lambda _n=n, _tot=len(to_fetch),
-                                       _pv=n: (
-                                self._se_status_lbl.config(
-                                    text=f"Fetching fundamentals {_n}/{_tot}…", fg=DIM),
-                                self._se_progress.config(value=_pv),
-                            ))
-                except Exception:
-                    pass
-
-        if self._se_stop_flag:
-            self._se_done()
-            return
-
-        # ── Phase 3: compute momentum signals + assemble rows ────────────
-        self.after(0, lambda: self._se_status_lbl.config(
-            text="Computing signals…", fg=DIM))
-
-        rows = []
-        for ticker in universe:
-            if self._se_stop_flag:
-                break
-            info = self._se_fund_cache.get(ticker, {})
-            price_df = bulk_data.get(ticker)
-
-            # Compute price-based signals
+        def _compute_row(ticker, price_df, info):
             rsi = _np.nan
             chg10d = _np.nan
             vol_ratio = _np.nan
@@ -19751,7 +19689,6 @@ class StockPredictorApp(tk.Tk):
                         hi52 = float(closes.max())
                         if hi52 > 0:
                             wk52hi_pct = round(float((closes.iloc[-1] / hi52 - 1) * 100), 1)
-                    # RSI (14-period EMA)
                     if len(closes) >= 15:
                         delta = closes.diff().dropna()
                         gain = delta.clip(lower=0)
@@ -19763,7 +19700,6 @@ class StockPredictorApp(tk.Tk):
                             rsi = round(float(100 - 100 / (1 + rs)), 1)
                         else:
                             rsi = 100.0
-                    # Volume ratio
                     if "Volume" in price_df.columns:
                         vols = price_df["Volume"].dropna()
                         if len(vols) >= 21:
@@ -19773,7 +19709,6 @@ class StockPredictorApp(tk.Tk):
                 except Exception:
                     pass
 
-            # Fundamental fields from info dict
             mktcap = info.get("marketCap")
             pe = info.get("trailingPE") or info.get("forwardPE")
             div_yield = info.get("dividendYield")
@@ -19791,32 +19726,95 @@ class StockPredictorApp(tk.Tk):
             }
             analyst = analyst_map.get(analyst_raw, analyst_raw.title() if analyst_raw else "—")
 
-            # Use price from info if not available from price_df
             if _np.isnan(price):
                 cp = info.get("currentPrice") or info.get("regularMarketPrice")
                 if cp:
                     price = float(cp)
 
-            rows.append({
-                "ticker": ticker,
-                "company": company,
-                "sector": sector,
-                "industry": industry,
-                "price": price,
-                "mktcap": mktcap,
-                "pe": pe,
-                "divyld": div_yield,
-                "rsi": rsi,
-                "chg10d": chg10d,
-                "vol_ratio": vol_ratio,
-                "wk52hi_pct": wk52hi_pct,
-                "above_sma20": above_sma20,
-                "above_sma50": above_sma50,
-                "analyst": analyst,
-                "analyst_raw": analyst_raw,
-            })
+            return {
+                "ticker": ticker, "company": company,
+                "sector": sector, "industry": industry,
+                "price": price, "mktcap": mktcap,
+                "pe": pe, "divyld": div_yield,
+                "rsi": rsi, "chg10d": chg10d,
+                "vol_ratio": vol_ratio, "wk52hi_pct": wk52hi_pct,
+                "above_sma20": above_sma20, "above_sma50": above_sma50,
+                "analyst": analyst, "analyst_raw": analyst_raw,
+            }
 
-        self._se_raw_results = rows
+        for batch_idx, batch in enumerate(batches, 1):
+            if self._se_stop_flag:
+                break
+
+            self.after(0, lambda bi=batch_idx, nb=n_batches, pv=(batch_idx - 1) * BATCH_SIZE: (
+                self._se_status_lbl.config(
+                    text=f"Batch {bi}/{nb} — downloading prices…", fg=DIM),
+                self._se_progress.config(value=pv),
+            ))
+
+            # Price data for this batch
+            batch_price: dict = {}
+            try:
+                from price_cache import bulk_cache_universe
+                batch_price = bulk_cache_universe(batch, period=PERIOD)
+            except Exception:
+                try:
+                    from price_cache import _split_batch
+                    _raw = _yf.download(
+                        " ".join(batch), period=PERIOD,
+                        group_by="ticker", auto_adjust=True,
+                        threads=True, progress=False)
+                    batch_price = _split_batch(_raw, batch)
+                except Exception:
+                    batch_price = {}
+
+            if self._se_stop_flag:
+                break
+
+            # Fundamentals for uncached tickers
+            to_fetch = [t for t in batch if t not in self._se_fund_cache]
+            if to_fetch:
+                self.after(0, lambda bi=batch_idx, nb=n_batches, nf=len(to_fetch):
+                    self._se_status_lbl.config(
+                        text=f"Batch {bi}/{nb} — fetching {nf} fundamentals…", fg=DIM))
+                with ThreadPoolExecutor(max_workers=20) as ex:
+                    futs = {ex.submit(_fetch_info, t): t for t in to_fetch}
+                    try:
+                        for fut in as_completed(futs, timeout=60):
+                            if self._se_stop_flag:
+                                break
+                            try:
+                                t, info = fut.result(timeout=10)
+                                self._se_fund_cache[t] = info
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+            if self._se_stop_flag:
+                break
+
+            # Compute signals and append rows
+            batch_rows = []
+            for ticker in batch:
+                if self._se_stop_flag:
+                    break
+                batch_rows.append(_compute_row(
+                    ticker,
+                    batch_price.get(ticker),
+                    self._se_fund_cache.get(ticker, {}),
+                ))
+            self._se_raw_results.extend(batch_rows)
+
+            processed_so_far = min(batch_idx * BATCH_SIZE, total)
+            found = len(self._se_raw_results)
+            self.after(0, lambda bi=batch_idx, nb=n_batches, f=found, pv=processed_so_far: (
+                self._se_status_lbl.config(
+                    text=f"Batch {bi}/{nb} complete — {f} stocks processed so far…", fg=DIM),
+                self._se_progress.config(value=pv),
+                self._se_apply_filters(),
+            ))
+
         self.after(0, self._se_apply_filters)
         self._se_done()
 
