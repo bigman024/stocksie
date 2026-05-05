@@ -305,6 +305,124 @@ def _try_google_business_summary(ticker: str, display_name: str, exchange: str) 
     return g if len(g) >= 50 else ""
 
 
+def _try_sec_description(ticker: str, quote_type: str = "") -> str:
+    """
+    Fetch a business description from SEC EDGAR when Yahoo/Google return nothing.
+    For ETFs/funds: parses N-1A registration statement objective.
+    For stocks: fetches 10-K Item 1 (Business) opener via EDGAR full-text search.
+    Returns empty string on failure.
+    """
+    _headers = {"User-Agent": "StockPredictorApp/1.0 (educational-project@example.com)",
+                "Accept-Encoding": "gzip, deflate"}
+    t = ticker.strip().upper()
+
+    try:
+        # Step 1: resolve CIK from SEC company tickers list
+        r = requests.get(
+            "https://www.sec.gov/files/company_tickers.json",
+            headers=_headers, timeout=10)
+        if not r.ok:
+            return ""
+        tickers_map = r.json()  # {idx: {cik_str, ticker, title}}
+        cik = None
+        for entry in tickers_map.values():
+            if entry.get("ticker", "").upper() == t:
+                cik = str(entry["cik_str"]).zfill(10)
+                break
+        if not cik:
+            return ""
+
+        # Step 2: get filing list from submissions API
+        subs = requests.get(
+            f"https://data.sec.gov/submissions/CIK{cik}.json",
+            headers=_headers, timeout=10)
+        if not subs.ok:
+            return ""
+        subs_data = subs.json()
+        company_name = subs_data.get("name", ticker)
+
+        # Pick form type: N-1A for ETF/fund, 10-K for everything else
+        is_fund = (quote_type or "").upper() in ("ETF", "MUTUALFUND")
+        target_form = "N-1A" if is_fund else "10-K"
+        filings = subs_data.get("filings", {}).get("recent", {})
+        forms = filings.get("form", [])
+        accessions = filings.get("accessionNumber", [])
+        dates = filings.get("filingDate", [])
+
+        acc = None
+        for form, acn, dt in zip(forms, accessions, dates):
+            if form.startswith(target_form):
+                acc = acn
+                break
+        # Fallback: try 10-K if N-1A not found
+        if not acc and is_fund:
+            for form, acn, dt in zip(forms, accessions, dates):
+                if form.startswith("10-K"):
+                    acc = acn
+                    break
+        if not acc:
+            return ""
+
+        # Step 3: fetch the filing directory to find the primary document
+        acc_path = acc.replace("-", "")
+        dir_url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_path}/"
+        dir_r = requests.get(dir_url, headers=_headers, timeout=10)
+        if not dir_r.ok:
+            return ""
+        # Parse links from directory listing HTML
+        all_links = re.findall(r'href="(/Archives/[^"]+\.htm)"', dir_r.text, re.I)
+        # Prefer the main filing document (largest .htm, not index/consent/exhibit)
+        primary_doc = None
+        for link in all_links:
+            fname = link.split("/")[-1].lower()
+            if any(skip in fname for skip in ("index", "consent", "exhibit", "ex-", "ex9", "ex1", "xbrl")):
+                continue
+            primary_doc = link  # full path e.g. /Archives/edgar/data/.../nvda-xxx.htm
+            break
+        if not primary_doc and all_links:
+            primary_doc = all_links[0]
+        if not primary_doc:
+            return ""
+        primary_doc_url = f"https://www.sec.gov{primary_doc}"
+
+        # Step 4: fetch and parse the document — extract Item 1 / Business / Objective
+        doc_r = requests.get(primary_doc_url, headers=_headers, timeout=15)
+        if not doc_r.ok:
+            return ""
+        text = re.sub(r"<[^>]+>", " ", doc_r.text)
+        text = html_mod.unescape(text)
+        text = re.sub(r"\s+", " ", text)
+
+        # Find "Item 1 Business" — skip first occurrence (table of contents), use second
+        item1_pat = re.compile(r"(?i)item\s+1[\.\s]+business")
+        all_matches = list(item1_pat.finditer(text))
+        # Use second match (body), or first if only one exists
+        start_pos = all_matches[1].start() if len(all_matches) > 1 else (all_matches[0].start() if all_matches else -1)
+        if start_pos >= 0:
+            body = text[start_pos:]
+            # Cut off at Item 1A or Item 2
+            cut = re.search(r"(?i)item\s+1a|item\s+2[\.\s]", body)
+            if cut:
+                body = body[:cut.start()]
+            snippet = body.strip()[:1500]
+            if len(snippet) >= 80:
+                return f"{snippet}\n\n(Source: SEC EDGAR {target_form} filing for {company_name})"
+
+        # Fallback patterns for ETF/fund filings
+        for pat in [
+            r"(?i)investment\s+objective[s]?\s{0,10}(.{100,2000}?)(?=investment\s+strateg|principal\s+invest|principal\s+risk|\Z)",
+            r"(?i)principal\s+investment\s+strateg[yi][es]?\s{0,10}(.{100,2000}?)(?=principal\s+risk|\Z)",
+        ]:
+            m = re.search(pat, text)
+            if m:
+                snippet = m.group(1).strip()[:1200]
+                if len(snippet) >= 80:
+                    return f"{snippet}\n\n(Source: SEC EDGAR {target_form} filing for {company_name})"
+    except Exception:
+        pass
+    return ""
+
+
 def _chat_web_search(query: str, ticker: str = "") -> str:
     """
     Fetch web snippets for a chat query. Used only when the user explicitly asks
@@ -1642,6 +1760,11 @@ class DataFetcher:
             if alt:
                 summary = alt
                 summary_source = "google"
+        if len(summary) < 50 and key:
+            alt = _try_sec_description(key, quote_type=(info.get("quoteType") or ""))
+            if alt:
+                summary = alt
+                summary_source = "sec_edgar"
         if summary_source is None:
             summary_source = "yahoo" if len(summary) >= 50 else "none"
         qt = (info.get("quoteType") or "").strip()
@@ -6461,14 +6584,23 @@ def _format_extended_company_overview(
             )
     elif cat:
         lines.append(f"Fund / category: {cat}")
-        lines.append(
-            "(Yahoo did not return a long description — use the issuer factsheet for objectives, holdings, and risks.)"
-        )
+        sec_desc = _try_sec_description(ticker, quote_type=info.get("quote_type", ""))
+        if sec_desc:
+            lines.append("")
+            lines.append(sec_desc)
+        else:
+            lines.append(
+                "(Yahoo did not return a long description — use the issuer factsheet for objectives, holdings, and risks.)"
+            )
     else:
-        lines.append(
-            "No business summary from Yahoo or Google for this symbol. Check investor relations, SEC filings, "
-            "or the fund issuer for what the asset is."
-        )
+        sec_desc = _try_sec_description(ticker, quote_type=info.get("quote_type", ""))
+        if sec_desc:
+            lines.append(sec_desc)
+        else:
+            lines.append(
+                "No business summary from Yahoo or Google for this symbol. "
+                "Check investor relations, SEC EDGAR filings, or the fund issuer for what the asset is."
+            )
 
     _hdr("PROFILE, LOCATION & SCALE")
     loc_bits = []
