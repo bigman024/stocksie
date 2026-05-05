@@ -7744,7 +7744,7 @@ def _compute_raw_momentum_metrics(ticker: str, price_df=None, info: dict = None)
 
 
 def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
-    """Call Anthropic claude-opus-4-5 with web_search to evaluate a momentum stock.
+    """Call Anthropic claude-opus-4-7 with web_search to evaluate a momentum stock.
     Returns (verdict, score, catalyst, rationale, risk).
     verdict: 'BUY' | 'PASS' | 'WAIT'
     score: int 1-10
@@ -7776,7 +7776,7 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
 
     client = _anthropic.Anthropic(api_key=api_key)
     msg = client.messages.create(
-        model="claude-opus-4-5",
+        model="claude-opus-4-7",
         max_tokens=512,
         tools=[{"type": "web_search_20250305", "name": "web_search"}],
         messages=[{"role": "user", "content": prompt}],
@@ -7808,7 +7808,7 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
 
 
 def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float, screeners: list):
-    """Call Anthropic claude-opus-4-5 with web_search to evaluate a shortlisted ticker.
+    """Call Anthropic claude-opus-4-7 with web_search to evaluate a shortlisted ticker.
     Returns (verdict, catalyst, entry, stop, target).
     verdict: 'BUY' | 'PASS' | 'WAIT'
     """
@@ -7835,7 +7835,7 @@ def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float
 
     client = _anthropic.Anthropic(api_key=api_key)
     msg = client.messages.create(
-        model="claude-opus-4-5",
+        model="claude-opus-4-7",
         max_tokens=400,
         tools=[{"type": "web_search_20250305", "name": "web_search"}],
         messages=[{"role": "user", "content": prompt}],
@@ -7879,6 +7879,15 @@ class StockPredictorApp(tk.Tk):
         super().__init__()
         self.title("Stock Market Prediction App")
         self.configure(bg=BG)
+        try:
+            import pathlib
+            _icon_path = pathlib.Path(__file__).parent / "icon.png"
+            if _icon_path.exists():
+                _icon = tk.PhotoImage(file=str(_icon_path))
+                self.iconphoto(True, _icon)
+                self._app_icon = _icon  # keep reference to prevent GC
+        except Exception:
+            pass
         # Set window size after delay; if you get "bad screen distance 0 4", set env TK_NO_GEOMETRY=1 and run again
         if not os.environ.get("TK_NO_GEOMETRY"):
             self.after(500, self._apply_window_geometry)
@@ -8550,6 +8559,7 @@ class StockPredictorApp(tk.Tk):
         self._tab_investors = tk.Frame(self._nb, bg=BG)
         self._tab_govcon = tk.Frame(self._nb, bg=BG)
         self._tab_long_game = tk.Frame(self._nb, bg=BG)
+        self._tab_explorer = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_dash, text="  Overview  ")
         self._nb.add(self._tab_screener, text="  Screener  ")
         self._nb.add(self._tab_momentum, text="  Momentum  ")
@@ -8560,6 +8570,7 @@ class StockPredictorApp(tk.Tk):
         self._nb.add(self._tab_investors, text="  Investors  ")
         self._nb.add(self._tab_govcon, text="  Gov Contracts  ")
         self._nb.add(self._tab_long_game, text="  Long Game  ")
+        self._nb.add(self._tab_explorer, text="  Stock Explorer  ")
         self._nb.select(self._tab_momentum)  # Momentum tab is the launch screen
 
         self._build_screener()
@@ -8574,6 +8585,7 @@ class StockPredictorApp(tk.Tk):
         self._build_govcon()
         import long_game as _lg
         _lg.build_long_game_tab(self, self._tab_long_game)
+        self._build_stock_explorer()
         # Insider report + detailed valuation live on Overview (scroll below summary).
         self._build_insider(self._dash_inner)
         self._build_valuation(self._dash_inner)
@@ -17321,7 +17333,7 @@ class StockPredictorApp(tk.Tk):
                     f"Format each line exactly as: SECTOR|SCORE|CATALYST"
                 )
                 _msg = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).messages.create(
-                    model="claude-opus-4-5", max_tokens=400,
+                    model="claude-opus-4-7", max_tokens=400,
                     tools=[{"type": "web_search_20250305", "name": "web_search"}],
                     messages=[{"role": "user", "content": _prompt}],
                 )
@@ -17459,11 +17471,14 @@ class StockPredictorApp(tk.Tk):
 
             with _cf.ThreadPoolExecutor(max_workers=20) as _ep:
                 _efuts = [_ep.submit(_fetch_earnings, t) for t in _sp_sample]
-                for _ef in _cf.as_completed(_efuts, timeout=30):
-                    try:
-                        _ef.result(timeout=5)
-                    except Exception:
-                        pass
+                try:
+                    for _ef in _cf.as_completed(_efuts, timeout=30):
+                        try:
+                            _ef.result(timeout=5)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass  # TimeoutError: proceed with partial earnings data
 
             # ── Build sector_data with price/earnings signals (no Anthropic yet) ──
             sector_data = []
@@ -17555,7 +17570,7 @@ class StockPredictorApp(tk.Tk):
                         f"Format each line exactly as: SECTOR|SCORE|CATALYST"
                     )
                     _msg = _client.messages.create(
-                        model="claude-opus-4-5",
+                        model="claude-opus-4-7",
                         max_tokens=400,
                         tools=[{"type": "web_search_20250305", "name": "web_search"}],
                         messages=[{"role": "user", "content": _prompt}],
@@ -19351,6 +19366,783 @@ class StockPredictorApp(tk.Tk):
 
         fig.tight_layout(pad=1.5)
         self._fi_canvas.draw()
+
+
+    # ═══════════════════════════════════════════════════════════════════
+    #  STOCK EXPLORER TAB
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _build_stock_explorer(self):
+        """Build the Stock Explorer tab — full-universe screener with filters."""
+        import csv as _csv_mod
+        import datetime as _dt_mod
+
+        self._se_fund_cache: dict = {}
+        self._se_raw_results: list = []
+        self._se_filtered_results: list = []
+        self._se_sort_col = "ticker"
+        self._se_sort_asc = True
+        self._se_stop_flag = False
+        self._se_scanning = False
+
+        f = self._tab_explorer
+
+        # ── Header ──────────────────────────────────────────────────────
+        hdr = tk.Frame(f, bg=BG)
+        hdr.pack(fill="x", padx=16, pady=(14, 0))
+        tk.Label(hdr, text="Stock Explorer", font=FONT_H2, bg=BG, fg=ACCENT).pack(side="left")
+        tk.Label(hdr, text="  Full S&P 500 + Nasdaq 100 + Dow 30 universe  ·  set filters and hit Search",
+                 font=FONT_SM, bg=BG, fg=DIM).pack(side="left")
+
+        # ── Filter card ─────────────────────────────────────────────────
+        _, fc = _make_card(f, title="FILTERS", margin_x=16, margin_y=(8, 4))
+
+        # Row 1
+        row1 = tk.Frame(fc, bg=BG_CARD)
+        row1.pack(fill="x", pady=(0, 6))
+
+        def _lbl(parent, text):
+            tk.Label(parent, text=text, font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+
+        def _combo(parent, var, values, width=16):
+            cb = ttk.Combobox(parent, textvariable=var, values=values,
+                              state="readonly", width=width, font=FONT_SM)
+            cb.pack(side="left", padx=(0, 14))
+            return cb
+
+        def _entry(parent, var, width=7):
+            e = tk.Entry(parent, textvariable=var, width=width, font=FONT_SM,
+                         bg=BG_SECTION, fg=FG, insertbackground=ACCENT,
+                         relief="flat", highlightthickness=1,
+                         highlightcolor=ACCENT, highlightbackground=BG_CARD_BORDER)
+            e.pack(side="left", padx=(0, 4))
+            return e
+
+        self._se_mktcap_var = tk.StringVar(value="Any")
+        _lbl(row1, "Market Cap:")
+        _combo(row1, self._se_mktcap_var, [
+            "Any", "Mega ($200B+)", "Large ($10B–200B)",
+            "Mid ($2B–10B)", "Small ($300M–2B)", "Micro (<$300M)"], width=18)
+
+        self._se_sector_var = tk.StringVar(value="Any")
+        _lbl(row1, "Sector:")
+        _combo(row1, self._se_sector_var, [
+            "Any", "Technology", "Financials", "Healthcare", "Energy",
+            "Industrials", "Consumer Discretionary", "Consumer Staples",
+            "Utilities", "Real Estate", "Communications", "Materials"], width=22)
+
+        self._se_industry_var = tk.StringVar(value="")
+        _lbl(row1, "Industry:")
+        tk.Entry(row1, textvariable=self._se_industry_var, width=18, font=FONT_SM,
+                 bg=BG_SECTION, fg=FG, insertbackground=ACCENT, relief="flat",
+                 highlightthickness=1, highlightcolor=ACCENT,
+                 highlightbackground=BG_CARD_BORDER).pack(side="left", padx=(0, 14))
+
+        self._se_price_min_var = tk.StringVar(value="")
+        self._se_price_max_var = tk.StringVar(value="")
+        _lbl(row1, "Price $:")
+        _entry(row1, self._se_price_min_var)
+        tk.Label(row1, text="–", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        _entry(row1, self._se_price_max_var)
+
+        # Row 2
+        row2 = tk.Frame(fc, bg=BG_CARD)
+        row2.pack(fill="x", pady=(0, 6))
+
+        self._se_pe_min_var = tk.StringVar(value="")
+        self._se_pe_max_var = tk.StringVar(value="")
+        _lbl(row2, "P/E:")
+        _entry(row2, self._se_pe_min_var)
+        tk.Label(row2, text="–", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        _entry(row2, self._se_pe_max_var)
+
+        self._se_div_min_var = tk.StringVar(value="")
+        self._se_div_max_var = tk.StringVar(value="")
+        _lbl(row2, "  Div Yield %:")
+        _entry(row2, self._se_div_min_var)
+        tk.Label(row2, text="–", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        _entry(row2, self._se_div_max_var)
+
+        self._se_w52_var = tk.StringVar(value="Any")
+        _lbl(row2, "  52W Performance:")
+        _combo(row2, self._se_w52_var, [
+            "Any", "Up YTD", "Down YTD",
+            "Near 52W High (within 10%)", "Near 52W Low (within 10%)",
+            "New 52W High This Week"], width=24)
+
+        self._se_volume_var = tk.StringVar(value="Any")
+        _lbl(row2, "Volume:")
+        _combo(row2, self._se_volume_var, [
+            "Any", "High (>2x avg)", "Normal", "Low (<0.5x avg)"], width=16)
+
+        self._se_analyst_var = tk.StringVar(value="Any")
+        _lbl(row2, "Analyst Rating:")
+        _combo(row2, self._se_analyst_var, [
+            "Any", "Strong Buy", "Buy", "Hold", "Sell"], width=14)
+
+        # Row 3 — Momentum filters
+        row3 = tk.Frame(fc, bg=BG_CARD)
+        row3.pack(fill="x", pady=(0, 4))
+
+        self._se_rsi_min_var = tk.StringVar(value="")
+        self._se_rsi_max_var = tk.StringVar(value="")
+        _lbl(row3, "RSI:")
+        _entry(row3, self._se_rsi_min_var)
+        tk.Label(row3, text="–", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        _entry(row3, self._se_rsi_max_var)
+
+        self._se_chg_min_var = tk.StringVar(value="")
+        self._se_chg_max_var = tk.StringVar(value="")
+        _lbl(row3, "  10D Change %:")
+        _entry(row3, self._se_chg_min_var)
+        tk.Label(row3, text="–", font=FONT_SM, bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 4))
+        _entry(row3, self._se_chg_max_var)
+
+        self._se_sma20_var = tk.BooleanVar(value=False)
+        self._se_sma50_var = tk.BooleanVar(value=False)
+        self._se_elvol_var = tk.BooleanVar(value=False)
+        tk.Label(row3, text="  ", bg=BG_CARD).pack(side="left")
+        tk.Checkbutton(row3, text="Above SMA20", variable=self._se_sma20_var,
+                       font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+                       activebackground=BG_CARD).pack(side="left", padx=(0, 8))
+        tk.Checkbutton(row3, text="Above SMA50", variable=self._se_sma50_var,
+                       font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+                       activebackground=BG_CARD).pack(side="left", padx=(0, 8))
+        tk.Checkbutton(row3, text="Elevated Volume (1.2x+)", variable=self._se_elvol_var,
+                       font=FONT_SM, bg=BG_CARD, fg=FG, selectcolor=BG_SECTION,
+                       activebackground=BG_CARD).pack(side="left", padx=(0, 8))
+
+        # Action row
+        act_row = tk.Frame(fc, bg=BG_CARD)
+        act_row.pack(fill="x", pady=(8, 0))
+
+        self._se_search_btn = tk.Button(
+            act_row, text="  Search  ",
+            font=("Segoe UI", 10, "bold"), bg=ACCENT, fg="#000",
+            activebackground="#00b894", relief="flat", padx=14, pady=4,
+            cursor="hand2", command=self._se_run_scan)
+        self._se_search_btn.pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            act_row, text="Reset Filters",
+            font=FONT_SM, bg=BG_CARD, fg=DIM,
+            activebackground=BG_SECTION, relief="flat", padx=10, pady=4,
+            cursor="hand2", command=self._se_reset_filters).pack(side="left", padx=(0, 24))
+
+        tk.Label(act_row, text="Search by ticker / company:", font=FONT_SM,
+                 bg=BG_CARD, fg=DIM).pack(side="left", padx=(0, 6))
+        self._se_text_var = tk.StringVar(value="")
+        self._se_text_var.trace_add("write", self._se_apply_text_filter)
+        tk.Entry(act_row, textvariable=self._se_text_var, width=22, font=FONT_SM,
+                 bg=BG_SECTION, fg=FG, insertbackground=ACCENT, relief="flat",
+                 highlightthickness=1, highlightcolor=ACCENT,
+                 highlightbackground=BG_CARD_BORDER).pack(side="left")
+
+        # ── Progress row ─────────────────────────────────────────────────
+        prog_row = tk.Frame(f, bg=BG)
+        prog_row.pack(fill="x", padx=16, pady=(4, 0))
+        self._se_status_lbl = tk.Label(prog_row, text="", font=FONT_SM, bg=BG, fg=DIM)
+        self._se_status_lbl.pack(side="left")
+        self._se_progress = ttk.Progressbar(prog_row, mode="determinate", length=300)
+
+        # ── Results Treeview ─────────────────────────────────────────────
+        tree_frame = tk.Frame(f, bg=BG)
+        tree_frame.pack(fill="both", expand=True, padx=16, pady=(8, 4))
+
+        _se_cols = ("ticker", "company", "sector", "price", "mktcap",
+                    "pe", "divyld", "rsi", "chg10d", "vol_ratio", "wk52hi_pct", "analyst")
+        _se_labels = {
+            "ticker": "Ticker", "company": "Company", "sector": "Sector",
+            "price": "Price", "mktcap": "Mkt Cap", "pe": "P/E",
+            "divyld": "Div%", "rsi": "RSI", "chg10d": "10D Chg%",
+            "vol_ratio": "Vol Ratio", "wk52hi_pct": "52W Hi%", "analyst": "Rating",
+        }
+        _se_widths = {
+            "ticker": 65, "company": 185, "sector": 150,
+            "price": 70, "mktcap": 90, "pe": 60,
+            "divyld": 55, "rsi": 55, "chg10d": 75,
+            "vol_ratio": 75, "wk52hi_pct": 75, "analyst": 90,
+        }
+        _se_anchor = {c: ("w" if c in ("company", "sector") else "center") for c in _se_cols}
+
+        _tstyle = ttk.Style()
+        _tstyle.configure("SE.Treeview", background=BG_CARD, foreground=FG,
+                          fieldbackground=BG_CARD, rowheight=26, font=FONT_SM)
+        _tstyle.configure("SE.Treeview.Heading", background=BG_SECTION,
+                          foreground=ACCENT, font=("Segoe UI", 9, "bold"), relief="flat")
+        _tstyle.map("SE.Treeview", background=[("selected", BG_CARD_ALT)])
+
+        self._se_tree = ttk.Treeview(tree_frame, columns=_se_cols, show="headings",
+                                     style="SE.Treeview", selectmode="browse")
+        for c in _se_cols:
+            self._se_tree.heading(c, text=_se_labels[c],
+                                  command=lambda _c=c: self._se_sort_by(_c))
+            self._se_tree.column(c, width=_se_widths[c], anchor=_se_anchor[c],
+                                 stretch=(c in ("company", "sector")))
+
+        _se_sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self._se_tree.yview)
+        self._se_tree.configure(yscrollcommand=_se_sb.set)
+        self._se_tree.pack(side="left", fill="both", expand=True)
+        _se_sb.pack(side="right", fill="y")
+
+        self._se_tree.tag_configure("pos",      foreground=GREEN_C)
+        self._se_tree.tag_configure("neg",      foreground=RED_C)
+        self._se_tree.tag_configure("rsi_good", foreground=GREEN_C)
+        self._se_tree.tag_configure("rsi_hot",  foreground=RED_C)
+        self._se_tree.tag_configure("rsi_low",  foreground=ORANGE_C)
+
+        self._se_tree.bind("<ButtonRelease-1>", self._se_on_row_click)
+
+        # ── Bottom bar ───────────────────────────────────────────────────
+        bot = tk.Frame(f, bg=BG)
+        bot.pack(fill="x", padx=16, pady=(0, 8))
+        self._se_count_lbl = tk.Label(bot, text="No results yet — click Search to scan",
+                                      font=FONT_SM, bg=BG, fg=DIM)
+        self._se_count_lbl.pack(side="left")
+        tk.Button(bot, text="Export to CSV", font=FONT_XS, bg=BG_CARD, fg=DIM,
+                  relief="flat", padx=8, pady=2, cursor="hand2",
+                  command=self._se_export_csv).pack(side="right")
+
+    # ── Stock Explorer: scan ─────────────────────────────────────────────
+
+    def _se_run_scan(self):
+        if self._se_scanning:
+            self._se_stop_flag = True
+            return
+        universe = list(getattr(self, "_current_universe", None) or [])
+        if not universe:
+            try:
+                from scanner import SP500_FALLBACK, MOMENTUM_EXTRAS
+                universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
+            except Exception:
+                universe = []
+        if not universe:
+            self._se_status_lbl.config(text="No universe loaded.", fg=RED_C)
+            return
+        self._se_stop_flag = False
+        self._se_scanning = True
+        self._se_search_btn.config(text="  Stop  ", bg=RED_C, fg="#fff")
+        self._se_status_lbl.config(text=f"Starting scan of {len(universe)} tickers…", fg=DIM)
+        self._se_progress.config(maximum=len(universe), value=0)
+        self._se_progress.pack(side="left", padx=(12, 0))
+        threading.Thread(target=self._se_worker, args=(universe,), daemon=True).start()
+
+    def _se_worker(self, universe: list):
+        import yfinance as _yf
+        import numpy as _np
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        total = len(universe)
+
+        # ── Phase 1: price data ──────────────────────────────────────────
+        self.after(0, lambda: self._se_status_lbl.config(
+            text="Fetching price data…", fg=DIM))
+        bulk_data: dict = {}
+        try:
+            from price_cache import bulk_cache_universe
+            bulk_data = bulk_cache_universe(universe, period="60d")
+        except Exception:
+            try:
+                import yfinance as _yf2
+                from price_cache import _split_batch
+                _raw = _yf2.download(
+                    " ".join(universe), period="60d",
+                    group_by="ticker", auto_adjust=True,
+                    threads=True, progress=False)
+                bulk_data = _split_batch(_raw, universe)
+            except Exception:
+                bulk_data = {}
+
+        if self._se_stop_flag:
+            self._se_done()
+            return
+
+        # ── Phase 2: fundamentals (parallel, skip cached) ────────────────
+        to_fetch = [t for t in universe if t not in self._se_fund_cache]
+        done_count = [0]
+
+        def _fetch_info(ticker):
+            try:
+                info = _yf.Ticker(ticker).get_info()
+                return ticker, (info or {})
+            except Exception:
+                return ticker, {}
+
+        if to_fetch:
+            self.after(0, lambda n=len(to_fetch): self._se_status_lbl.config(
+                text=f"Fetching fundamentals for {n} tickers…", fg=DIM))
+            with ThreadPoolExecutor(max_workers=20) as ex:
+                futs = {ex.submit(_fetch_info, t): t for t in to_fetch}
+                try:
+                    for fut in as_completed(futs, timeout=180):
+                        if self._se_stop_flag:
+                            break
+                        try:
+                            t, info = fut.result(timeout=10)
+                            self._se_fund_cache[t] = info
+                        except Exception:
+                            pass
+                        done_count[0] += 1
+                        n = done_count[0]
+                        if n % 20 == 0 or n == len(to_fetch):
+                            self.after(0, lambda _n=n, _tot=len(to_fetch),
+                                       _pv=n: (
+                                self._se_status_lbl.config(
+                                    text=f"Fetching fundamentals {_n}/{_tot}…", fg=DIM),
+                                self._se_progress.config(value=_pv),
+                            ))
+                except Exception:
+                    pass
+
+        if self._se_stop_flag:
+            self._se_done()
+            return
+
+        # ── Phase 3: compute momentum signals + assemble rows ────────────
+        self.after(0, lambda: self._se_status_lbl.config(
+            text="Computing signals…", fg=DIM))
+
+        rows = []
+        for ticker in universe:
+            if self._se_stop_flag:
+                break
+            info = self._se_fund_cache.get(ticker, {})
+            price_df = bulk_data.get(ticker)
+
+            # Compute price-based signals
+            rsi = _np.nan
+            chg10d = _np.nan
+            vol_ratio = _np.nan
+            above_sma20 = False
+            above_sma50 = False
+            wk52hi_pct = _np.nan
+            price = _np.nan
+
+            if price_df is not None and not price_df.empty and "Close" in price_df.columns:
+                try:
+                    closes = price_df["Close"].dropna()
+                    if len(closes) >= 2:
+                        price = float(closes.iloc[-1])
+                    if len(closes) >= 11:
+                        chg10d = round(float((closes.iloc[-1] / closes.iloc[-11] - 1) * 100), 2)
+                    if len(closes) >= 20:
+                        sma20 = float(closes.iloc[-20:].mean())
+                        above_sma20 = price > sma20
+                    if len(closes) >= 50:
+                        sma50 = float(closes.iloc[-50:].mean())
+                        above_sma50 = price > sma50
+                    if len(closes) >= 252:
+                        hi52 = float(closes.iloc[-252:].max())
+                        if hi52 > 0:
+                            wk52hi_pct = round(float((closes.iloc[-1] / hi52 - 1) * 100), 1)
+                    elif len(closes) >= 2:
+                        hi52 = float(closes.max())
+                        if hi52 > 0:
+                            wk52hi_pct = round(float((closes.iloc[-1] / hi52 - 1) * 100), 1)
+                    # RSI (14-period EMA)
+                    if len(closes) >= 15:
+                        delta = closes.diff().dropna()
+                        gain = delta.clip(lower=0)
+                        loss = (-delta).clip(lower=0)
+                        avg_gain = gain.ewm(com=13, adjust=False).mean().iloc[-1]
+                        avg_loss = loss.ewm(com=13, adjust=False).mean().iloc[-1]
+                        if avg_loss > 0:
+                            rs = avg_gain / avg_loss
+                            rsi = round(float(100 - 100 / (1 + rs)), 1)
+                        else:
+                            rsi = 100.0
+                    # Volume ratio
+                    if "Volume" in price_df.columns:
+                        vols = price_df["Volume"].dropna()
+                        if len(vols) >= 21:
+                            avg20 = float(vols.iloc[-21:-1].mean())
+                            if avg20 > 0:
+                                vol_ratio = round(float(vols.iloc[-1]) / avg20, 2)
+                except Exception:
+                    pass
+
+            # Fundamental fields from info dict
+            mktcap = info.get("marketCap")
+            pe = info.get("trailingPE") or info.get("forwardPE")
+            div_yield = info.get("dividendYield")
+            if div_yield:
+                div_yield = round(float(div_yield) * 100, 2)
+            sector = info.get("sector") or ""
+            industry = info.get("industry") or ""
+            company = info.get("shortName") or info.get("longName") or ticker
+            analyst_raw = info.get("recommendationKey") or ""
+            analyst_map = {
+                "strong_buy": "Strong Buy", "strongBuy": "Strong Buy",
+                "buy": "Buy", "hold": "Hold",
+                "sell": "Sell", "underperform": "Sell",
+                "strong_sell": "Sell",
+            }
+            analyst = analyst_map.get(analyst_raw, analyst_raw.title() if analyst_raw else "—")
+
+            # Use price from info if not available from price_df
+            if _np.isnan(price):
+                cp = info.get("currentPrice") or info.get("regularMarketPrice")
+                if cp:
+                    price = float(cp)
+
+            rows.append({
+                "ticker": ticker,
+                "company": company,
+                "sector": sector,
+                "industry": industry,
+                "price": price,
+                "mktcap": mktcap,
+                "pe": pe,
+                "divyld": div_yield,
+                "rsi": rsi,
+                "chg10d": chg10d,
+                "vol_ratio": vol_ratio,
+                "wk52hi_pct": wk52hi_pct,
+                "above_sma20": above_sma20,
+                "above_sma50": above_sma50,
+                "analyst": analyst,
+                "analyst_raw": analyst_raw,
+            })
+
+        self._se_raw_results = rows
+        self.after(0, self._se_apply_filters)
+        self._se_done()
+
+    def _se_done(self):
+        self._se_scanning = False
+        self._se_stop_flag = False
+        self.after(0, lambda: (
+            self._se_search_btn.config(text="  Search  ", bg=ACCENT, fg="#000"),
+            self._se_progress.pack_forget(),
+        ))
+
+    # ── Stock Explorer: filtering + display ──────────────────────────────
+
+    def _se_apply_filters(self, *_):
+        import math
+
+        def _flt(var):
+            v = var.get().strip()
+            return float(v) if v else None
+
+        mc_opt = self._se_mktcap_var.get()
+        sec_opt = self._se_sector_var.get()
+        ind_kw = self._se_industry_var.get().strip().lower()
+        price_min = _flt(self._se_price_min_var)
+        price_max = _flt(self._se_price_max_var)
+        pe_min = _flt(self._se_pe_min_var)
+        pe_max = _flt(self._se_pe_max_var)
+        div_min = _flt(self._se_div_min_var)
+        div_max = _flt(self._se_div_max_var)
+        w52_opt = self._se_w52_var.get()
+        vol_opt = self._se_volume_var.get()
+        analyst_opt = self._se_analyst_var.get()
+        rsi_min = _flt(self._se_rsi_min_var)
+        rsi_max = _flt(self._se_rsi_max_var)
+        chg_min = _flt(self._se_chg_min_var)
+        chg_max = _flt(self._se_chg_max_var)
+        need_sma20 = self._se_sma20_var.get()
+        need_sma50 = self._se_sma50_var.get()
+        need_elvol = self._se_elvol_var.get()
+
+        mc_ranges = {
+            "Mega ($200B+)":      (200e9, None),
+            "Large ($10B–200B)":  (10e9,  200e9),
+            "Mid ($2B–10B)":      (2e9,   10e9),
+            "Small ($300M–2B)":   (300e6, 2e9),
+            "Micro (<$300M)":     (None,  300e6),
+        }
+
+        analyst_keys = {
+            "Strong Buy": {"strong_buy", "strongBuy"},
+            "Buy":        {"buy"},
+            "Hold":       {"hold", "neutral"},
+            "Sell":       {"sell", "underperform", "strong_sell"},
+        }
+
+        filtered = []
+        for r in self._se_raw_results:
+            mc = r.get("mktcap")
+            price = r.get("price")
+            pe = r.get("pe")
+            div = r.get("divyld")
+            rsi = r.get("rsi")
+            chg10d = r.get("chg10d")
+            vr = r.get("vol_ratio")
+            wk52 = r.get("wk52hi_pct")
+
+            # Market cap
+            if mc_opt != "Any" and mc_opt in mc_ranges:
+                lo, hi = mc_ranges[mc_opt]
+                if mc is None:
+                    continue
+                if lo and mc < lo:
+                    continue
+                if hi and mc >= hi:
+                    continue
+
+            # Sector
+            if sec_opt != "Any":
+                if sec_opt.lower() not in (r.get("sector") or "").lower():
+                    continue
+
+            # Industry keyword
+            if ind_kw and ind_kw not in (r.get("industry") or "").lower():
+                continue
+
+            # Price
+            if price is None or (isinstance(price, float) and math.isnan(price)):
+                price_ok = price_min is None and price_max is None
+                if not price_ok:
+                    continue
+            else:
+                if price_min is not None and price < price_min:
+                    continue
+                if price_max is not None and price > price_max:
+                    continue
+
+            # P/E
+            if pe_min is not None or pe_max is not None:
+                if pe is None:
+                    continue
+                if pe_min is not None and pe < pe_min:
+                    continue
+                if pe_max is not None and pe > pe_max:
+                    continue
+
+            # Dividend yield
+            if div_min is not None or div_max is not None:
+                if div is None:
+                    continue
+                if div_min is not None and div < div_min:
+                    continue
+                if div_max is not None and div > div_max:
+                    continue
+
+            # 52W performance
+            if w52_opt != "Any" and wk52 is not None and not (isinstance(wk52, float) and math.isnan(wk52)):
+                if w52_opt == "Up YTD" and wk52 <= 0:
+                    continue
+                elif w52_opt == "Down YTD" and wk52 >= 0:
+                    continue
+                elif w52_opt == "Near 52W High (within 10%)" and wk52 < -10:
+                    continue
+                elif w52_opt == "Near 52W Low (within 10%)" and wk52 > -90:
+                    continue
+                elif w52_opt == "New 52W High This Week" and wk52 < -1:
+                    continue
+
+            # Volume
+            if vol_opt != "Any" and vr is not None:
+                if vol_opt == "High (>2x avg)" and vr < 2.0:
+                    continue
+                elif vol_opt == "Low (<0.5x avg)" and vr > 0.5:
+                    continue
+                elif vol_opt == "Normal" and (vr < 0.5 or vr > 2.0):
+                    continue
+
+            # Analyst rating
+            if analyst_opt != "Any":
+                keys = analyst_keys.get(analyst_opt, set())
+                if r.get("analyst_raw") not in keys:
+                    continue
+
+            # RSI
+            if rsi_min is not None or rsi_max is not None:
+                if rsi is None or (isinstance(rsi, float) and math.isnan(rsi)):
+                    continue
+                if rsi_min is not None and rsi < rsi_min:
+                    continue
+                if rsi_max is not None and rsi > rsi_max:
+                    continue
+
+            # 10D change
+            if chg_min is not None or chg_max is not None:
+                if chg10d is None or (isinstance(chg10d, float) and math.isnan(chg10d)):
+                    continue
+                if chg_min is not None and chg10d < chg_min:
+                    continue
+                if chg_max is not None and chg10d > chg_max:
+                    continue
+
+            # Momentum checkboxes
+            if need_sma20 and not r.get("above_sma20"):
+                continue
+            if need_sma50 and not r.get("above_sma50"):
+                continue
+            if need_elvol and (vr is None or vr < 1.2):
+                continue
+
+            filtered.append(r)
+
+        self._se_filtered_results = filtered
+        self._se_sort_and_populate()
+
+    def _se_apply_text_filter(self, *_):
+        kw = self._se_text_var.get().strip().lower()
+        if not kw:
+            self._se_sort_and_populate()
+            return
+        visible = [r for r in self._se_filtered_results
+                   if kw in r["ticker"].lower() or kw in r["company"].lower()]
+        self._se_populate_tree(visible)
+        self._se_count_lbl.config(
+            text=f"Showing {len(visible)} of {len(self._se_raw_results)} stocks"
+                 f"  ({len(self._se_filtered_results)} matched filters)")
+
+    def _se_sort_by(self, col: str):
+        if self._se_sort_col == col:
+            self._se_sort_asc = not self._se_sort_asc
+        else:
+            self._se_sort_col = col
+            self._se_sort_asc = True
+        self._se_sort_and_populate()
+
+    def _se_sort_and_populate(self):
+        import math
+
+        col = self._se_sort_col
+        asc = self._se_sort_asc
+
+        def _key(r):
+            v = r.get(col)
+            if v is None or (isinstance(v, float) and math.isnan(v)):
+                return (1, "")
+            if isinstance(v, (int, float)):
+                return (0, v)
+            return (0, str(v).lower())
+
+        sorted_rows = sorted(self._se_filtered_results, key=_key, reverse=not asc)
+        kw = self._se_text_var.get().strip().lower()
+        visible = ([r for r in sorted_rows
+                    if kw in r["ticker"].lower() or kw in r["company"].lower()]
+                   if kw else sorted_rows)
+        self._se_populate_tree(visible)
+        total = len(self._se_raw_results)
+        self._se_count_lbl.config(
+            text=f"Showing {len(visible)} of {total} stocks"
+                 + (f"  ({len(self._se_filtered_results)} matched filters)"
+                    if len(visible) != len(self._se_filtered_results) else ""))
+
+    def _se_populate_tree(self, rows: list):
+        import math
+
+        self._se_tree.delete(*self._se_tree.get_children())
+        for r in rows:
+            def _fmt(v, decimals=2, suffix=""):
+                if v is None or (isinstance(v, float) and math.isnan(v)):
+                    return "—"
+                return f"{v:.{decimals}f}{suffix}"
+
+            def _fmt_mc(v):
+                if v is None:
+                    return "—"
+                if v >= 1e12:
+                    return f"${v/1e12:.1f}T"
+                if v >= 1e9:
+                    return f"${v/1e9:.1f}B"
+                if v >= 1e6:
+                    return f"${v/1e6:.1f}M"
+                return f"${v:,.0f}"
+
+            price_str = _fmt(r.get("price"), 2)
+            chg = r.get("chg10d")
+            rsi_v = r.get("rsi")
+
+            chg_str = _fmt(chg, 2, "%")
+            rsi_str = _fmt(rsi_v, 1)
+
+            # Determine row tag based on chg10d and RSI
+            if chg is not None and not (isinstance(chg, float) and math.isnan(chg)):
+                row_tag = "pos" if chg > 0 else "neg"
+            else:
+                row_tag = ""
+            # RSI coloring overrides if RSI is notable
+            if rsi_v is not None and not (isinstance(rsi_v, float) and math.isnan(rsi_v)):
+                if rsi_v > 80:
+                    row_tag = "rsi_hot"
+                elif 55 <= rsi_v <= 75:
+                    row_tag = "rsi_good"
+                elif rsi_v < 45:
+                    row_tag = "rsi_low"
+
+            self._se_tree.insert("", "end", tags=(row_tag,) if row_tag else (), values=(
+                r["ticker"],
+                r["company"],
+                r.get("sector") or "—",
+                price_str,
+                _fmt_mc(r.get("mktcap")),
+                _fmt(r.get("pe"), 1),
+                _fmt(r.get("divyld"), 2, "%"),
+                rsi_str,
+                chg_str,
+                _fmt(r.get("vol_ratio"), 2, "x"),
+                _fmt(r.get("wk52hi_pct"), 1, "%"),
+                r.get("analyst") or "—",
+            ))
+
+    def _se_on_row_click(self, event):
+        item = self._se_tree.identify_row(event.y)
+        if not item:
+            return
+        vals = self._se_tree.item(item, "values")
+        if not vals:
+            return
+        ticker = vals[0]
+        self._ticker_var.set(ticker)
+        self._nb.select(self._tab_dash)
+        self._run_analysis()
+
+    def _se_reset_filters(self):
+        self._se_mktcap_var.set("Any")
+        self._se_sector_var.set("Any")
+        self._se_industry_var.set("")
+        self._se_price_min_var.set("")
+        self._se_price_max_var.set("")
+        self._se_pe_min_var.set("")
+        self._se_pe_max_var.set("")
+        self._se_div_min_var.set("")
+        self._se_div_max_var.set("")
+        self._se_w52_var.set("Any")
+        self._se_volume_var.set("Any")
+        self._se_analyst_var.set("Any")
+        self._se_rsi_min_var.set("")
+        self._se_rsi_max_var.set("")
+        self._se_chg_min_var.set("")
+        self._se_chg_max_var.set("")
+        self._se_sma20_var.set(False)
+        self._se_sma50_var.set(False)
+        self._se_elvol_var.set(False)
+        self._se_text_var.set("")
+        if self._se_raw_results:
+            self._se_apply_filters()
+
+    def _se_export_csv(self):
+        import csv as _csv_mod
+        import datetime as _dt_mod
+        kw = self._se_text_var.get().strip().lower()
+        rows = ([r for r in self._se_filtered_results
+                 if kw in r["ticker"].lower() or kw in r["company"].lower()]
+                if kw else list(self._se_filtered_results))
+        if not rows:
+            return
+        fname = os.path.join(
+            os.path.expanduser("~"),
+            f"stock_explorer_{_dt_mod.date.today().isoformat()}.csv")
+        try:
+            with open(fname, "w", newline="", encoding="utf-8") as fh:
+                writer = _csv_mod.DictWriter(fh, fieldnames=[
+                    "ticker", "company", "sector", "industry",
+                    "price", "mktcap", "pe", "divyld",
+                    "rsi", "chg10d", "vol_ratio", "wk52hi_pct",
+                    "above_sma20", "above_sma50", "analyst"])
+                writer.writeheader()
+                for r in rows:
+                    writer.writerow({k: r.get(k, "") for k in writer.fieldnames})
+            self._se_count_lbl.config(
+                text=f"Exported {len(rows)} rows → {fname}", fg=GREEN_C)
+        except Exception as exc:
+            self._se_count_lbl.config(text=f"Export failed: {exc}", fg=RED_C)
 
 
 # ╔════════════════════════════════════════════════════════════════════╗
