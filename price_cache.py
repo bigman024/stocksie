@@ -1,0 +1,412 @@
+"""
+price_cache.py — PostgreSQL-backed price data cache for the momentum screener.
+
+Uses the same DATABASE_URL / psycopg2 connection pattern as api.py.
+All functions fall back to direct yfinance fetches if the database is unavailable.
+"""
+
+import os
+import json
+import logging
+import datetime as dt
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+import yfinance as yf
+
+logger = logging.getLogger(__name__)
+
+# ── Config ─────────────────────────────────────────────────────────────────
+
+_CONFIG_PATH = Path(__file__).with_name("config.json")
+
+def _load_config() -> dict:
+    try:
+        if _CONFIG_PATH.exists():
+            return json.loads(_CONFIG_PATH.read_text())
+    except Exception:
+        pass
+    return {}
+
+def _save_config(data: dict) -> None:
+    try:
+        existing = _load_config()
+        existing.update(data)
+        _CONFIG_PATH.write_text(json.dumps(existing, indent=2))
+    except Exception:
+        pass
+
+def get_cache_ttl_hours() -> float:
+    return float(_load_config().get("cache_ttl_hours", 24))
+
+def is_cache_enabled() -> bool:
+    return bool(_load_config().get("cache_enabled", True))
+
+# Ensure config has cache keys on first import
+def _ensure_config_defaults():
+    cfg = _load_config()
+    changed = False
+    if "cache_ttl_hours" not in cfg:
+        cfg["cache_ttl_hours"] = 24
+        changed = True
+    if "cache_enabled" not in cfg:
+        cfg["cache_enabled"] = True
+        changed = True
+    if changed:
+        try:
+            _CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+        except Exception:
+            pass
+
+_ensure_config_defaults()
+
+# ── Database connection ─────────────────────────────────────────────────────
+
+_db_pool = None
+
+def _get_pool():
+    global _db_pool
+    if _db_pool is not None:
+        return _db_pool
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        return None
+    try:
+        import psycopg2.pool
+        _db_pool = psycopg2.pool.ThreadedConnectionPool(1, 5, db_url)
+        logger.info("price_cache: DB pool created")
+        _init_schema()
+    except Exception as exc:
+        logger.warning("price_cache: DB pool creation failed: %s", exc)
+    return _db_pool
+
+
+def _init_schema() -> None:
+    pool = _get_pool()
+    if not pool:
+        return
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS price_cache (
+                    ticker      TEXT NOT NULL,
+                    date        DATE NOT NULL,
+                    open        FLOAT,
+                    high        FLOAT,
+                    low         FLOAT,
+                    close       FLOAT,
+                    volume      BIGINT,
+                    updated_at  TIMESTAMP DEFAULT NOW(),
+                    PRIMARY KEY (ticker, date)
+                )
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_price_cache_ticker
+                ON price_cache(ticker)
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_price_cache_date
+                ON price_cache(date)
+            """)
+        conn.commit()
+        logger.info("price_cache: schema ready")
+    except Exception as exc:
+        logger.warning("price_cache: schema init failed: %s", exc)
+        conn.rollback()
+    finally:
+        pool.putconn(conn)
+
+
+# ── Staleness check ─────────────────────────────────────────────────────────
+
+def _cache_cutoff() -> dt.datetime:
+    """Return the datetime before which cached data is considered stale."""
+    ttl = dt.timedelta(hours=get_cache_ttl_hours())
+    now = dt.datetime.utcnow()
+    # On weekends, treat Friday close as acceptable
+    weekday = now.weekday()
+    if weekday == 5:  # Saturday
+        now -= dt.timedelta(days=1)
+    elif weekday == 6:  # Sunday
+        now -= dt.timedelta(days=2)
+    return now - ttl
+
+
+def _is_ticker_fresh(ticker: str, pool) -> bool:
+    """Return True if this ticker has rows updated after the cache cutoff."""
+    conn = pool.getconn()
+    try:
+        cutoff = _cache_cutoff()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM price_cache WHERE ticker = %s "
+                "AND updated_at > %s LIMIT 1",
+                (ticker, cutoff),
+            )
+            return cur.fetchone() is not None
+    except Exception:
+        return False
+    finally:
+        pool.putconn(conn)
+
+
+# ── Read from cache ─────────────────────────────────────────────────────────
+
+def _read_cached(ticker: str, period: str, pool) -> Optional[pd.DataFrame]:
+    """Return a DataFrame from the cache, or None if not enough data."""
+    conn = pool.getconn()
+    try:
+        days_back = _period_to_days(period) + 10  # small buffer
+        since = dt.date.today() - dt.timedelta(days=days_back)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT date, open, high, low, close, volume "
+                "FROM price_cache "
+                "WHERE ticker = %s AND date >= %s "
+                "ORDER BY date ASC",
+                (ticker, since),
+            )
+            rows = cur.fetchall()
+        if not rows:
+            return None
+        df = pd.DataFrame(rows, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
+        df["Date"] = pd.to_datetime(df["Date"])
+        df.set_index("Date", inplace=True)
+        return df
+    except Exception as exc:
+        logger.debug("price_cache read error for %s: %s", ticker, exc)
+        return None
+    finally:
+        pool.putconn(conn)
+
+
+def _period_to_days(period: str) -> int:
+    unit = period[-1].lower()
+    val = int(period[:-1])
+    return {"d": val, "mo": val * 31, "y": val * 365}.get(unit, 60)
+
+
+# ── Write to cache ──────────────────────────────────────────────────────────
+
+def update_price_cache(ticker: str, df: pd.DataFrame) -> None:
+    """Upsert DataFrame rows into price_cache for the given ticker."""
+    if df is None or df.empty:
+        return
+    pool = _get_pool()
+    if not pool:
+        return
+    conn = pool.getconn()
+    try:
+        rows = []
+        for idx, row in df.iterrows():
+            date = idx.date() if hasattr(idx, "date") else idx
+            rows.append((
+                ticker, date,
+                _safe_float(row.get("Open")),
+                _safe_float(row.get("High")),
+                _safe_float(row.get("Low")),
+                _safe_float(row.get("Close")),
+                _safe_int(row.get("Volume")),
+            ))
+        if not rows:
+            return
+        with conn.cursor() as cur:
+            from psycopg2.extras import execute_values
+            execute_values(cur, """
+                INSERT INTO price_cache (ticker, date, open, high, low, close, volume, updated_at)
+                VALUES %s
+                ON CONFLICT (ticker, date) DO UPDATE SET
+                    open       = EXCLUDED.open,
+                    high       = EXCLUDED.high,
+                    low        = EXCLUDED.low,
+                    close      = EXCLUDED.close,
+                    volume     = EXCLUDED.volume,
+                    updated_at = NOW()
+            """, rows)
+        conn.commit()
+        logger.debug("price_cache: upserted %d rows for %s", len(rows), ticker)
+    except Exception as exc:
+        logger.warning("price_cache upsert failed for %s: %s", ticker, exc)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        pool.putconn(conn)
+
+
+def _safe_float(v) -> Optional[float]:
+    try:
+        return None if v is None or (hasattr(v, "__class__") and str(v) == "nan") else float(v)
+    except Exception:
+        return None
+
+
+def _safe_int(v) -> Optional[int]:
+    try:
+        return None if v is None else int(v)
+    except Exception:
+        return None
+
+
+# ── Public API ──────────────────────────────────────────────────────────────
+
+def get_cached_price_data(ticker: str, period: str = "60d") -> pd.DataFrame:
+    """
+    Return price DataFrame for ticker. Reads from cache if fresh, else
+    fetches from yfinance, stores to cache, and returns.
+    Falls back to direct yfinance fetch if DB unavailable.
+    """
+    if not is_cache_enabled():
+        return _fetch_yf(ticker, period)
+
+    pool = _get_pool()
+    if pool and _is_ticker_fresh(ticker, pool):
+        df = _read_cached(ticker, period, pool)
+        if df is not None and len(df) >= 10:
+            return df
+
+    df = _fetch_yf(ticker, period)
+    if pool and df is not None and not df.empty:
+        update_price_cache(ticker, df)
+    return df
+
+
+def _fetch_yf(ticker: str, period: str) -> pd.DataFrame:
+    try:
+        df = yf.download(ticker, period=period, progress=False,
+                         auto_adjust=True, interval="1d")
+        return df if df is not None else pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
+
+
+def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
+    """
+    Return {ticker: DataFrame} for all tickers.
+    Serves fresh tickers from cache; batch-downloads stale/missing ones from yfinance.
+    Falls back to a full yfinance batch if DB unavailable.
+    """
+    if not tickers:
+        return {}
+
+    if not is_cache_enabled():
+        return _bulk_yf_download(tickers, period)
+
+    pool = _get_pool()
+    if not pool:
+        return _bulk_yf_download(tickers, period)
+
+    # Classify tickers
+    fresh, stale = [], []
+    for t in tickers:
+        (fresh if _is_ticker_fresh(t, pool) else stale).append(t)
+
+    print(f"Cache: {len(fresh)} fresh, {len(stale)} downloading from Yahoo Finance...")
+
+    # Batch-download stale tickers
+    stale_data: dict = {}
+    if stale:
+        try:
+            raw = yf.download(
+                " ".join(stale), period=period,
+                group_by="ticker", auto_adjust=True,
+                threads=True, progress=False,
+            )
+            stale_data = _split_batch(raw, stale)
+        except Exception as exc:
+            logger.warning("bulk yf.download failed: %s — trying individually", exc)
+            stale_data = {}
+
+        # Upsert downloaded data to cache
+        for t, df in stale_data.items():
+            if df is not None and not df.empty:
+                update_price_cache(t, df)
+
+        # For stale tickers that didn't come back in batch, try individually
+        for t in stale:
+            if t not in stale_data or stale_data[t] is None or stale_data[t].empty:
+                stale_data[t] = get_cached_price_data(t, period)
+
+    # Read fresh tickers from cache
+    result: dict = {}
+    for t in fresh:
+        df = _read_cached(t, period, pool)
+        result[t] = df if (df is not None and not df.empty) else stale_data.get(t, pd.DataFrame())
+
+    result.update(stale_data)
+    return result
+
+
+def _bulk_yf_download(tickers: list, period: str) -> dict:
+    """Direct yfinance batch download with no caching."""
+    try:
+        raw = yf.download(
+            " ".join(tickers), period=period,
+            group_by="ticker", auto_adjust=True,
+            threads=True, progress=False,
+        )
+        return _split_batch(raw, tickers)
+    except Exception:
+        return {t: pd.DataFrame() for t in tickers}
+
+
+def _split_batch(raw: pd.DataFrame, tickers: list) -> dict:
+    """Split a group_by='ticker' batch download result into per-ticker DataFrames."""
+    result = {}
+    if raw is None or raw.empty:
+        return {t: pd.DataFrame() for t in tickers}
+    try:
+        if isinstance(raw.columns, pd.MultiIndex):
+            lvl0 = set(raw.columns.get_level_values(0))
+            lvl1 = set(raw.columns.get_level_values(1))
+            for t in tickers:
+                try:
+                    if t in lvl0:
+                        df = raw[t].copy()
+                    elif t in lvl1:
+                        df = raw.xs(t, axis=1, level=1).copy()
+                    else:
+                        df = pd.DataFrame()
+                    result[t] = df if not df.empty else pd.DataFrame()
+                except Exception:
+                    result[t] = pd.DataFrame()
+        else:
+            # Single ticker returned without MultiIndex
+            for t in tickers:
+                result[t] = raw.copy()
+    except Exception:
+        return {t: pd.DataFrame() for t in tickers}
+    return result
+
+
+def get_cache_stats(tickers: list) -> dict:
+    """Return {"fresh": int, "stale": int, "missing": int} for a list of tickers."""
+    pool = _get_pool()
+    if not pool:
+        return {"fresh": 0, "stale": 0, "missing": len(tickers)}
+    fresh_count = stale_count = missing_count = 0
+    cutoff = _cache_cutoff()
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            for t in tickers:
+                cur.execute(
+                    "SELECT MAX(updated_at) FROM price_cache WHERE ticker = %s",
+                    (t,),
+                )
+                row = cur.fetchone()
+                if row and row[0]:
+                    if row[0] > cutoff:
+                        fresh_count += 1
+                    else:
+                        stale_count += 1
+                else:
+                    missing_count += 1
+    except Exception:
+        missing_count = len(tickers)
+    finally:
+        pool.putconn(conn)
+    return {"fresh": fresh_count, "stale": stale_count, "missing": missing_count}

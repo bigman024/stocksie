@@ -18054,20 +18054,40 @@ class StockPredictorApp(tk.Tk):
             t0 = dt.datetime.now()
             total = len(universe)
             _timed_out = [False]
-            self.after(0, lambda: (
+            # Show cache stats before download starts
+            try:
+                from price_cache import get_cache_stats
+                _stats = get_cache_stats(universe)
+                _cache_txt = (f"Cache: {_stats['fresh']} fresh, "
+                              f"{_stats['stale']} stale, {_stats['missing']} missing")
+            except Exception:
+                _cache_txt = ""
+            self.after(0, lambda ct=_cache_txt, n=total: (
                 self._ms_mom_status_lbl.config(text="🔄 Downloading price data...", fg=ORANGE_C),
-                self._ms_progress_lbl.config(text=f"Downloading price data for {total} tickers..."),
-                (self._ms_progress_bar.config(maximum=total),
+                self._ms_progress_lbl.config(text=f"Downloading price data for {n} tickers..."),
+                self._ms_universe_lbl.config(
+                    text=self._ms_universe_lbl.cget("text").split(" | Cache:")[0]
+                         + (f" | {ct}" if ct else ""),
+                    fg=DIM,
+                ) if ct and getattr(self, "_ms_universe_lbl", None) else None,
+                (self._ms_progress_bar.config(maximum=n),
                  self._ms_progress_bar.config(value=0))
                 if getattr(self, "_ms_progress_bar", None) else None,
             ))
             try:
-                batch_raw = yf.download(
-                    " ".join(universe), period="60d",
-                    group_by="ticker", auto_adjust=True,
-                    threads=True, progress=False)
+                from price_cache import bulk_cache_universe
+                _bulk_data = bulk_cache_universe(universe, period="60d")
             except Exception:
-                batch_raw = None
+                _bulk_data = None
+                try:
+                    _raw_fallback = yf.download(
+                        " ".join(universe), period="60d",
+                        group_by="ticker", auto_adjust=True,
+                        threads=True, progress=False)
+                    from price_cache import _split_batch
+                    _bulk_data = _split_batch(_raw_fallback, universe)
+                except Exception:
+                    _bulk_data = {}
 
             _done_count = [0]
             _done_lock = threading.Lock()
@@ -18077,21 +18097,10 @@ class StockPredictorApp(tk.Tk):
             def _fetch_one_mom(ticker):
                 try:
                     price_df = None
-                    if batch_raw is not None and not batch_raw.empty:
-                        try:
-                            if isinstance(batch_raw.columns, pd.MultiIndex):
-                                if ticker in batch_raw.columns.get_level_values(0):
-                                    price_df = batch_raw[ticker].copy()
-                                    if price_df.empty:
-                                        price_df = None
-                                else:
-                                    lvl1 = batch_raw.columns.get_level_values(1)
-                                    if ticker in lvl1:
-                                        price_df = batch_raw.xs(ticker, axis=1, level=1).copy()
-                            else:
-                                price_df = batch_raw.copy()
-                        except Exception:
-                            price_df = None
+                    if _bulk_data:
+                        df_c = _bulk_data.get(ticker)
+                        if df_c is not None and not df_c.empty:
+                            price_df = df_c.copy()
                     return _compute_momentum_signals(ticker, price_df=price_df)
                 except Exception:
                     return None
