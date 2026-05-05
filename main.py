@@ -11454,20 +11454,57 @@ class StockPredictorApp(tk.Tk):
                     import time as _time
                     from llm_clients import create_llm_client
                     _t0 = _time.time()
-                    client = create_llm_client("anthropic", max_tokens=1500,
+                    client = create_llm_client("anthropic", max_tokens=2000,
                                                api_key=_api_key or None)
+                    _cur_ticker = (self._ticker or "").strip().upper()
+                    _cur_info = self._last_info or {}
+                    _ticker_ctx = ""
+                    if _cur_ticker:
+                        _name = _cur_info.get("name") or _cur_info.get("shortName") or _cur_ticker
+                        _sector = _cur_info.get("sector") or "N/A"
+                        _industry = _cur_info.get("industry") or "N/A"
+                        _price = _cur_info.get("currentPrice") or _cur_info.get("regularMarketPrice") or 0
+                        _pe = _cur_info.get("trailingPE") or _cur_info.get("pe_ratio") or "N/A"
+                        _mkt_cap = _cur_info.get("marketCap") or _cur_info.get("market_cap") or 0
+                        _summary = (_cur_info.get("long_business_summary") or _cur_info.get("longBusinessSummary") or "")[:600]
+                        _ticker_ctx = (
+                            f"\n\nCURRENTLY LOADED TICKER: {_cur_ticker} ({_name})"
+                            f"\n  Sector: {_sector} | Industry: {_industry}"
+                            f"\n  Price: ${_price:.2f}" if _price else f"\n  Price: N/A"
+                        )
+                        if _pe != "N/A":
+                            _ticker_ctx += f" | P/E: {_pe:.1f}" if isinstance(_pe, float) else f" | P/E: {_pe}"
+                        if _mkt_cap:
+                            _ticker_ctx += f" | Mkt Cap: ${_mkt_cap/1e9:.1f}B" if _mkt_cap >= 1e9 else f" | Mkt Cap: ${_mkt_cap/1e6:.0f}M"
+                        if _summary:
+                            _ticker_ctx += f"\n  About: {_summary}"
                     system_prompt = (
-                        "You are an expert stock market analyst and financial advisor. "
-                        "Recommend specific stocks, ETFs, or sectors based on your knowledge. "
-                        "Always include ticker symbols. Be concise and actionable. "
-                        "At the end add a short '**Summary:**' (1-3 sentences)."
+                        "You are Bibi Netanyahu, a sharp and opinionated stock market analyst embedded inside a desktop stock screener app. "
+                        "You have full knowledge of this app and can help users understand and use it.\n\n"
+                        "ABOUT THIS APP:\n"
+                        "This is a Tkinter desktop stock screener with the following tabs and features:\n"
+                        "- Dashboard/Overview: Search & Analyze a ticker to load price charts, signal breakdown (momentum, valuation, sentiment, insider, quant), about section, and earnings data.\n"
+                        "- Screener tab: Filter stocks by sector, industry, market cap, P/E, beta, and other fundamental criteria.\n"
+                        "- Momentum Filter tab: Scans the watchlist for momentum setups using RSI, SMA20/50, volume ratio, and 10-day price change. Has sector/industry columns and LLM-powered AI verdicts (BUY/PASS/WAIT).\n"
+                        "- AI Analyst tab: LLM-driven momentum analysis with web search for catalysts and news.\n"
+                        "- Shortlist tab: Tracks your best setups with entry/stop/target levels and AI evaluation.\n"
+                        "- Quant Brain: Statistical edge analysis, risk metrics (Sharpe, Sortino, VaR, max drawdown), Kelly criterion, market regime detection, and factor exposure.\n"
+                        "- Signal Breakdown: Composite score from momentum, valuation (DCF, P/E, EV/EBITDA, Graham, PEG, P/FCF, P/B), insider activity, sentiment, and quant metrics.\n"
+                        "- Price data: Pulled from Polygon.io (bulk OHLCV) with yfinance as fallback, cached in SQLite.\n"
+                        "- Fundamentals: Fetched from Yahoo Finance, cached on disk for 7 days to avoid rate limits. SEC EDGAR used as fallback for business descriptions.\n"
+                        "- Insider data: SEC EDGAR Form 4 filings + Yahoo Finance insider transactions.\n"
+                        "- Chat (you): This chat tab. You are the AI assistant for this app.\n\n"
+                        "HOW TO USE THE APP:\n"
+                        "1. Type a ticker in the search box and click Search & Analyze (or press Enter).\n"
+                        "2. The app loads price history, fundamentals, signals, quant brain, and about info.\n"
+                        "3. Use the Momentum Filter to scan your watchlist for setups.\n"
+                        "4. Add promising tickers to the Shortlist and let the AI Analyst evaluate them.\n"
+                        "5. The Screener lets you filter the full watchlist by fundamentals.\n\n"
+                        "Be direct, opinionated, and helpful. Answer questions about the app or about stocks/markets. "
+                        "If the user is asking about a specific ticker, use the context below."
+                        + _ticker_ctx
                     )
-                    if _web_enabled_snapshot:
-                        ticker_ctx = (self._ticker or "").strip().upper()
-                        web_ctx = _chat_web_search(user_text, ticker_ctx)
-                        if web_ctx:
-                            system_prompt += "\n\n[WEB SEARCH RESULTS — use these to inform your answer]\n" + web_ctx
-                    history = _messages_snapshot[:-1][-4:]
+                    history = _messages_snapshot[:-1][-6:]
                     messages = history + [{"role": "user", "content": user_text}]
                     response = client.chat_messages(system_prompt, messages)
                     _elapsed = round(_time.time() - _t0, 1)
