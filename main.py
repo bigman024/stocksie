@@ -7766,19 +7766,47 @@ def _compute_raw_momentum_metrics(ticker: str, price_df=None, info: dict = None)
         return None
 
 
-def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
-    """Call Anthropic claude-opus-4-7 with web_search to evaluate a momentum stock.
-    Returns (verdict, score, catalyst, rationale, risk).
-    verdict: 'BUY' | 'PASS' | 'WAIT'
-    score: int 1-10
+def _llm_call(prompt: str, max_tokens: int = 512, use_web_search: bool = True) -> str:
+    """Route an LLM call through llm_clients.py using whichever API key is configured.
+    Tries Anthropic with web_search first (best for real-time data), falls back to
+    any other configured provider without web_search.
+    Returns the raw text response, or '' on failure.
     """
-    import anthropic as _anthropic
-    import os
+    import os as _os
+    try:
+        from llm_clients import create_llm_client, default_provider_from_env
+    except Exception:
+        return ""
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        return "PASS", 5, "no ANTHROPIC_API_KEY set", "Set ANTHROPIC_API_KEY to enable Claude analysis.", "n/a"
+    provider = default_provider_from_env()
+    if not provider:
+        return ""
 
+    # Anthropic with web_search tool for real-time news data
+    if use_web_search and provider == "anthropic" and _os.environ.get("ANTHROPIC_API_KEY"):
+        try:
+            import anthropic as _ant
+            client = _ant.Anthropic(api_key=_os.environ["ANTHROPIC_API_KEY"])
+            msg = client.messages.create(
+                model="claude-opus-4-7",
+                max_tokens=max_tokens,
+                tools=[{"type": "web_search_20250305", "name": "web_search"}],
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return "".join(b.text for b in (msg.content or []) if hasattr(b, "text")).strip()
+        except Exception:
+            pass  # fall through to plain LLM call
+
+    # Plain LLM call via any configured provider (no web_search)
+    try:
+        llm = create_llm_client(provider=provider, thinking="deep", max_tokens=max_tokens)
+        return llm.chat("You are a concise stock market analyst. Follow the exact output format requested.", prompt)
+    except Exception:
+        return ""
+
+
+def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
+    """Evaluate a momentum stock via LLM. Returns (verdict, score, catalyst, rationale, risk)."""
     prompt = (
         f"Stock: {ticker} ({company_name}), Sector: {sigs.get('sector', 'Unknown')}\n"
         f"Pre-computed signals:\n"
@@ -7788,8 +7816,8 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
         f"  Price vs SMA50: {'above' if sigs.get('above_sma50') else 'below'} (SMA50=${sigs.get('sma50', 0):.2f})\n"
         f"  Relative volume vs 20-day avg: {sigs.get('vol_ratio', 1.0):.1f}x\n"
         f"  Last price: ${sigs.get('last_price', 0):.2f}\n\n"
-        f"Use web search to find any recent news, earnings, product launches, or catalysts "
-        f"for {ticker} in the past 2 weeks. Then respond in this exact format:\n"
+        f"Search for recent news, earnings, or catalysts for {ticker} in the past 2 weeks. "
+        f"Respond in this exact format:\n"
         f"VERDICT: BUY or PASS or WAIT\n"
         f"SCORE: X (integer 1-10, where 10 = strongest momentum setup)\n"
         f"CATALYST: one sentence, or 'none identified'\n"
@@ -7797,18 +7825,11 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
         f"KEY RISK: one sentence\n"
     )
 
-    client = _anthropic.Anthropic(api_key=api_key)
-    msg = client.messages.create(
-        model="claude-opus-4-7",
-        max_tokens=512,
-        tools=[{"type": "web_search_20250305", "name": "web_search"}],
-        messages=[{"role": "user", "content": prompt}],
-    )
-    raw = "".join(
-        block.text for block in (msg.content or []) if hasattr(block, "text")
-    ).strip()
-
+    raw = _llm_call(prompt, max_tokens=512)
     verdict, score, catalyst, rationale, risk = "PASS", 5, "none identified", "", "n/a"
+    if not raw:
+        return verdict, score, "No LLM provider configured", "Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY in .env", risk
+
     for line in raw.splitlines():
         l = line.strip()
         if l.upper().startswith("VERDICT:"):
@@ -7831,44 +7852,27 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
 
 
 def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float, screeners: list):
-    """Call Anthropic claude-opus-4-7 with web_search to evaluate a shortlisted ticker.
-    Returns (verdict, catalyst, entry, stop, target).
-    verdict: 'BUY' | 'PASS' | 'WAIT'
-    """
-    import anthropic as _anthropic
-    import os
-
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        return "PASS", "no ANTHROPIC_API_KEY set", entry, stop, target
-
+    """Evaluate a shortlisted ticker via LLM. Returns (verdict, catalyst, entry, stop, target)."""
     screener_list = ", ".join(screeners) if screeners else "momentum filter"
     prompt = (
         f"Stock: {ticker}\n"
-        f"This ticker appeared in these momentum screeners: {screener_list}.\n"
-        f"Pre-computed trade levels: Entry=${entry:.2f}, Stop=${stop:.2f} (-4%), Target=${target:.2f} (+8%).\n\n"
-        f"Use web search to find any recent news, earnings, or catalysts for {ticker} in the past 2 weeks. "
-        f"Then evaluate whether this is a good 1-2 week momentum trade and respond in this exact format:\n"
+        f"Appeared in momentum screeners: {screener_list}.\n"
+        f"Trade levels: Entry=${entry:.2f}, Stop=${stop:.2f} (-4%), Target=${target:.2f} (+8%).\n\n"
+        f"Search for recent news or catalysts for {ticker} in the past 2 weeks. "
+        f"Evaluate whether this is a good 1-2 week momentum trade. Respond in this exact format:\n"
         f"VERDICT: BUY or PASS or WAIT\n"
         f"CATALYST: one sentence describing the key catalyst, or 'none identified'\n"
-        f"ENTRY: suggested entry price (use the pre-computed value unless you have a strong reason to adjust)\n"
-        f"STOP: suggested stop price (use the pre-computed value unless you have a strong reason to adjust)\n"
-        f"TARGET: suggested target price (use the pre-computed value unless you have a strong reason to adjust)\n"
+        f"ENTRY: suggested entry price\n"
+        f"STOP: suggested stop price\n"
+        f"TARGET: suggested target price\n"
     )
 
-    client = _anthropic.Anthropic(api_key=api_key)
-    msg = client.messages.create(
-        model="claude-opus-4-7",
-        max_tokens=400,
-        tools=[{"type": "web_search_20250305", "name": "web_search"}],
-        messages=[{"role": "user", "content": prompt}],
-    )
-    raw = "".join(
-        block.text for block in (msg.content or []) if hasattr(block, "text")
-    ).strip()
-
+    raw = _llm_call(prompt, max_tokens=400)
     verdict, catalyst = "PASS", "none identified"
     out_entry, out_stop, out_target = entry, stop, target
+    if not raw:
+        return verdict, "No LLM provider configured", out_entry, out_stop, out_target
+
     for line in raw.splitlines():
         l = line.strip()
         if l.upper().startswith("VERDICT:"):
@@ -17346,8 +17350,6 @@ class StockPredictorApp(tk.Tk):
 
         def _retry_worker():
             def _call_batch(sector_names):
-                import anthropic as _ant
-                _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
                 _sec_list = ", ".join(sector_names)
                 _prompt = (
                     f"Today is {_today.strftime('%Y-%m-%d')}. Search for the most important sector-moving news "
@@ -17355,12 +17357,7 @@ class StockPredictorApp(tk.Tk):
                     f"and one sentence catalyst: {_sec_list}. "
                     f"Format each line exactly as: SECTOR|SCORE|CATALYST"
                 )
-                _msg = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).messages.create(
-                    model="claude-opus-4-7", max_tokens=400,
-                    tools=[{"type": "web_search_20250305", "name": "web_search"}],
-                    messages=[{"role": "user", "content": _prompt}],
-                )
-                return "".join(b.text for b in _msg.content if hasattr(b, "text"))
+                return _llm_call(_prompt, max_tokens=400, use_web_search=True)
 
             news_scores = {}
             news_catalysts = {}
@@ -17582,8 +17579,6 @@ class StockPredictorApp(tk.Tk):
                             "Communications", "Materials")
 
                 def _call_batch(sector_names):
-                    import anthropic as _ant
-                    _client = _ant.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
                     _today_str = _today.strftime("%Y-%m-%d")
                     _sec_list = ", ".join(sector_names)
                     _prompt = (
@@ -17592,13 +17587,7 @@ class StockPredictorApp(tk.Tk):
                         f"and one sentence catalyst: {_sec_list}. "
                         f"Format each line exactly as: SECTOR|SCORE|CATALYST"
                     )
-                    _msg = _client.messages.create(
-                        model="claude-opus-4-7",
-                        max_tokens=400,
-                        tools=[{"type": "web_search_20250305", "name": "web_search"}],
-                        messages=[{"role": "user", "content": _prompt}],
-                    )
-                    return "".join(b.text for b in _msg.content if hasattr(b, "text"))
+                    return _llm_call(_prompt, max_tokens=400, use_web_search=True)
 
                 news_scores = {s: 0 for s in SECTOR_ETFS}
                 news_catalysts = {s: "" for s in SECTOR_ETFS}
