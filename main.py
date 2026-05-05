@@ -7646,8 +7646,12 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
 
         if isinstance(price_df.columns, pd.MultiIndex):
             price_df = _flatten_yf_df(price_df)
-        close = price_df["Close"].squeeze()
-        volume = price_df["Volume"].squeeze()
+        close = price_df["Close"].squeeze().dropna()
+        volume = price_df["Volume"].squeeze().dropna()
+
+        if len(close) < 55:
+            print(f"[FILTER] {ticker} rejected: only {len(close)} non-NaN close rows (need 55)")
+            return None
 
         # 10-day price change (-5% to +60% — wide enough for any market)
         if len(close) < 11:
@@ -18270,10 +18274,6 @@ class StockPredictorApp(tk.Tk):
                 except Exception:
                     _bulk_data = {}
 
-            print(f"[MOM DEBUG] _bulk_data type={type(_bulk_data)} len={len(_bulk_data) if _bulk_data else 0}")
-            if _bulk_data:
-                first = next(iter(_bulk_data.items()))
-                print(f"[MOM DEBUG] first ticker={first[0]} df columns={list(first[1].columns) if first[1] is not None and not first[1].empty else 'empty'}")
             _with_data = sum(1 for t in universe if _bulk_data and _bulk_data.get(t) is not None and not _bulk_data.get(t).empty)
             _with_enough = sum(1 for t in universe if _bulk_data and _bulk_data.get(t) is not None and len(_bulk_data.get(t)) >= 55)
             print(f"[MOM] universe={len(universe)} tickers_with_data={_with_data} tickers_with_55+rows={_with_enough}")
@@ -18372,6 +18372,16 @@ class StockPredictorApp(tk.Tk):
             self._ms_mom_results = mom_results
             elapsed = (dt.datetime.now() - t0).seconds
             self.after(0, self._ms_apply_filters)
+            if not mom_results:
+                def _no_results_msg():
+                    self._ms_detail.config(state="normal")
+                    self._ms_detail.delete("1.0", "end")
+                    self._ms_detail.insert("end",
+                        "Scan complete. No stocks passed the momentum filter.\n"
+                        "Market may be in a low-momentum period.\n"
+                        "RS and Gap screeners may still have results above.\n")
+                    self._ms_detail.config(state="disabled")
+                self.after(0, _no_results_msg)
             if not _timed_out[0]:
                 self.after(0, lambda r=mom_results, e=elapsed: self._ms_mom_status_lbl.config(
                     text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C))

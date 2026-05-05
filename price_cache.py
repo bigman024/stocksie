@@ -106,13 +106,21 @@ def _sqlite_write(ticker: str, df: pd.DataFrame) -> None:
     try:
         rows = []
         for idx, row in df.iterrows():
+            close_val = row.get("Close")
+            if close_val is None or (hasattr(close_val, '__class__') and str(close_val) == "nan"):
+                continue
+            try:
+                if float(close_val) == 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
             date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
             rows.append((
                 ticker, date_str,
                 _safe_float(row.get("Open")),
                 _safe_float(row.get("High")),
                 _safe_float(row.get("Low")),
-                _safe_float(row.get("Close")),
+                _safe_float(close_val),
                 _safe_int(row.get("Volume")),
                 saved_at,
             ))

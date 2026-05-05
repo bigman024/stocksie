@@ -874,17 +874,15 @@ def scan_gaps(
         if df is not None and not df.empty and len(df) >= 22
     }
 
-    for ticker, df in hist_map.items():
-        print(f"[GAP DEBUG] {ticker} columns: {list(df.columns)}")
-        print(f"[GAP DEBUG] {ticker} first 3 rows:\n{df.head(3)}")
-        break
-
     results: List[dict] = []
     for ticker, hist_raw in hist_map.items():
         try:
             hist_naive = hist_raw.copy()
             hist_naive.index = hist_naive.index.tz_localize(None) if hist_naive.index.tz is not None else hist_naive.index
             hist_naive.columns = [c.capitalize() for c in hist_naive.columns]
+            hist_naive = hist_naive.dropna(subset=["Close", "Open", "Volume"])
+            if len(hist_naive) < 5:
+                continue
             closes = hist_naive["Close"].squeeze().dropna()
             volumes = hist_naive["Volume"].squeeze().dropna()
             if len(closes) < 22:
