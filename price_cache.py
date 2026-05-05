@@ -1,21 +1,34 @@
 """
 price_cache.py — SQLite-backed price data cache for the momentum screener.
 
-Uses Python's built-in sqlite3 (zero extra dependencies).
+Uses Python's built-in sqlite3 (zero extra dependencies for caching).
+Price data fetched from Polygon.io REST API (falls back to yfinance if no key).
 DB file: ~/.stock_predictor_cache/prices.db
 """
 
 import json
 import logging
+import os
 import sqlite3
+import time
 import datetime as dt
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-import yfinance as yf
+import requests
 
 logger = logging.getLogger(__name__)
+
+# ── Polygon config ────────────────────────────────────────────────────────────
+
+POLYGON_API_KEY = os.environ.get("POLYGON_API_KEY", "")
+_POLYGON_BASE = "https://api.polygon.io"
+
+
+def _has_polygon() -> bool:
+    return bool(POLYGON_API_KEY)
+
 
 # ── SQLite setup ─────────────────────────────────────────────────────────────
 
@@ -31,6 +44,7 @@ except Exception as _dir_exc:
 
 _DB_PATH = _CACHE_DIR / "prices.db"
 print(f"price_cache: SQLite DB → {_DB_PATH}")
+print(f"price_cache: data source → {'Polygon.io' if _has_polygon() else 'yfinance (fallback)'}")
 
 
 def _db_conn() -> sqlite3.Connection:
@@ -125,7 +139,6 @@ def _sqlite_write(ticker: str, df: pd.DataFrame) -> None:
                 saved_at,
             ))
         if not rows:
-            print(f"price_cache: no rows to write for {ticker}")
             return
         with _db_conn() as conn:
             conn.executemany(
@@ -135,7 +148,6 @@ def _sqlite_write(ticker: str, df: pd.DataFrame) -> None:
                 rows,
             )
             conn.commit()
-        print(f"price_cache: wrote {len(rows)} rows for {ticker}")
     except Exception as exc:
         print(f"price_cache: FAILED writing {ticker}: {exc}")
 
@@ -206,11 +218,128 @@ def _safe_int(v) -> Optional[int]:
         return None
 
 
+def _trading_days_back(n: int) -> list:
+    """Return list of the last n completed trading day date strings (YYYY-MM-DD), newest first."""
+    days = []
+    d = dt.date.today() - dt.timedelta(days=1)  # never include today (incomplete)
+    while len(days) < n:
+        if d.weekday() < 5:  # Mon–Fri only
+            days.append(d.isoformat())
+        d -= dt.timedelta(days=1)
+    return days
+
+
+# ── Polygon API ──────────────────────────────────────────────────────────────
+
+def _polygon_grouped_daily(date_str: str) -> dict:
+    """
+    Fetch OHLCV for ALL US stocks on one trading day via Polygon grouped daily endpoint.
+    Returns {ticker: {"Open": float, "High": float, "Low": float, "Close": float, "Volume": int}}
+    Returns {} on error or if market was closed that day.
+    """
+    url = f"{_POLYGON_BASE}/v2/aggs/grouped/locale/us/market/stocks/{date_str}"
+    try:
+        resp = requests.get(url, params={"adjusted": "true", "apiKey": POLYGON_API_KEY}, timeout=15)
+        if resp.status_code == 403:
+            print(f"price_cache: Polygon 403 — check API key")
+            return {}
+        if resp.status_code != 200:
+            return {}
+        data = resp.json()
+        if data.get("resultsCount", 0) == 0:
+            return {}
+        result = {}
+        for bar in data.get("results", []):
+            ticker = bar.get("T")
+            if not ticker:
+                continue
+            result[ticker] = {
+                "Open":   bar.get("o"),
+                "High":   bar.get("h"),
+                "Low":    bar.get("l"),
+                "Close":  bar.get("c"),
+                "Volume": bar.get("v"),
+            }
+        return result
+    except Exception as exc:
+        logger.debug("Polygon grouped daily error for %s: %s", date_str, exc)
+        return {}
+
+
+def _polygon_ticker_aggs(ticker: str, from_date: str, to_date: str) -> pd.DataFrame:
+    """
+    Fetch daily OHLCV for one ticker over a date range from Polygon.
+    Returns DataFrame with DatetimeIndex and columns [Open, High, Low, Close, Volume].
+    """
+    url = f"{_POLYGON_BASE}/v2/aggs/ticker/{ticker}/range/1/day/{from_date}/{to_date}"
+    try:
+        resp = requests.get(url, params={"adjusted": "true", "limit": 500, "apiKey": POLYGON_API_KEY}, timeout=15)
+        if resp.status_code != 200:
+            return pd.DataFrame()
+        data = resp.json()
+        results = data.get("results", [])
+        if not results:
+            return pd.DataFrame()
+        rows = []
+        for bar in results:
+            rows.append({
+                "Date":   pd.Timestamp(bar["t"], unit="ms", tz="UTC").normalize().tz_localize(None),
+                "Open":   bar.get("o"),
+                "High":   bar.get("h"),
+                "Low":    bar.get("l"),
+                "Close":  bar.get("c"),
+                "Volume": bar.get("v"),
+            })
+        df = pd.DataFrame(rows).set_index("Date").sort_index()
+        return df
+    except Exception as exc:
+        logger.debug("Polygon ticker aggs error for %s: %s", ticker, exc)
+        return pd.DataFrame()
+
+
+def _fetch_polygon(ticker: str, period_days: int = 90) -> pd.DataFrame:
+    """Fetch single ticker history from Polygon. Never requests today — no NaN rows."""
+    to_date = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    from_date = (dt.date.today() - dt.timedelta(days=period_days + 30)).isoformat()
+    return _polygon_ticker_aggs(ticker, from_date, to_date)
+
+
+# ── yfinance fallback (used only when no Polygon key) ────────────────────────
+
+def _fetch_yf(ticker: str, period: str) -> pd.DataFrame:
+    try:
+        import yfinance as yf
+        df = yf.download(ticker, period=period, progress=False,
+                         auto_adjust=True, interval="1d")
+        if df is not None and not df.empty:
+            # Drop today's incomplete row
+            yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+            df = df[df.index.strftime("%Y-%m-%d") <= yesterday]
+        return df if df is not None else pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
+
+
+def _bulk_yf_download(tickers: list, period: str) -> dict:
+    try:
+        import yfinance as yf
+        raw = yf.download(
+            tickers, period=period,
+            group_by="ticker", auto_adjust=True,
+            threads=True, progress=False,
+        )
+        return _split_batch(raw, tickers)
+    except Exception:
+        return {t: pd.DataFrame() for t in tickers}
+
+
 # ── Public API ──────────────────────────────────────────────────────────────
 
 def get_cached_price_data(ticker: str, period: str = "60d") -> pd.DataFrame:
-    """Return price DataFrame for ticker. SQLite-first, falls back to yfinance."""
+    """Return price DataFrame for ticker. SQLite-first, then Polygon, then yfinance."""
     if not is_cache_enabled():
+        if _has_polygon():
+            return _fetch_polygon(ticker)
         return _fetch_yf(ticker, period)
 
     if _sqlite_is_fresh(ticker):
@@ -218,39 +347,35 @@ def get_cached_price_data(ticker: str, period: str = "60d") -> pd.DataFrame:
         if df is not None and len(df) >= 5:
             return df
 
-    df = _fetch_yf(ticker, period)
+    if _has_polygon():
+        df = _fetch_polygon(ticker)
+    else:
+        df = _fetch_yf(ticker, period)
+
     if df is not None and not df.empty:
         _sqlite_write(ticker, df)
     return df if df is not None else pd.DataFrame()
 
 
-def _fetch_yf(ticker: str, period: str) -> pd.DataFrame:
-    try:
-        df = yf.download(ticker, period=period, progress=False,
-                         auto_adjust=True, interval="1d")
-        return df if df is not None else pd.DataFrame()
-    except Exception:
-        return pd.DataFrame()
-
-
 def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
-    """Return {ticker: DataFrame} for all tickers. SQLite-first, batch yfinance for misses."""
+    """Return {ticker: DataFrame} for all tickers. SQLite-first, Polygon for misses."""
     if not tickers:
         return {}
     if not is_cache_enabled():
+        if _has_polygon():
+            return _bulk_polygon_download(tickers)
         return _bulk_yf_download(tickers, period)
-    return _bulk_sqlite_cache(tickers, period)
+    return _bulk_sqlite_cache(tickers)
 
 
-def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
-    """SQLite-backed bulk cache. Fresh = saved today. Downloads stale/missing in chunks."""
-    import time
-    import concurrent.futures as _cf
+def _bulk_sqlite_cache(tickers: list) -> dict:
+    """SQLite-backed bulk cache. Fresh = saved today. Downloads missing via Polygon."""
     _log_cache_reads[0] = 0
     fresh = [t for t in tickers if _sqlite_is_fresh(t)]
     to_dl = [t for t in tickers if not _sqlite_is_fresh(t)]
 
-    print(f"Loaded {len(fresh)} from cache, downloading {len(to_dl)} from Yahoo")
+    source = "Polygon.io" if _has_polygon() else "Yahoo Finance"
+    print(f"Loaded {len(fresh)} from cache, downloading {len(to_dl)} from {source}")
 
     result: dict = {}
     for t in fresh:
@@ -258,9 +383,76 @@ def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
         if df is not None and not df.empty:
             result[t] = df
 
+    if not to_dl:
+        return result
+
+    if _has_polygon():
+        _bulk_polygon_fill(to_dl, result)
+    else:
+        _bulk_yf_fill(to_dl, result)
+
+    return result
+
+
+def _bulk_polygon_fill(to_dl: list, result: dict) -> None:
+    """
+    Fill missing tickers using Polygon grouped daily endpoint.
+    Strategy: fetch last 90 trading days (one call per day).
+    Free tier = 5 calls/min → sleep 12s between calls.
+    Saves to SQLite after each day so progress is preserved.
+    """
+    trading_days = _trading_days_back(90)
+    total_days = len(trading_days)
+
+    # Accumulate per-ticker rows across all days: {ticker: [{date, o, h, l, c, v}, ...]}
+    ticker_rows: dict = {t: [] for t in to_dl}
+    to_dl_set = set(to_dl)
+
+    for day_num, date_str in enumerate(reversed(trading_days), 1):  # oldest first
+        print(f"Polygon: fetching day {day_num}/{total_days} ({date_str})...")
+        day_data = _polygon_grouped_daily(date_str)
+
+        hits = 0
+        for ticker in to_dl_set:
+            bar = day_data.get(ticker)
+            if bar and bar.get("Close"):
+                ticker_rows[ticker].append({
+                    "Date":   pd.Timestamp(date_str),
+                    "Open":   bar["Open"],
+                    "High":   bar["High"],
+                    "Low":    bar["Low"],
+                    "Close":  bar["Close"],
+                    "Volume": bar["Volume"],
+                })
+                hits += 1
+
+        print(f"  → {hits}/{len(to_dl)} tickers had data on {date_str}")
+
+        # Free tier: 5 calls/min. Sleep 12s between calls to stay under limit.
+        if day_num < total_days:
+            time.sleep(12)
+
+    # Build DataFrames and write to SQLite
+    saved = 0
+    for ticker, rows in ticker_rows.items():
+        if rows:
+            df = pd.DataFrame(rows).set_index("Date").sort_index()
+            _sqlite_write(ticker, df)
+            result[ticker] = df
+            saved += 1
+        else:
+            result[ticker] = pd.DataFrame()
+
+    print(f"Polygon: saved {saved}/{len(to_dl)} tickers to SQLite → {_DB_PATH}")
+
+
+def _bulk_yf_fill(to_dl: list, result: dict) -> None:
+    """yfinance fallback for bulk fill when no Polygon key."""
+    import concurrent.futures as _cf
+
     CHUNK = 50
     fetched_count = 0
-    total_chunks = (len(to_dl) + CHUNK - 1) // CHUNK if to_dl else 0
+    total_chunks = (len(to_dl) + CHUNK - 1) // CHUNK
 
     for i in range(0, len(to_dl), CHUNK):
         chunk = to_dl[i:i + CHUNK]
@@ -268,6 +460,7 @@ def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
         first_t, last_t = chunk[0], chunk[-1]
         print(f"Downloading chunk {chunk_num}/{total_chunks} ({first_t}–{last_t})... saved {fetched_count} tickers so far")
         try:
+            import yfinance as yf
             with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
                 _fut = _ex.submit(
                     yf.download, chunk,
@@ -284,7 +477,6 @@ def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
                     continue
 
             if raw is None or (hasattr(raw, "empty") and raw.empty):
-                print(f"price_cache: chunk {chunk_num} returned empty — skipping")
                 for t in chunk:
                     result[t] = pd.DataFrame()
                 time.sleep(2)
@@ -316,8 +508,15 @@ def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
 
         time.sleep(2)
 
-    if to_dl:
-        print(f"price_cache: total saved {fetched_count}/{len(to_dl)} tickers → {_DB_PATH}")
+    print(f"price_cache: total saved {fetched_count}/{len(to_dl)} tickers → {_DB_PATH}")
+
+
+def _bulk_polygon_download(tickers: list) -> dict:
+    """Direct Polygon download (cache disabled path)."""
+    result = {}
+    for ticker in tickers:
+        result[ticker] = _fetch_polygon(ticker)
+        time.sleep(0.2)
     return result
 
 
@@ -335,18 +534,6 @@ def _extract_ticker(raw: pd.DataFrame, ticker: str, chunk_size: int) -> Optional
     elif chunk_size == 1:
         return raw.copy()
     return None
-
-
-def _bulk_yf_download(tickers: list, period: str) -> dict:
-    try:
-        raw = yf.download(
-            tickers, period=period,
-            group_by="ticker", auto_adjust=True,
-            threads=True, progress=False,
-        )
-        return _split_batch(raw, tickers)
-    except Exception:
-        return {t: pd.DataFrame() for t in tickers}
 
 
 def _split_batch(raw: pd.DataFrame, tickers: list) -> dict:

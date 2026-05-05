@@ -18,7 +18,7 @@ Usage:
 import argparse
 import json
 import logging
-from price_cache import bulk_cache_universe
+from price_cache import bulk_cache_universe, get_cached_price_data
 import os
 
 # Session-level price cache shared across all three scanner functions.
@@ -798,14 +798,14 @@ def scan_relative_strength(
     if periods is None:
         periods = [5, 10, 20]
 
-    # Fetch SPY benchmark
+    # Fetch SPY benchmark via cache (Polygon or yfinance)
     spy_closes = None
     try:
-        spy_raw = yf.download("SPY", period="2mo", interval="1d",
-                              progress=False, auto_adjust=True)
-        if isinstance(spy_raw.columns, pd.MultiIndex):
-            spy_raw.columns = [c[0] for c in spy_raw.columns]
-        spy_closes = spy_raw["Close"].squeeze().dropna()
+        spy_raw = get_cached_price_data("SPY", period="2mo")
+        if spy_raw is not None and not spy_raw.empty:
+            if isinstance(spy_raw.columns, pd.MultiIndex):
+                spy_raw.columns = [c[0] for c in spy_raw.columns]
+            spy_closes = spy_raw["Close"].squeeze().dropna()
     except Exception:
         pass
     if spy_closes is None or len(spy_closes) < max(periods) + 1:
