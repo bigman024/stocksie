@@ -20,6 +20,23 @@ import json
 import logging
 from price_cache import bulk_cache_universe
 import os
+
+# Session-level price cache shared across all three scanner functions.
+# Populated on first call per scan session; cleared by main.py between scans.
+_session_price_cache: dict = {}
+
+def clear_session_cache() -> None:
+    """Call this at the start of each scan to force fresh downloads."""
+    global _session_price_cache
+    _session_price_cache = {}
+
+def _get_price_data(universe: list, period: str = "90d") -> dict:
+    """Return {ticker: DataFrame} using session cache, then prices.db, then yfinance."""
+    global _session_price_cache
+    if _session_price_cache:
+        return _session_price_cache
+    _session_price_cache = bulk_cache_universe(universe, period=period)
+    return _session_price_cache
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -689,7 +706,7 @@ def scan_post_earnings_momentum(
         universe = sorted(set(SP500_FALLBACK + MOMENTUM_EXTRAS))
 
     # Load price history from cache (populates prices.db on first run)
-    _raw_map = bulk_cache_universe(universe, period="90d")
+    _raw_map = _get_price_data(universe, period="90d")
     hist_map: dict = {
         t: df for t, df in _raw_map.items()
         if df is not None and not df.empty and len(df) >= 22
@@ -795,7 +812,7 @@ def scan_relative_strength(
         return []
 
     # Load price data from cache (populates prices.db on first run)
-    _raw_map = bulk_cache_universe(universe, period="90d")
+    _raw_map = _get_price_data(universe, period="90d")
     price_map: dict = {}
     for t, df in _raw_map.items():
         if df is None or df.empty:
@@ -851,7 +868,7 @@ def scan_gaps(
     cutoff = pd.Timestamp.now() - pd.Timedelta(days=7)
 
     # Load price history from cache (populates prices.db on first run)
-    _raw_map = bulk_cache_universe(universe, period="90d")
+    _raw_map = _get_price_data(universe, period="90d")
     hist_map: dict = {
         t: df for t, df in _raw_map.items()
         if df is not None and not df.empty and len(df) >= 22

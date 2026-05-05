@@ -7647,20 +7647,20 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
         close = price_df["Close"].squeeze()
         volume = price_df["Volume"].squeeze()
 
-        # 10-day price change (loosened: 2-50%)
+        # 10-day price change (-5% to +60% — wide enough for any market)
         if len(close) < 11:
             return None
         chg10d = float((close.iloc[-1] / close.iloc[-11] - 1) * 100)
-        if not (2.0 <= chg10d <= 50.0):
+        if not (-5.0 <= chg10d <= 60.0):
             return None
 
-        # RSI(14) (loosened: 45-80)
+        # RSI(14) (30-85 — includes oversold recovery and strong uptrend)
         tech = add_technical_indicators(price_df)
         rsi_s = tech.get("RSI_14")
         if rsi_s is None or rsi_s.dropna().empty:
             return None
         rsi = float(rsi_s.dropna().iloc[-1])
-        if not (45.0 <= rsi <= 80.0):
+        if not (30.0 <= rsi <= 85.0):
             return None
 
         # SMA20, SMA50 — soft signals only (no hard exclusion)
@@ -7676,11 +7676,11 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
         above_sma20 = last_price > sma20
         above_sma50 = last_price > sma50
 
-        # Volume elevated vs 20-day average (loosened: 1.2x)
+        # Volume vs 20-day average (0.7x minimum — permissive)
         vol20 = float(volume.iloc[-21:-1].mean()) if len(volume) >= 21 else float(volume.mean())
         last_vol = float(volume.iloc[-1])
         vol_ratio = last_vol / vol20 if vol20 > 0 else 1.0
-        if vol_ratio < 1.2:
+        if vol_ratio < 0.7:
             return None
 
         name = (info or {}).get("name", ticker) or ticker
@@ -17895,6 +17895,10 @@ class StockPredictorApp(tk.Tk):
 
         filtered.sort(key=_sort_fn, reverse=True)
 
+        if hasattr(self, "_ms_progress_lbl"):
+            self._ms_progress_lbl.config(
+                text=f"{len(filtered)} of {len(rows)} stocks passed filters")
+
         for row in self._ms_tree.get_children():
             self._ms_tree.delete(row)
         for rank, r in enumerate(filtered, 1):
@@ -18030,6 +18034,11 @@ class StockPredictorApp(tk.Tk):
                  f"Click 'Run All Screeners' to refresh.")
 
     def _run_momentum_screener_now(self):
+        try:
+            from scanner import clear_session_cache
+            clear_session_cache()
+        except Exception:
+            pass
         self._ms_running = True
         self._ms_stop_flag = False
         self._ms_scan_btn.config(state="disabled", text="Scanning...")
