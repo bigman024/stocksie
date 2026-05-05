@@ -1,13 +1,14 @@
 """
-price_cache.py — PostgreSQL-backed price data cache for the momentum screener.
+price_cache.py — SQLite-backed price data cache for the momentum screener.
 
-Uses the same DATABASE_URL / psycopg2 connection pattern as api.py.
-All functions fall back to direct yfinance fetches if the database is unavailable.
+Uses Python's built-in sqlite3 (zero extra dependencies).
+Falls back to direct yfinance fetches if the database is unavailable.
 """
 
 import os
 import json
 import logging
+import sqlite3
 import datetime as dt
 from pathlib import Path
 from typing import Optional
@@ -17,47 +18,134 @@ import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
-# ── File cache (pickle — no extra dependencies) ─────────────────────────────
+# ── SQLite setup ─────────────────────────────────────────────────────────────
 
-_PARQUET_DIR = Path.home() / ".stock_predictor_cache"
+_CACHE_DIR = Path.home() / ".stock_predictor_cache"
 try:
-    _PARQUET_DIR.mkdir(parents=True, exist_ok=True)
-    _test_file = _PARQUET_DIR / ".write_test"
+    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _test_file = _CACHE_DIR / ".write_test"
     _test_file.write_text("ok")
     _test_file.unlink()
-    print(f"price_cache: cache directory OK → {_PARQUET_DIR}")
+    print(f"price_cache: cache directory OK → {_CACHE_DIR}")
 except Exception as _dir_exc:
-    print(f"price_cache: WARNING — cache directory not writable: {_PARQUET_DIR} ({_dir_exc})")
+    print(f"price_cache: WARNING — cache directory not writable: {_CACHE_DIR} ({_dir_exc})")
 
-def _parquet_path(ticker: str) -> Path:
-    safe = ticker.replace("/", "_").replace(".", "_")
-    return _PARQUET_DIR / f"{safe}.pkl"
+_DB_PATH = _CACHE_DIR / "price_cache.db"
+print(f"price_cache: SQLite DB → {_DB_PATH}")
 
-def _parquet_is_fresh(ticker: str) -> bool:
-    p = _parquet_path(ticker)
-    if not p.exists():
-        return False
-    age = dt.datetime.utcnow() - dt.datetime.utcfromtimestamp(p.stat().st_mtime)
-    return age.total_seconds() < get_cache_ttl_hours() * 3600
 
-def _parquet_read(ticker: str) -> Optional[pd.DataFrame]:
+def _db_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(_DB_PATH), check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def _sqlite_init() -> None:
     try:
-        df = pd.read_pickle(_parquet_path(ticker))
-        return df if not df.empty else None
+        with _db_conn() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS price_data (
+                    ticker  TEXT NOT NULL,
+                    date    TEXT NOT NULL,
+                    open    REAL,
+                    high    REAL,
+                    low     REAL,
+                    close   REAL,
+                    volume  INTEGER,
+                    PRIMARY KEY (ticker, date)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS ticker_meta (
+                    ticker       TEXT PRIMARY KEY,
+                    last_updated TEXT NOT NULL
+                )
+            """)
+            conn.commit()
+        print(f"price_cache: SQLite schema OK ({_DB_PATH})")
+    except Exception as exc:
+        print(f"price_cache: SQLite schema init FAILED: {exc}")
+
+
+_sqlite_init()
+
+_log_cache_reads = [0]
+
+
+def _sqlite_is_fresh(ticker: str) -> bool:
+    try:
+        with _db_conn() as conn:
+            row = conn.execute(
+                "SELECT last_updated FROM ticker_meta WHERE ticker = ?", (ticker,)
+            ).fetchone()
+        if not row:
+            return False
+        updated = dt.datetime.fromisoformat(row[0])
+        age = dt.datetime.utcnow() - updated
+        return age.total_seconds() < get_cache_ttl_hours() * 3600
     except Exception:
+        return False
+
+
+def _sqlite_read(ticker: str) -> Optional[pd.DataFrame]:
+    try:
+        with _db_conn() as conn:
+            rows = conn.execute(
+                "SELECT date, open, high, low, close, volume "
+                "FROM price_data WHERE ticker = ? ORDER BY date ASC",
+                (ticker,),
+            ).fetchall()
+        if not rows:
+            return None
+        df = pd.DataFrame(rows, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
+        df["Date"] = pd.to_datetime(df["Date"])
+        df.set_index("Date", inplace=True)
+        return df if not df.empty else None
+    except Exception as exc:
+        logger.debug("price_cache SQLite read error for %s: %s", ticker, exc)
         return None
 
-def _parquet_write(ticker: str, df: pd.DataFrame) -> None:
+
+def _sqlite_write(ticker: str, df: pd.DataFrame) -> None:
     if df is None or df.empty:
         return
     try:
-        df.to_pickle(_parquet_path(ticker))
+        rows = []
+        for idx, row in df.iterrows():
+            date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
+            rows.append((
+                ticker, date_str,
+                _safe_float(row.get("Open")),
+                _safe_float(row.get("High")),
+                _safe_float(row.get("Low")),
+                _safe_float(row.get("Close")),
+                _safe_int(row.get("Volume")),
+            ))
+        if not rows:
+            print(f"price_cache: no rows to write for {ticker}")
+            return
+        with _db_conn() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO price_data "
+                "(ticker, date, open, high, low, close, volume) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO ticker_meta (ticker, last_updated) VALUES (?, ?)",
+                (ticker, dt.datetime.utcnow().isoformat()),
+            )
+            conn.commit()
+        print(f"price_cache: wrote {len(rows)} rows for {ticker}")
     except Exception as exc:
-        print(f"price_cache: write FAILED for {ticker}: {exc}")
+        print(f"price_cache: FAILED writing {ticker}: {exc}")
+
 
 # ── Config ─────────────────────────────────────────────────────────────────
 
 _CONFIG_PATH = Path(__file__).with_name("config.json")
+
 
 def _load_config() -> dict:
     try:
@@ -67,6 +155,7 @@ def _load_config() -> dict:
         pass
     return {}
 
+
 def _save_config(data: dict) -> None:
     try:
         existing = _load_config()
@@ -75,13 +164,15 @@ def _save_config(data: dict) -> None:
     except Exception:
         pass
 
+
 def get_cache_ttl_hours() -> float:
     return float(_load_config().get("cache_ttl_hours", 24))
+
 
 def is_cache_enabled() -> bool:
     return bool(_load_config().get("cache_enabled", True))
 
-# Ensure config has cache keys on first import
+
 def _ensure_config_defaults():
     cfg = _load_config()
     changed = False
@@ -97,193 +188,11 @@ def _ensure_config_defaults():
         except Exception:
             pass
 
+
 _ensure_config_defaults()
 
-# ── Database connection ─────────────────────────────────────────────────────
 
-_db_pool = None
-
-_log_cache_reads = [0]  # counter for limiting "Loaded from cache" prints
-
-def _get_pool():
-    global _db_pool
-    if _db_pool is not None:
-        return _db_pool
-    db_url = os.environ.get("DATABASE_URL")
-    if not db_url:
-        print("price_cache: DATABASE_URL not set — running without DB cache")
-        return None
-    try:
-        import psycopg2.pool
-        _db_pool = psycopg2.pool.ThreadedConnectionPool(1, 5, db_url)
-        print("price_cache: DB connected")
-        logger.info("price_cache: DB pool created")
-        _init_schema()
-    except Exception as exc:
-        print(f"price_cache: DB connection failed: {exc}")
-        logger.warning("price_cache: DB pool creation failed: %s", exc)
-    return _db_pool
-
-
-def _init_schema() -> None:
-    pool = _get_pool()
-    if not pool:
-        return
-    conn = pool.getconn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS price_cache (
-                    ticker      TEXT NOT NULL,
-                    date        DATE NOT NULL,
-                    open        FLOAT,
-                    high        FLOAT,
-                    low         FLOAT,
-                    close       FLOAT,
-                    volume      BIGINT,
-                    updated_at  TIMESTAMP DEFAULT NOW(),
-                    PRIMARY KEY (ticker, date)
-                )
-            """)
-            cur.execute("""
-                CREATE INDEX IF NOT EXISTS idx_price_cache_ticker
-                ON price_cache(ticker)
-            """)
-            cur.execute("""
-                CREATE INDEX IF NOT EXISTS idx_price_cache_date
-                ON price_cache(date)
-            """)
-        conn.commit()
-        logger.info("price_cache: schema ready")
-    except Exception as exc:
-        logger.warning("price_cache: schema init failed: %s", exc)
-        conn.rollback()
-    finally:
-        pool.putconn(conn)
-
-
-# ── Staleness check ─────────────────────────────────────────────────────────
-
-def _cache_cutoff() -> dt.datetime:
-    """Return the datetime before which cached data is considered stale."""
-    ttl = dt.timedelta(hours=get_cache_ttl_hours())
-    now = dt.datetime.utcnow()
-    # On weekends, treat Friday close as acceptable
-    weekday = now.weekday()
-    if weekday == 5:  # Saturday
-        now -= dt.timedelta(days=1)
-    elif weekday == 6:  # Sunday
-        now -= dt.timedelta(days=2)
-    return now - ttl
-
-
-def _is_ticker_fresh(ticker: str, pool) -> bool:
-    """Return True if this ticker has rows updated after the cache cutoff."""
-    conn = pool.getconn()
-    try:
-        cutoff = _cache_cutoff()
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT 1 FROM price_cache WHERE ticker = %s "
-                "AND updated_at > %s LIMIT 1",
-                (ticker, cutoff),
-            )
-            return cur.fetchone() is not None
-    except Exception:
-        return False
-    finally:
-        pool.putconn(conn)
-
-
-# ── Read from cache ─────────────────────────────────────────────────────────
-
-def _read_cached(ticker: str, period: str, pool) -> Optional[pd.DataFrame]:
-    """Return a DataFrame from the cache, or None if not enough data."""
-    conn = pool.getconn()
-    try:
-        days_back = _period_to_days(period) + 10  # small buffer
-        since = dt.date.today() - dt.timedelta(days=days_back)
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT date, open, high, low, close, volume "
-                "FROM price_cache "
-                "WHERE ticker = %s AND date >= %s "
-                "ORDER BY date ASC",
-                (ticker, since),
-            )
-            rows = cur.fetchall()
-        if not rows:
-            return None
-        df = pd.DataFrame(rows, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
-        df["Date"] = pd.to_datetime(df["Date"])
-        df.set_index("Date", inplace=True)
-        if _log_cache_reads[0] < 3:
-            print(f"price_cache: loaded {ticker} from cache: {len(df)} rows")
-            _log_cache_reads[0] += 1
-        return df
-    except Exception as exc:
-        logger.debug("price_cache read error for %s: %s", ticker, exc)
-        return None
-    finally:
-        pool.putconn(conn)
-
-
-def _period_to_days(period: str) -> int:
-    unit = period[-1].lower()
-    val = int(period[:-1])
-    return {"d": val, "mo": val * 31, "y": val * 365}.get(unit, 60)
-
-
-# ── Write to cache ──────────────────────────────────────────────────────────
-
-def update_price_cache(ticker: str, df: pd.DataFrame) -> None:
-    """Upsert DataFrame rows into price_cache for the given ticker."""
-    if df is None or df.empty:
-        return
-    pool = _get_pool()
-    if not pool:
-        return
-    conn = pool.getconn()
-    try:
-        rows = []
-        for idx, row in df.iterrows():
-            date = idx.date() if hasattr(idx, "date") else idx
-            rows.append((
-                ticker, date,
-                _safe_float(row.get("Open")),
-                _safe_float(row.get("High")),
-                _safe_float(row.get("Low")),
-                _safe_float(row.get("Close")),
-                _safe_int(row.get("Volume")),
-            ))
-        if not rows:
-            return
-        with conn.cursor() as cur:
-            from psycopg2.extras import execute_values
-            execute_values(cur, """
-                INSERT INTO price_cache (ticker, date, open, high, low, close, volume, updated_at)
-                VALUES %s
-                ON CONFLICT (ticker, date) DO UPDATE SET
-                    open       = EXCLUDED.open,
-                    high       = EXCLUDED.high,
-                    low        = EXCLUDED.low,
-                    close      = EXCLUDED.close,
-                    volume     = EXCLUDED.volume,
-                    updated_at = NOW()
-            """, rows)
-        conn.commit()
-        print(f"price_cache: cached {len(rows)} rows for {ticker}")
-        logger.debug("price_cache: upserted %d rows for %s", len(rows), ticker)
-    except Exception as exc:
-        print(f"price_cache: upsert FAILED for {ticker}: {exc}")
-        logger.warning("price_cache upsert failed for %s: %s", ticker, exc)
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-    finally:
-        pool.putconn(conn)
-
+# ── Helpers ─────────────────────────────────────────────────────────────────
 
 def _safe_float(v) -> Optional[float]:
     try:
@@ -299,36 +208,31 @@ def _safe_int(v) -> Optional[int]:
         return None
 
 
+def _period_to_days(period: str) -> int:
+    unit = period[-1].lower()
+    val = int(period[:-1])
+    return {"d": val, "mo": val * 31, "y": val * 365}.get(unit, 60)
+
+
 # ── Public API ──────────────────────────────────────────────────────────────
 
 def get_cached_price_data(ticker: str, period: str = "60d") -> pd.DataFrame:
     """
-    Return price DataFrame for ticker. Reads from cache if fresh, else
-    fetches from yfinance, stores to cache, and returns.
-    Falls back to parquet file cache, then direct yfinance fetch if DB unavailable.
+    Return price DataFrame for ticker. Reads from SQLite if fresh, else
+    fetches from yfinance, stores to SQLite, and returns.
     """
     if not is_cache_enabled():
         return _fetch_yf(ticker, period)
 
-    pool = _get_pool()
-    if pool and _is_ticker_fresh(ticker, pool):
-        df = _read_cached(ticker, period, pool)
-        if df is not None and len(df) >= 10:
-            return df
-
-    # Parquet fallback when no DB
-    if not pool and _parquet_is_fresh(ticker):
-        df = _parquet_read(ticker)
+    if _sqlite_is_fresh(ticker):
+        df = _sqlite_read(ticker)
         if df is not None and len(df) >= 5:
             return df
 
     df = _fetch_yf(ticker, period)
     if df is not None and not df.empty:
-        if pool:
-            update_price_cache(ticker, df)
-        else:
-            _parquet_write(ticker, df)
-    return df
+        _sqlite_write(ticker, df)
+    return df if df is not None else pd.DataFrame()
 
 
 def _fetch_yf(ticker: str, period: str) -> pd.DataFrame:
@@ -343,8 +247,7 @@ def _fetch_yf(ticker: str, period: str) -> pd.DataFrame:
 def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
     """
     Return {ticker: DataFrame} for all tickers.
-    Serves fresh tickers from cache; batch-downloads stale/missing ones from yfinance.
-    Falls back to a full yfinance batch if DB unavailable.
+    Serves fresh tickers from SQLite; batch-downloads stale/missing ones.
     """
     if not tickers:
         return {}
@@ -352,137 +255,97 @@ def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
     if not is_cache_enabled():
         return _bulk_yf_download(tickers, period)
 
-    pool = _get_pool()
-    if not pool:
-        return _bulk_parquet_cache(tickers, period)
+    return _bulk_sqlite_cache(tickers, period)
 
-    # Reset cache-read log counter for this scan
+
+def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
+    """SQLite-backed bulk cache using batch yf.download (thread-safe)."""
     _log_cache_reads[0] = 0
+    fresh = [t for t in tickers if _sqlite_is_fresh(t)]
+    to_dl = [t for t in tickers if not _sqlite_is_fresh(t)]
 
-    # Classify tickers
-    fresh, stale = [], []
-    for t in tickers:
-        (fresh if _is_ticker_fresh(t, pool) else stale).append(t)
-
-    print(f"Cache: {len(fresh)} fresh, {len(stale)} downloading from Yahoo Finance...")
-
-    # Batch-download stale tickers
-    stale_data: dict = {}
-    if stale:
-        try:
-            raw = yf.download(
-                " ".join(stale), period=period,
-                group_by="ticker", auto_adjust=True,
-                threads=True, progress=False,
-            )
-            stale_data = _split_batch(raw, stale)
-        except Exception as exc:
-            logger.warning("bulk yf.download failed: %s — trying individually", exc)
-            stale_data = {}
-
-        # Upsert downloaded data to cache
-        cached_tickers = 0
-        cached_rows = 0
-        for t, df in stale_data.items():
-            if df is not None and not df.empty:
-                update_price_cache(t, df)
-                cached_tickers += 1
-                cached_rows += len(df)
-        if cached_tickers:
-            print(f"price_cache: bulk upsert complete — {cached_rows} rows for {cached_tickers} tickers")
-
-        # For stale tickers that didn't come back in batch, try individually
-        for t in stale:
-            if t not in stale_data or stale_data[t] is None or stale_data[t].empty:
-                stale_data[t] = get_cached_price_data(t, period)
-
-    # Read fresh tickers from cache
-    result: dict = {}
-    for t in fresh:
-        df = _read_cached(t, period, pool)
-        result[t] = df if (df is not None and not df.empty) else stale_data.get(t, pd.DataFrame())
-
-    result.update(stale_data)
-    return result
-
-
-def _bulk_parquet_cache(tickers: list, period: str) -> dict:
-    """Pickle-backed bulk cache using batch yf.download (thread-safe).
-    - Fresh tickers: served from disk instantly.
-    - Stale/missing tickers: downloaded in chunks of 100 via group_by='ticker'.
-    """
-    _log_cache_reads[0] = 0
-    fresh   = [t for t in tickers if _parquet_is_fresh(t)]
-    to_dl   = [t for t in tickers if not _parquet_is_fresh(t)]
-
-    print(f"Cache: {len(fresh)} fresh, {len(to_dl)} to download (batch)...")
+    print(f"Cache: {len(fresh)} fresh, {len(to_dl)} to download (batch SQLite)...")
 
     result: dict = {}
     for t in fresh:
-        df = _parquet_read(t)
+        df = _sqlite_read(t)
         if df is not None and not df.empty:
             result[t] = df
             if _log_cache_reads[0] < 3:
-                print(f"price_cache: loaded {t} from cache ({len(df)} rows)")
+                print(f"price_cache: loaded {t} from SQLite ({len(df)} rows)")
                 _log_cache_reads[0] += 1
 
-    # Batch download in chunks of 100 — avoids concurrent yf.download
-    # thread-safety issues that cause different tickers to get the same data
     CHUNK = 100
     fetched_count = 0
+    total_chunks = (len(to_dl) + CHUNK - 1) // CHUNK if to_dl else 0
+
     for i in range(0, len(to_dl), CHUNK):
         chunk = to_dl[i:i + CHUNK]
+        chunk_num = i // CHUNK + 1
+        print(f"price_cache: chunk {chunk_num}/{total_chunks}: downloading {len(chunk)} tickers...")
         try:
             raw = yf.download(
                 chunk, period="90d",
                 group_by="ticker", auto_adjust=True,
                 threads=True, progress=False,
             )
-            if raw is None or raw.empty:
+            if raw is None or (hasattr(raw, "empty") and raw.empty):
+                print(f"price_cache: chunk {chunk_num} returned empty — skipping")
                 for t in chunk:
                     result[t] = pd.DataFrame()
                 continue
+
+            chunk_written = 0
             for t in chunk:
                 try:
-                    if isinstance(raw.columns, pd.MultiIndex):
-                        lvl0 = set(raw.columns.get_level_values(0))
-                        lvl1 = set(raw.columns.get_level_values(1))
-                        if t in lvl0:
-                            df = raw[t].copy()
-                        elif t in lvl1:
-                            df = raw.xs(t, axis=1, level=1).copy()
-                        else:
-                            df = pd.DataFrame()
-                    elif len(chunk) == 1:
-                        df = raw.copy()
-                    else:
-                        df = pd.DataFrame()
+                    df = _extract_ticker(raw, t, len(chunk))
                     if df is not None and not df.empty:
-                        # flatten any remaining MultiIndex
                         if isinstance(df.columns, pd.MultiIndex):
                             df.columns = [c[0] for c in df.columns]
-                        _parquet_write(t, df)
+                        _sqlite_write(t, df)
                         result[t] = df
                         fetched_count += 1
+                        chunk_written += 1
                     else:
                         result[t] = pd.DataFrame()
-                except Exception:
+                except Exception as exc:
+                    print(f"price_cache: error extracting {t}: {exc}")
                     result[t] = pd.DataFrame()
+
+            print(f"price_cache: chunk {chunk_num}/{total_chunks}: wrote {chunk_written}/{len(chunk)} tickers")
+
         except Exception as exc:
-            print(f"price_cache: batch download error (chunk {i//CHUNK}): {exc}")
+            print(f"price_cache: batch download error (chunk {chunk_num}): {exc}")
             for t in chunk:
                 result[t] = pd.DataFrame()
 
-    if fetched_count:
-        print(f"price_cache: cached {fetched_count} tickers → {_PARQUET_DIR}")
+    if to_dl:
+        print(f"price_cache: total cached {fetched_count}/{len(to_dl)} tickers to SQLite ({_DB_PATH})")
     return result
+
+
+def _extract_ticker(raw: pd.DataFrame, ticker: str, chunk_size: int) -> Optional[pd.DataFrame]:
+    """Extract a single ticker's DataFrame from a group_by='ticker' batch result."""
+    if raw is None or raw.empty:
+        return None
+    if isinstance(raw.columns, pd.MultiIndex):
+        lvl0 = set(raw.columns.get_level_values(0))
+        lvl1 = set(raw.columns.get_level_values(1))
+        if ticker in lvl0:
+            return raw[ticker].copy()
+        elif ticker in lvl1:
+            return raw.xs(ticker, axis=1, level=1).copy()
+        return None
+    elif chunk_size == 1:
+        return raw.copy()
+    return None
 
 
 def _bulk_yf_download(tickers: list, period: str) -> dict:
     """Direct yfinance batch download with no caching."""
     try:
         raw = yf.download(
-            " ".join(tickers), period=period,
+            tickers, period=period,
             group_by="ticker", auto_adjust=True,
             threads=True, progress=False,
         )
@@ -512,11 +375,9 @@ def _split_batch(raw: pd.DataFrame, tickers: list) -> dict:
                 except Exception:
                     result[t] = pd.DataFrame()
         else:
-            # Non-MultiIndex result — only valid if exactly one ticker was requested
             if len(tickers) == 1:
                 result[tickers[0]] = raw.copy()
             else:
-                # Can't safely attribute a flat DataFrame to multiple tickers
                 return {t: pd.DataFrame() for t in tickers}
     except Exception:
         return {t: pd.DataFrame() for t in tickers}
@@ -525,31 +386,29 @@ def _split_batch(raw: pd.DataFrame, tickers: list) -> dict:
 
 def get_cache_stats(tickers: list) -> dict:
     """Return {"fresh": int, "stale": int, "missing": int} for a list of tickers."""
-    pool = _get_pool()
-    if not pool:
-        fresh = sum(1 for t in tickers if _parquet_is_fresh(t))
-        stale = sum(1 for t in tickers if _parquet_path(t).exists() and not _parquet_is_fresh(t))
-        return {"fresh": fresh, "stale": stale, "missing": len(tickers) - fresh - stale}
     fresh_count = stale_count = missing_count = 0
-    cutoff = _cache_cutoff()
-    conn = pool.getconn()
+    ttl_secs = get_cache_ttl_hours() * 3600
+    now = dt.datetime.utcnow()
     try:
-        with conn.cursor() as cur:
+        with _db_conn() as conn:
             for t in tickers:
-                cur.execute(
-                    "SELECT MAX(updated_at) FROM price_cache WHERE ticker = %s",
-                    (t,),
-                )
-                row = cur.fetchone()
-                if row and row[0]:
-                    if row[0] > cutoff:
+                row = conn.execute(
+                    "SELECT last_updated FROM ticker_meta WHERE ticker = ?", (t,)
+                ).fetchone()
+                if not row:
+                    missing_count += 1
+                else:
+                    updated = dt.datetime.fromisoformat(row[0])
+                    age = (now - updated).total_seconds()
+                    if age < ttl_secs:
                         fresh_count += 1
                     else:
                         stale_count += 1
-                else:
-                    missing_count += 1
     except Exception:
         missing_count = len(tickers)
-    finally:
-        pool.putconn(conn)
     return {"fresh": fresh_count, "stale": stale_count, "missing": missing_count}
+
+
+def update_price_cache(ticker: str, df: pd.DataFrame) -> None:
+    """Public alias for _sqlite_write — used by external callers."""
+    _sqlite_write(ticker, df)
