@@ -10391,6 +10391,24 @@ class StockPredictorApp(tk.Tk):
 
         sc_canvas.bind("<Configure>", _on_screener_canvas_configure)
         self._screener_canvas = sc_canvas
+
+        def _sc_wheel(e):
+            sc_canvas.yview_scroll(int(-1 * (e.delta / 120)) if getattr(e, "delta", 0) else 0, "units")
+            return "break"
+        def _sc_wheel_up(_e): sc_canvas.yview_scroll(-1, "units"); return "break"
+        def _sc_wheel_dn(_e): sc_canvas.yview_scroll(1, "units"); return "break"
+        def _bind_sc_wheel(w):
+            cls = w.winfo_class() if hasattr(w, "winfo_class") else ""
+            if cls not in ("TScrollbar", "Scrollbar", "Treeview", "Text", "Entry", "TEntry", "Spinbox"):
+                w.bind("<MouseWheel>", _sc_wheel)
+                w.bind("<Button-4>", _sc_wheel_up)
+                w.bind("<Button-5>", _sc_wheel_dn)
+            for ch in w.winfo_children():
+                _bind_sc_wheel(ch)
+        sc_canvas.bind("<MouseWheel>", _sc_wheel)
+        sc_canvas.bind("<Button-4>", _sc_wheel_up)
+        sc_canvas.bind("<Button-5>", _sc_wheel_dn)
+        self._bind_sc_wheel = _bind_sc_wheel  # called again after content loads
         self._screener_fs_win = None  # Toplevel when screener section is opened fullscreen
 
         f = self._screener_inner
@@ -10756,6 +10774,7 @@ class StockPredictorApp(tk.Tk):
             "  4. RANK — Combine insider score (55%) + ML confidence (45%)\n"
             "  5. LIVE TRACK — Prices update every second after scan completes\n\n"
             "Double-click any row to analyze it — full dashboard, news, charts, and more.")
+        self._bind_sc_wheel(self._screener_inner)
 
     def _screener_refresh_scrollregion(self):
         """Ensure the Screener tab canvas includes all content (incl. long Scan Details)."""
@@ -12385,6 +12404,24 @@ class StockPredictorApp(tk.Tk):
         scroll.pack(side="right", fill="y")
         canvas.bind("<Configure>", lambda e: canvas.itemconfig("inner", width=e.width))
 
+        def _ai_wheel(e):
+            canvas.yview_scroll(int(-1 * (e.delta / 120)) if getattr(e, "delta", 0) else 0, "units")
+            return "break"
+        def _ai_wheel_up(_e): canvas.yview_scroll(-1, "units"); return "break"
+        def _ai_wheel_dn(_e): canvas.yview_scroll(1, "units"); return "break"
+        def _bind_ai_wheel(w):
+            cls = w.winfo_class() if hasattr(w, "winfo_class") else ""
+            if cls not in ("TScrollbar", "Scrollbar", "Treeview", "Text", "Entry", "TEntry", "Spinbox"):
+                w.bind("<MouseWheel>", _ai_wheel)
+                w.bind("<Button-4>", _ai_wheel_up)
+                w.bind("<Button-5>", _ai_wheel_dn)
+            for ch in w.winfo_children():
+                _bind_ai_wheel(ch)
+        canvas.bind("<MouseWheel>", _ai_wheel)
+        canvas.bind("<Button-4>", _ai_wheel_up)
+        canvas.bind("<Button-5>", _ai_wheel_dn)
+        self._bind_ai_wheel = _bind_ai_wheel
+
         f = self._ai_inner
 
         # ── Header ───────────────────────────────────────────────────
@@ -12500,6 +12537,7 @@ class StockPredictorApp(tk.Tk):
         self._ai_txt_risk       = _make_report_tab("Risk Debate")
         self._ai_txt_full       = _make_report_tab("Full Decision")
         self._ai_txt_kronos     = _make_report_tab("Kronos Forecast")
+        self._bind_ai_wheel(self._ai_inner)
 
     def _ai_set_text(self, widget, text: str):
         """Thread-safe update of a read-only ScrolledText widget."""
@@ -16959,6 +16997,24 @@ class StockPredictorApp(tk.Tk):
         ms_scroll.pack(side="right", fill="y")
         ms_canvas.bind("<Configure>", lambda e: ms_canvas.itemconfig("inner", width=e.width))
 
+        def _ms_wheel(e):
+            ms_canvas.yview_scroll(int(-1 * (e.delta / 120)) if getattr(e, "delta", 0) else 0, "units")
+            return "break"
+        def _ms_wheel_up(_e): ms_canvas.yview_scroll(-1, "units"); return "break"
+        def _ms_wheel_dn(_e): ms_canvas.yview_scroll(1, "units"); return "break"
+        def _bind_ms_wheel(w):
+            cls = w.winfo_class() if hasattr(w, "winfo_class") else ""
+            if cls not in ("TScrollbar", "Scrollbar", "Treeview", "Text", "Entry", "TEntry", "Spinbox"):
+                w.bind("<MouseWheel>", _ms_wheel)
+                w.bind("<Button-4>", _ms_wheel_up)
+                w.bind("<Button-5>", _ms_wheel_dn)
+            for ch in w.winfo_children():
+                _bind_ms_wheel(ch)
+        ms_canvas.bind("<MouseWheel>", _ms_wheel)
+        ms_canvas.bind("<Button-4>", _ms_wheel_up)
+        ms_canvas.bind("<Button-5>", _ms_wheel_dn)
+        self._bind_ms_wheel = _bind_ms_wheel
+
         f = self._ms_inner
         self._ms_running = False
         self._ms_stop_flag = False
@@ -17341,6 +17397,7 @@ class StockPredictorApp(tk.Tk):
             "  4. Gap Scanner      — gapped up this week, gap still intact\n\n"
             "Stocks in 2+ screeners go to the Weekly Trade Shortlist with Claude entry/stop/target.\n"
             "Double-click any row to analyze it in the Overview tab.")
+        self._bind_ms_wheel(self._ms_inner)
 
     # ── Sector Heat Map ────────────────────────────────────────────────
 
