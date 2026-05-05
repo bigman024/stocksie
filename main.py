@@ -19812,8 +19812,8 @@ class StockPredictorApp(tk.Tk):
                 self._se_status_lbl.config(
                     text=f"Batch {bi}/{nb} complete — {f} stocks processed so far…", fg=DIM),
                 self._se_progress.config(value=pv),
-                self._se_apply_filters(),
             ))
+            self.after(0, self._se_apply_filters)
 
         self.after(0, self._se_apply_filters)
         self._se_done()
@@ -19871,7 +19871,7 @@ class StockPredictorApp(tk.Tk):
         }
 
         filtered = []
-        for r in self._se_raw_results:
+        for r in list(self._se_raw_results):
             mc = r.get("mktcap")
             price = r.get("price")
             pe = r.get("pe")
