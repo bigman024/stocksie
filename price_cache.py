@@ -244,6 +244,8 @@ def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
 
 def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
     """SQLite-backed bulk cache. Fresh = saved today. Downloads stale/missing in chunks."""
+    import time
+    import concurrent.futures as _cf
     _log_cache_reads[0] = 0
     fresh = [t for t in tickers if _sqlite_is_fresh(t)]
     to_dl = [t for t in tickers if not _sqlite_is_fresh(t)]
@@ -256,24 +258,36 @@ def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
         if df is not None and not df.empty:
             result[t] = df
 
-    CHUNK = 100
+    CHUNK = 50
     fetched_count = 0
     total_chunks = (len(to_dl) + CHUNK - 1) // CHUNK if to_dl else 0
 
     for i in range(0, len(to_dl), CHUNK):
         chunk = to_dl[i:i + CHUNK]
         chunk_num = i // CHUNK + 1
-        print(f"price_cache: chunk {chunk_num}/{total_chunks}: downloading {len(chunk)} tickers...")
+        first_t, last_t = chunk[0], chunk[-1]
+        print(f"Downloading chunk {chunk_num}/{total_chunks} ({first_t}–{last_t})... saved {fetched_count} tickers so far")
         try:
-            raw = yf.download(
-                chunk, period="90d",
-                group_by="ticker", auto_adjust=True,
-                threads=True, progress=False,
-            )
+            with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
+                _fut = _ex.submit(
+                    yf.download, chunk,
+                    period="90d", group_by="ticker",
+                    auto_adjust=True, threads=True, progress=False,
+                )
+                try:
+                    raw = _fut.result(timeout=30)
+                except _cf.TimeoutError:
+                    print(f"price_cache: chunk {chunk_num} timed out after 30s — skipping")
+                    for t in chunk:
+                        result[t] = pd.DataFrame()
+                    time.sleep(2)
+                    continue
+
             if raw is None or (hasattr(raw, "empty") and raw.empty):
                 print(f"price_cache: chunk {chunk_num} returned empty — skipping")
                 for t in chunk:
                     result[t] = pd.DataFrame()
+                time.sleep(2)
                 continue
 
             chunk_written = 0
@@ -299,6 +313,8 @@ def _bulk_sqlite_cache(tickers: list, period: str) -> dict:
             print(f"price_cache: batch download error (chunk {chunk_num}): {exc}")
             for t in chunk:
                 result[t] = pd.DataFrame()
+
+        time.sleep(2)
 
     if to_dl:
         print(f"price_cache: total saved {fetched_count}/{len(to_dl)} tickers → {_DB_PATH}")
