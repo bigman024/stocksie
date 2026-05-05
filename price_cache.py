@@ -407,20 +407,15 @@ def bulk_cache_universe(tickers: list, period: str = "60d") -> dict:
 
 
 def _bulk_parquet_cache(tickers: list, period: str) -> dict:
-    """Parquet-backed bulk cache.
+    """Pickle-backed bulk cache using batch yf.download (thread-safe).
     - Fresh tickers: served from disk instantly.
-    - Stale tickers (parquet exists but old): delta-fetch only the missing days.
-    - Missing tickers: initial 30d download.
-    - Per-ticker 10s timeout; slow/bad tickers are skipped and logged.
+    - Stale/missing tickers: downloaded in chunks of 100 via group_by='ticker'.
     """
-    import concurrent.futures as _cf
-
     _log_cache_reads[0] = 0
     fresh   = [t for t in tickers if _parquet_is_fresh(t)]
-    stale   = [t for t in tickers if _parquet_path(t).exists() and not _parquet_is_fresh(t)]
-    missing = [t for t in tickers if not _parquet_path(t).exists()]
+    to_dl   = [t for t in tickers if not _parquet_is_fresh(t)]
 
-    print(f"Cache: {len(fresh)} fresh, {len(stale)} stale (delta), {len(missing)} missing (30d)...")
+    print(f"Cache: {len(fresh)} fresh, {len(to_dl)} to download (batch)...")
 
     result: dict = {}
     for t in fresh:
@@ -428,70 +423,58 @@ def _bulk_parquet_cache(tickers: list, period: str) -> dict:
         if df is not None and not df.empty:
             result[t] = df
             if _log_cache_reads[0] < 3:
-                print(f"price_cache: loaded {t} from parquet: {len(df)} rows")
+                print(f"price_cache: loaded {t} from cache ({len(df)} rows)")
                 _log_cache_reads[0] += 1
 
-    def _fetch_one(ticker: str, existing_df):
+    # Batch download in chunks of 100 — avoids concurrent yf.download
+    # thread-safety issues that cause different tickers to get the same data
+    CHUNK = 100
+    fetched_count = 0
+    for i in range(0, len(to_dl), CHUNK):
+        chunk = to_dl[i:i + CHUNK]
         try:
-            if existing_df is not None and not existing_df.empty:
-                last_date = existing_df.index.max()
-                if hasattr(last_date, "date"):
-                    last_date = last_date.date()
-                start = last_date + dt.timedelta(days=1)
-                today = dt.date.today()
-                if start > today:
-                    return ticker, existing_df
-                new_df = yf.download(
-                    ticker, start=str(start),
-                    end=str(today + dt.timedelta(days=1)),
-                    progress=False, auto_adjust=True, interval="1d",
-                )
-                if new_df is not None and not new_df.empty:
-                    if isinstance(new_df.columns, pd.MultiIndex):
-                        new_df = new_df.copy()
-                        new_df.columns = [c[0] for c in new_df.columns]
-                    combined = pd.concat([existing_df, new_df])
-                    combined = combined[~combined.index.duplicated(keep="last")]
-                    combined.sort_index(inplace=True)
-                    return ticker, combined
-                return ticker, existing_df
-            else:
-                df = yf.download(ticker, period="90d", progress=False,
-                                 auto_adjust=True, interval="1d")
-                if df is not None and not df.empty and isinstance(df.columns, pd.MultiIndex):
-                    df = df.copy()
-                    df.columns = [c[0] for c in df.columns]
-                return ticker, (df if df is not None and not df.empty else pd.DataFrame())
-        except Exception as exc:
-            print(f"price_cache: download error for {ticker}: {exc}")
-            return ticker, pd.DataFrame()
-
-    to_download = (
-        [(t, _parquet_read(t)) for t in stale] +
-        [(t, None) for t in missing]
-    )
-
-    if to_download:
-        fetched_count = 0
-        with _cf.ThreadPoolExecutor(max_workers=20) as ex:
-            futs = {ex.submit(_fetch_one, t, existing): t for t, existing in to_download}
-            for fut, ticker in list(futs.items()):
+            raw = yf.download(
+                chunk, period="90d",
+                group_by="ticker", auto_adjust=True,
+                threads=True, progress=False,
+            )
+            if raw is None or raw.empty:
+                for t in chunk:
+                    result[t] = pd.DataFrame()
+                continue
+            for t in chunk:
                 try:
-                    _, df = fut.result(timeout=10)
+                    if isinstance(raw.columns, pd.MultiIndex):
+                        lvl0 = set(raw.columns.get_level_values(0))
+                        lvl1 = set(raw.columns.get_level_values(1))
+                        if t in lvl0:
+                            df = raw[t].copy()
+                        elif t in lvl1:
+                            df = raw.xs(t, axis=1, level=1).copy()
+                        else:
+                            df = pd.DataFrame()
+                    elif len(chunk) == 1:
+                        df = raw.copy()
+                    else:
+                        df = pd.DataFrame()
                     if df is not None and not df.empty:
-                        _parquet_write(ticker, df)
-                        result[ticker] = df
+                        # flatten any remaining MultiIndex
+                        if isinstance(df.columns, pd.MultiIndex):
+                            df.columns = [c[0] for c in df.columns]
+                        _parquet_write(t, df)
+                        result[t] = df
                         fetched_count += 1
                     else:
-                        result[ticker] = pd.DataFrame()
-                except _cf.TimeoutError:
-                    print(f"skipped {ticker} — timeout")
-                    result[ticker] = pd.DataFrame()
+                        result[t] = pd.DataFrame()
                 except Exception:
-                    result[ticker] = pd.DataFrame()
-        if fetched_count:
-            print(f"price_cache: parquet wrote {fetched_count} tickers to {_PARQUET_DIR}")
+                    result[t] = pd.DataFrame()
+        except Exception as exc:
+            print(f"price_cache: batch download error (chunk {i//CHUNK}): {exc}")
+            for t in chunk:
+                result[t] = pd.DataFrame()
 
+    if fetched_count:
+        print(f"price_cache: cached {fetched_count} tickers → {_PARQUET_DIR}")
     return result
 
 
