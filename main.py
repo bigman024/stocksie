@@ -16901,13 +16901,15 @@ class StockPredictorApp(tk.Tk):
             text="⚡ Computing quant metrics...", fg=DIM))
 
         def _worker():
+            import traceback as _tb
             qb = {}
             inst = {}
             sykes = None
             try:
                 qb = run_quant_brain(ticker, price_df, info)
+                print(f"[QB] run_quant_brain done, qb empty={not qb}")
             except Exception:
-                pass
+                print(f"[QB] run_quant_brain EXCEPTION:\n{_tb.format_exc()}")
             try:
                 inst = run_institutional_analysis(ticker, price_df, info)
             except Exception:
@@ -16917,7 +16919,14 @@ class StockPredictorApp(tk.Tk):
             except Exception:
                 pass
             # Update fast results first
-            self.after(0, lambda q=qb, i=inst, s=sykes: self._update_quant_brain_ui(q, i, s))
+            print(f"[QB] scheduling _update_quant_brain_ui, qb={bool(qb)}")
+            def _safe_update(q, i, s):
+                try:
+                    self._update_quant_brain_ui(q, i, s)
+                    print("[QB] _update_quant_brain_ui completed OK")
+                except Exception:
+                    print(f"[QB] _update_quant_brain_ui EXCEPTION:\n{_tb.format_exc()}")
+            self.after(0, lambda q=qb, i=inst, s=sykes: _safe_update(q, i, s))
             # Macro is slow — update separately
             try:
                 macro = run_macro_framework(ticker, info)
