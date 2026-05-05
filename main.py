@@ -18270,6 +18270,10 @@ class StockPredictorApp(tk.Tk):
                 except Exception:
                     _bulk_data = {}
 
+            print(f"[MOM DEBUG] _bulk_data type={type(_bulk_data)} len={len(_bulk_data) if _bulk_data else 0}")
+            if _bulk_data:
+                first = next(iter(_bulk_data.items()))
+                print(f"[MOM DEBUG] first ticker={first[0]} df columns={list(first[1].columns) if first[1] is not None and not first[1].empty else 'empty'}")
             _with_data = sum(1 for t in universe if _bulk_data and _bulk_data.get(t) is not None and not _bulk_data.get(t).empty)
             _with_enough = sum(1 for t in universe if _bulk_data and _bulk_data.get(t) is not None and len(_bulk_data.get(t)) >= 55)
             print(f"[MOM] universe={len(universe)} tickers_with_data={_with_data} tickers_with_55+rows={_with_enough}")

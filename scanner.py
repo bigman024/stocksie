@@ -874,6 +874,11 @@ def scan_gaps(
         if df is not None and not df.empty and len(df) >= 22
     }
 
+    for ticker, df in hist_map.items():
+        print(f"[GAP DEBUG] {ticker} columns: {list(df.columns)}")
+        print(f"[GAP DEBUG] {ticker} first 3 rows:\n{df.head(3)}")
+        break
+
     results: List[dict] = []
     for ticker, hist_raw in hist_map.items():
         try:
