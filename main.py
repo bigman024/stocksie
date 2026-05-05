@@ -17283,7 +17283,16 @@ class StockPredictorApp(tk.Tk):
         _sort_cb.bind("<<ComboboxSelected>>", lambda e: self._ms_apply_filters())
 
         ms_cols = ("rank", "ticker", "verdict", "score", "chg10d", "rsi", "vol_ratio", "catalyst")
-        self._ms_tree = ttk.Treeview(res_card, columns=ms_cols,
+        _ms_style = ttk.Style()
+        _ms_style.configure("MS.Treeview", background=BG_CARD, foreground=FG,
+                            fieldbackground=BG_CARD, rowheight=24, font=FONT_XS)
+        _ms_style.configure("MS.Treeview.Heading", background=BG_SECTION, foreground=ACCENT, font=FONT_XS)
+        _ms_style.map("MS.Treeview", background=[("selected", BG_CARD_ALT)])
+        ms_tree_f = tk.Frame(res_card, bg=BG_CARD)
+        ms_tree_f.pack(fill="both", expand=True)
+        ms_tree_f.grid_rowconfigure(0, weight=1)
+        ms_tree_f.grid_columnconfigure(0, weight=1)
+        self._ms_tree = ttk.Treeview(ms_tree_f, columns=ms_cols, style="MS.Treeview",
                                      show="headings", height=10, selectmode="browse")
         ms_heads = {"rank": "#", "ticker": "Ticker", "verdict": "Verdict",
                     "score": "Score", "chg10d": "10d %", "rsi": "RSI",
@@ -17297,16 +17306,12 @@ class StockPredictorApp(tk.Tk):
         self._ms_tree.tag_configure("buy",   foreground=GREEN_C, background="#0d2e1f")
         self._ms_tree.tag_configure("wait",  foreground=ORANGE_C)
         self._ms_tree.tag_configure("pass_", foreground=DIM)
-        ms_vsb = ttk.Scrollbar(res_card, orient="vertical", command=self._ms_tree.yview)
-        ms_hsb = ttk.Scrollbar(res_card, orient="horizontal", command=self._ms_tree.xview)
+        ms_vsb = ttk.Scrollbar(ms_tree_f, orient="vertical", command=self._ms_tree.yview)
+        ms_hsb = ttk.Scrollbar(ms_tree_f, orient="horizontal", command=self._ms_tree.xview)
         self._ms_tree.configure(yscrollcommand=ms_vsb.set, xscrollcommand=ms_hsb.set)
-        ms_tree_f = tk.Frame(res_card, bg=BG_CARD)
-        ms_tree_f.pack(fill="both", expand=True)
-        self._ms_tree.grid(row=0, column=0, sticky="nsew", in_=ms_tree_f)
-        ms_vsb.grid(row=0, column=1, sticky="ns", in_=ms_tree_f)
-        ms_hsb.grid(row=1, column=0, sticky="ew", in_=ms_tree_f)
-        ms_tree_f.grid_rowconfigure(0, weight=1)
-        ms_tree_f.grid_columnconfigure(0, weight=1)
+        self._ms_tree.grid(row=0, column=0, sticky="nsew")
+        ms_vsb.grid(row=0, column=1, sticky="ns")
+        ms_hsb.grid(row=1, column=0, sticky="ew")
         self._ms_tree.bind("<Double-1>", self._ms_on_double_click)
         self._ms_mom_status_lbl = tk.Label(res_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
         self._ms_mom_status_lbl.pack(anchor="w", pady=(2, 0))
@@ -18218,6 +18223,7 @@ class StockPredictorApp(tk.Tk):
 
             self._ms_mom_results = mom_results
             elapsed = (dt.datetime.now() - t0).seconds
+            self.after(0, self._ms_apply_filters)
             if not _timed_out[0]:
                 self.after(0, lambda r=mom_results, e=elapsed: self._ms_mom_status_lbl.config(
                     text=f"✓ {len(r)} result(s) — {e}s", fg=GREEN_C))

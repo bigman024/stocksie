@@ -17,14 +17,21 @@ import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
-# ── Parquet file cache ──────────────────────────────────────────────────────
+# ── File cache (pickle — no extra dependencies) ─────────────────────────────
 
 _PARQUET_DIR = Path.home() / ".stock_predictor_cache"
-_PARQUET_DIR.mkdir(exist_ok=True)
+try:
+    _PARQUET_DIR.mkdir(parents=True, exist_ok=True)
+    _test_file = _PARQUET_DIR / ".write_test"
+    _test_file.write_text("ok")
+    _test_file.unlink()
+    print(f"price_cache: cache directory OK → {_PARQUET_DIR}")
+except Exception as _dir_exc:
+    print(f"price_cache: WARNING — cache directory not writable: {_PARQUET_DIR} ({_dir_exc})")
 
 def _parquet_path(ticker: str) -> Path:
     safe = ticker.replace("/", "_").replace(".", "_")
-    return _PARQUET_DIR / f"{safe}.parquet"
+    return _PARQUET_DIR / f"{safe}.pkl"
 
 def _parquet_is_fresh(ticker: str) -> bool:
     p = _parquet_path(ticker)
@@ -35,7 +42,7 @@ def _parquet_is_fresh(ticker: str) -> bool:
 
 def _parquet_read(ticker: str) -> Optional[pd.DataFrame]:
     try:
-        df = pd.read_parquet(_parquet_path(ticker))
+        df = pd.read_pickle(_parquet_path(ticker))
         return df if not df.empty else None
     except Exception:
         return None
@@ -44,9 +51,9 @@ def _parquet_write(ticker: str, df: pd.DataFrame) -> None:
     if df is None or df.empty:
         return
     try:
-        df.to_parquet(_parquet_path(ticker))
+        df.to_pickle(_parquet_path(ticker))
     except Exception as exc:
-        print(f"price_cache: parquet write failed for {ticker}: {exc}")
+        print(f"price_cache: write FAILED for {ticker}: {exc}")
 
 # ── Config ─────────────────────────────────────────────────────────────────
 
@@ -455,7 +462,8 @@ def _bulk_parquet_cache(tickers: list, period: str) -> dict:
                     df = df.copy()
                     df.columns = [c[0] for c in df.columns]
                 return ticker, (df if df is not None and not df.empty else pd.DataFrame())
-        except Exception:
+        except Exception as exc:
+            print(f"price_cache: download error for {ticker}: {exc}")
             return ticker, pd.DataFrame()
 
     to_download = (
