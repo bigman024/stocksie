@@ -17386,7 +17386,7 @@ class StockPredictorApp(tk.Tk):
                   command=lambda: self._ms_open_fullscreen(
                       self._ms_tree, "Momentum Filter — Full Screen")).pack(side="right")
 
-        ms_cols = ("rank", "ticker", "verdict", "score", "chg10d", "rsi", "vol_ratio", "catalyst")
+        ms_cols = ("rank", "ticker", "sector", "industry", "verdict", "score", "chg10d", "rsi", "vol_ratio", "catalyst")
         _ms_style = ttk.Style()
         _ms_style.configure("MS.Treeview", background=BG_CARD, foreground=FG,
                             fieldbackground=BG_CARD, rowheight=24, font=FONT_XS)
@@ -17398,15 +17398,15 @@ class StockPredictorApp(tk.Tk):
         ms_tree_f.grid_columnconfigure(0, weight=1)
         self._ms_tree = ttk.Treeview(ms_tree_f, columns=ms_cols, style="MS.Treeview",
                                      show="headings", height=10, selectmode="browse")
-        ms_heads = {"rank": "#", "ticker": "Ticker", "verdict": "Verdict",
-                    "score": "Score", "chg10d": "10d %", "rsi": "RSI",
+        ms_heads = {"rank": "#", "ticker": "Ticker", "sector": "Sector", "industry": "Industry",
+                    "verdict": "Verdict", "score": "Score", "chg10d": "10d %", "rsi": "RSI",
                     "vol_ratio": "Vol Ratio", "catalyst": "Catalyst / Rationale"}
-        ms_widths = {"rank": 36, "ticker": 72, "verdict": 72, "score": 60,
-                     "chg10d": 70, "rsi": 60, "vol_ratio": 80, "catalyst": 500}
+        ms_widths = {"rank": 36, "ticker": 72, "sector": 120, "industry": 160,
+                     "verdict": 72, "score": 60, "chg10d": 70, "rsi": 60, "vol_ratio": 80, "catalyst": 400}
         for c in ms_cols:
             self._ms_tree.heading(c, text=ms_heads[c])
             self._ms_tree.column(c, width=ms_widths[c],
-                                 anchor="w" if c == "catalyst" else "center")
+                                 anchor="w" if c in ("catalyst", "sector", "industry") else "center")
         self._ms_tree.tag_configure("buy",   foreground=GREEN_C, background="#0d2e1f")
         self._ms_tree.tag_configure("wait",  foreground=ORANGE_C)
         self._ms_tree.tag_configure("pass_", foreground=DIM)
@@ -17947,7 +17947,10 @@ class StockPredictorApp(tk.Tk):
             sigs = r["sigs"]
             tag = "buy" if r["verdict"] == "BUY" else ("wait" if r["verdict"] == "WAIT" else "pass_")
             self._ms_tree.insert("", "end", tags=(tag,), values=(
-                rank, r["ticker"], r["verdict"],
+                rank, r["ticker"],
+                sigs.get("sector", ""),
+                sigs.get("industry", ""),
+                r["verdict"],
                 f"{r['score']}/10",
                 f"{sigs.get('chg10d', 0):+.1f}%",
                 f"{sigs.get('rsi', 0):.1f}",
@@ -18334,20 +18337,21 @@ class StockPredictorApp(tk.Tk):
                 def _get_sector(t):
                     try:
                         info = _yf2.Ticker(t).info or {}
-                        return t, info.get("sector", "Unknown") or "Unknown", info.get("shortName", t) or t
+                        return t, info.get("sector", "Unknown") or "Unknown", info.get("shortName", t) or t, info.get("industry", "") or ""
                     except Exception:
-                        return t, "Unknown", t
+                        return t, "Unknown", t, ""
                 with _cf.ThreadPoolExecutor(max_workers=min(len(passing), 10)) as _sex:
                     _sfuts = {_sex.submit(_get_sector, t): t for t, _ in passing}
                     _smap = {}
                     for _sf in _cf.as_completed(_sfuts, timeout=30):
                         try:
-                            _t, _sec, _nm = _sf.result(timeout=5)
-                            _smap[_t] = (_sec, _nm)
+                            _t, _sec, _nm, _ind = _sf.result(timeout=5)
+                            _smap[_t] = (_sec, _nm, _ind)
                         except Exception:
                             pass
-                passing = [(t, {**sigs, "sector": _smap.get(t, ("Unknown", t))[0],
-                                "name": _smap.get(t, ("Unknown", t))[1]})
+                passing = [(t, {**sigs, "sector": _smap.get(t, ("Unknown", t, ""))[0],
+                                "name": _smap.get(t, ("Unknown", t, ""))[1],
+                                "industry": _smap.get(t, ("Unknown", t, ""))[2]})
                            for t, sigs in passing]
 
             mom_results = []
@@ -18575,7 +18579,10 @@ class StockPredictorApp(tk.Tk):
         tag = "buy" if r["verdict"] == "BUY" else ("wait" if r["verdict"] == "WAIT" else "pass_")
         catalyst_short = (r["catalyst"] or "")[:120]
         self._ms_tree.insert("", "end", tags=(tag,), values=(
-            r["rank"], r["ticker"], r["verdict"],
+            r["rank"], r["ticker"],
+            sigs.get("sector", ""),
+            sigs.get("industry", ""),
+            r["verdict"],
             f"{r['score']}/10",
             f"{sigs.get('chg10d', 0):+.1f}%",
             f"{sigs.get('rsi', 0):.1f}",
