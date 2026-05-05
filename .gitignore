@@ -25,3 +25,4 @@ watchlist.json
 # Investor tracker user data
 investors.json
 scanner_results.json
+frontend/node_modules/
