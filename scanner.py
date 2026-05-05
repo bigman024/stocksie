@@ -879,6 +879,7 @@ def scan_gaps(
         try:
             hist_naive = hist_raw.copy()
             hist_naive.index = hist_naive.index.tz_localize(None) if hist_naive.index.tz is not None else hist_naive.index
+            hist_naive.columns = [c.capitalize() for c in hist_naive.columns]
             closes = hist_naive["Close"].squeeze().dropna()
             volumes = hist_naive["Volume"].squeeze().dropna()
             if len(closes) < 22:

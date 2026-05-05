@@ -7637,9 +7637,11 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
             raw = _yf.download(ticker, period="6mo", interval="1d",
                                progress=False, auto_adjust=True)
             if raw is None or len(raw) < 55:
+                print(f"[FILTER] {ticker} rejected: no data or too few rows from yfinance")
                 return None
             price_df = _flatten_yf_df(raw)
         if len(price_df) < 55:
+            print(f"[FILTER] {ticker} rejected: only {len(price_df)} rows (need 55)")
             return None
 
         if isinstance(price_df.columns, pd.MultiIndex):
@@ -7649,26 +7651,33 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
 
         # 10-day price change (-5% to +60% — wide enough for any market)
         if len(close) < 11:
+            print(f"[FILTER] {ticker} rejected: close has {len(close)} rows (need 11)")
             return None
         chg10d = float((close.iloc[-1] / close.iloc[-11] - 1) * 100)
+        print(f"[FILTER] checking {ticker}: chg10d={chg10d:+.1f}%")
         if not (-5.0 <= chg10d <= 60.0):
+            print(f"[FILTER] {ticker} rejected: chg10d={chg10d:.1f}%")
             return None
 
         # RSI(14) (30-85 — includes oversold recovery and strong uptrend)
         tech = add_technical_indicators(price_df)
         rsi_s = tech.get("RSI_14")
         if rsi_s is None or rsi_s.dropna().empty:
+            print(f"[FILTER] {ticker} rejected: RSI_14 missing or empty")
             return None
         rsi = float(rsi_s.dropna().iloc[-1])
         if not (30.0 <= rsi <= 85.0):
+            print(f"[FILTER] {ticker} rejected: rsi={rsi:.1f}")
             return None
 
         # SMA20, SMA50 — soft signals only (no hard exclusion)
         sma20_s = tech.get("SMA_20")
         sma50_s = tech.get("SMA_50")
         if sma20_s is None or sma50_s is None:
+            print(f"[FILTER] {ticker} rejected: SMA20={sma20_s is not None} SMA50={sma50_s is not None}")
             return None
         if sma20_s.dropna().empty or sma50_s.dropna().empty:
+            print(f"[FILTER] {ticker} rejected: SMA20 or SMA50 dropna empty")
             return None
         sma20 = float(sma20_s.dropna().iloc[-1])
         sma50 = float(sma50_s.dropna().iloc[-1])
@@ -7681,6 +7690,7 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
         last_vol = float(volume.iloc[-1])
         vol_ratio = last_vol / vol20 if vol20 > 0 else 1.0
         if vol_ratio < 0.7:
+            print(f"[FILTER] {ticker} rejected: vol_ratio={vol_ratio:.2f}")
             return None
 
         name = (info or {}).get("name", ticker) or ticker
@@ -7697,7 +7707,8 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
             "above_sma50": above_sma50,
             "vol_ratio": vol_ratio,
         }
-    except Exception:
+    except Exception as e:
+        print(f"[FILTER] {ticker} EXCEPTION: {e}")
         return None
 
 
@@ -18246,18 +18257,22 @@ class StockPredictorApp(tk.Tk):
             ))
             try:
                 from price_cache import bulk_cache_universe
-                _bulk_data = bulk_cache_universe(universe, period="60d")
+                _bulk_data = bulk_cache_universe(universe, period="90d")
             except Exception:
                 _bulk_data = None
                 try:
                     _raw_fallback = yf.download(
-                        " ".join(universe), period="60d",
+                        " ".join(universe), period="90d",
                         group_by="ticker", auto_adjust=True,
                         threads=True, progress=False)
                     from price_cache import _split_batch
                     _bulk_data = _split_batch(_raw_fallback, universe)
                 except Exception:
                     _bulk_data = {}
+
+            _with_data = sum(1 for t in universe if _bulk_data and _bulk_data.get(t) is not None and not _bulk_data.get(t).empty)
+            _with_enough = sum(1 for t in universe if _bulk_data and _bulk_data.get(t) is not None and len(_bulk_data.get(t)) >= 55)
+            print(f"[MOM] universe={len(universe)} tickers_with_data={_with_data} tickers_with_55+rows={_with_enough}")
 
             _done_count = [0]
             _done_lock = threading.Lock()
