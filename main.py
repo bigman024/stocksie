@@ -11468,7 +11468,7 @@ class StockPredictorApp(tk.Tk):
                         _ticker_ctx = (
                             f"\n\nCURRENTLY LOADED TICKER: {_cur_ticker} ({_name})"
                             f"\n  Sector: {_sector} | Industry: {_industry}"
-                            f"\n  Price: ${_price:.2f}" if _price else f"\n  Price: N/A"
+                            + (f"\n  Price: ${_price:.2f}" if _price else "\n  Price: N/A")
                         )
                         if _pe != "N/A":
                             _ticker_ctx += f" | P/E: {_pe:.1f}" if isinstance(_pe, float) else f" | P/E: {_pe}"
