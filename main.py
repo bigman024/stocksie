@@ -1438,11 +1438,11 @@ class DataFetcher:
     """Single entry point for stock data, company info (cached), insider data, and news. Reuse one instance for shared cache."""
     def __init__(
         self,
-        company_info_ttl: float = 300.0,
-        data_cache_ttl: float = 120.0,
+        company_info_ttl: float = 3600.0,
+        data_cache_ttl: float = 300.0,
         news_cache_ttl: float = 90.0,
-        disk_price_ttl: float = 900.0,
-        disk_info_ttl: float = 600.0,
+        disk_price_ttl: float = 3600.0,
+        disk_info_ttl: float = 86400.0,
     ):
         self._company_info_cache: Dict[str, Tuple[dict, float]] = {}
         self._company_info_ttl = company_info_ttl
@@ -1535,8 +1535,19 @@ class DataFetcher:
             self._price_cache[cache_key] = (disk_df.copy(), now)
             return disk_df.copy()
         logger.info("Fetching stock data for %s  period=%s", ticker, period)
-        stock = yf.Ticker(ticker)
-        df = stock.history(period=period, interval=interval)
+        df = pd.DataFrame()
+        try:
+            stock = yf.Ticker(ticker)
+            df = stock.history(period=period, interval=interval)
+        except Exception:
+            pass
+        if df.empty:
+            # Fallback: try Polygon/SQLite price cache
+            try:
+                from price_cache import get_cached_price_data
+                df = get_cached_price_data(ticker_u, period=period)
+            except Exception:
+                pass
         if df.empty:
             raise ValueError(f"No price data returned for '{ticker}'. Check the symbol.")
         df.index = pd.to_datetime(df.index).tz_localize(None)
@@ -1713,7 +1724,7 @@ _default_data_fetcher: Optional["DataFetcher"] = None
 def _get_data_fetcher() -> "DataFetcher":
     global _default_data_fetcher
     if _default_data_fetcher is None:
-        _default_data_fetcher = DataFetcher(company_info_ttl=300.0)
+        _default_data_fetcher = DataFetcher(company_info_ttl=3600.0)
     return _default_data_fetcher
 
 
@@ -16771,6 +16782,11 @@ class StockPredictorApp(tk.Tk):
     def _update_quant_brain_ui(self, qb, inst, sykes):
         """Update Quant Brain card labels with computed results."""
         if not qb:
+            try:
+                self._qb_regime_lbl.config(
+                    text="Insufficient price history for quant analysis (need 30+ days).", fg=DIM)
+            except Exception:
+                pass
             return
 
         # ── Statistical Edge
