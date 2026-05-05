@@ -13305,6 +13305,8 @@ class StockPredictorApp(tk.Tk):
             if str(self._nb.select()) == str(self._tab_movers):
                 if time.time() - self._movers_last_refresh > 300:
                     self._refresh_movers()
+            elif str(self._nb.select()) == str(self._tab_chat):
+                self._chat_update_context_label()
         except Exception:
             pass
 
