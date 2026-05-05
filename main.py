@@ -34,6 +34,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urlparse
 
 try:
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except Exception:
+    pass
+
+try:
     from gov_contracts import get_contract_alerts, ContractAlert
     _GOV_CONTRACTS_AVAILABLE = True
 except ImportError:
@@ -1711,6 +1717,14 @@ def _get_data_fetcher() -> "DataFetcher":
     return _default_data_fetcher
 
 
+def _flatten_yf_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Flatten yfinance 1.2+ MultiIndex columns (e.g. ('Close','AAPL') → 'Close')."""
+    if df is not None and isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = [col[0] for col in df.columns]
+    return df
+
+
 def fetch_stock_data(ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
     """Return OHLCV DataFrame for *ticker*. Uses shared DataFetcher (cache)."""
     return _get_data_fetcher().fetch_stock_data(ticker, period, interval)
@@ -2369,6 +2383,9 @@ def _rsi(series: pd.Series, period: int = 14) -> pd.Series:
 def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Add technical indicator columns to an OHLCV DataFrame, adapting to data length."""
     df = df.copy()
+    # yfinance 1.2+ returns MultiIndex columns even for single-ticker downloads
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [col[0] for col in df.columns]
     n_rows = len(df)
 
     for window in (5, 10, 20, 50, 200):
@@ -2500,6 +2517,9 @@ def add_insider_signals(price_df: pd.DataFrame, insider_df: pd.DataFrame) -> pd.
 
 def build_feature_matrix(price_df, insider_df=None, target_horizon=5):
     """Full pipeline: tech indicators -> insider signals -> macro features -> binary target."""
+    if isinstance(price_df.columns, pd.MultiIndex):
+        price_df = price_df.copy()
+        price_df.columns = [col[0] for col in price_df.columns]
     df = add_technical_indicators(price_df)
     df = add_insider_signals(df, insider_df)
 
@@ -7618,10 +7638,12 @@ def _compute_momentum_signals(ticker: str, price_df=None, info: dict = None):
                                progress=False, auto_adjust=True)
             if raw is None or len(raw) < 55:
                 return None
-            price_df = raw
+            price_df = _flatten_yf_df(raw)
         if len(price_df) < 55:
             return None
 
+        if isinstance(price_df.columns, pd.MultiIndex):
+            price_df = _flatten_yf_df(price_df)
         close = price_df["Close"].squeeze()
         volume = price_df["Volume"].squeeze()
 
@@ -7690,10 +7712,11 @@ def _compute_raw_momentum_metrics(ticker: str, price_df=None, info: dict = None)
                                progress=False, auto_adjust=True)
             if raw is None or len(raw) < 55:
                 return None
-            price_df = raw
+            price_df = _flatten_yf_df(raw)
         if len(price_df) < 55:
             return None
 
+        price_df = _flatten_yf_df(price_df)
         close = price_df["Close"].squeeze()
         volume = price_df["Volume"].squeeze()
 
