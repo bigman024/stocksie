@@ -250,9 +250,23 @@ def _compute_risk_metrics(df: pd.DataFrame) -> dict:
 
 def _compute_regime() -> dict:
     try:
-        spy = yf.download("SPY", period="3mo", progress=False, auto_adjust=True)
+        spy = pd.DataFrame()
+        # Try Polygon/SQLite cache first (avoids yfinance rate limits)
+        try:
+            import sys, os
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from price_cache import get_cached_price_data
+            spy = get_cached_price_data("SPY", period="3mo")
+        except Exception:
+            pass
+        if spy.empty:
+            spy = yf.download("SPY", period="3mo", progress=False, auto_adjust=True,
+                              timeout=15)
         if spy.empty:
             raise ValueError("No SPY data")
+        # Flatten MultiIndex if needed
+        if isinstance(spy.columns, pd.MultiIndex):
+            spy.columns = [c[0] for c in spy.columns]
         close = spy["Close"].dropna()
         sma20 = close.rolling(20).mean().iloc[-1]
         sma50 = close.rolling(50).mean().iloc[-1] if len(close) >= 50 else sma20

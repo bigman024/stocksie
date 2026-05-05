@@ -1726,14 +1726,21 @@ class DataFetcher:
                     self._company_info_cache[key] = (out_disk, now)
                     sm = (out_disk.get("long_business_summary") or "").strip()
                     if len(sm) < 50:
+                        _alt_src = None
                         alt = _try_google_business_summary(
                             key,
                             str(out_disk.get("long_name") or out_disk.get("name") or key),
                             str(out_disk.get("exchange") or "NASDAQ"),
                         )
                         if alt:
+                            _alt_src = "google"
+                        else:
+                            alt = _try_sec_description(key, quote_type=out_disk.get("quote_type", ""))
+                            if alt:
+                                _alt_src = "sec_edgar"
+                        if alt:
                             out_disk["long_business_summary"] = alt
-                            out_disk["business_summary_source"] = "google"
+                            out_disk["business_summary_source"] = _alt_src
                             self._company_info_cache[key] = (out_disk, now)
                             self._save_info_disk(key, out_disk)
                     return out_disk

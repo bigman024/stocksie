@@ -1038,20 +1038,30 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
     """
     logger.info("Running valuation analysis for %s", ticker)
 
-    stock = yf.Ticker(ticker)
-    raw_info = {}
-    for attempt in range(2):
-        try:
-            raw_info = stock.info or {}
-            if raw_info:
-                break
-            if attempt == 0:
-                _time.sleep(0.65)  # short backoff before retry (faster UX)
-        except Exception as e:
-            logger.debug("Yahoo info failed for %s (attempt %s): %s", ticker, attempt + 1, e)
-            if attempt == 0:
-                _time.sleep(0.65)
-    fast_layer = _fast_info_layer(stock)
+    # If company_info already has price data (fetched + cached by DataFetcher),
+    # skip the yfinance re-fetch — avoids rate limits hitting every Search & Analyze
+    _has_price = company_info and (
+        company_info.get("currentPrice") or company_info.get("regularMarketPrice")
+    )
+    if _has_price:
+        raw_info = {}
+        fast_layer = {}
+        stock = None
+    else:
+        stock = yf.Ticker(ticker)
+        raw_info = {}
+        for attempt in range(2):
+            try:
+                raw_info = stock.info or {}
+                if raw_info:
+                    break
+                if attempt == 0:
+                    _time.sleep(0.65)
+            except Exception as e:
+                logger.debug("Yahoo info failed for %s (attempt %s): %s", ticker, attempt + 1, e)
+                if attempt == 0:
+                    _time.sleep(0.65)
+        fast_layer = _fast_info_layer(stock)
     # company_info first; fast_info fills gaps when full `info` is empty/rate-limited; raw_info wins when good
     info = _build_merged_info(company_info, raw_info, fast_layer)
     # Normalize main.py keys to Yahoo-style so valuation sees them
@@ -1085,7 +1095,7 @@ def run_valuation(ticker: str, company_info: dict = None, current_price_override
     if not current_price and current_price_override is not None:
         current_price = _coerce_price(current_price_override)
 
-    if not current_price:
+    if not current_price and stock is not None:
         # History often works when `info` / fast_info are blocked (401 / rate limit)
         for period in ("5d", "1mo", "3mo", "1y"):
             try:
