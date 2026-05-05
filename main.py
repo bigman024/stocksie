@@ -11452,10 +11452,8 @@ class StockPredictorApp(tk.Tk):
                     response += f"\n\n_(Response time: {_elapsed}s)_"
                 else:
                     import time as _time
-                    from llm_clients import create_llm_client
+                    import anthropic as _anthropic
                     _t0 = _time.time()
-                    client = create_llm_client("anthropic", max_tokens=2000,
-                                               api_key=_api_key or None)
                     _cur_ticker = (self._ticker or "").strip().upper()
                     _cur_info = self._last_info or {}
                     _ticker_ctx = ""
@@ -11506,14 +11504,39 @@ class StockPredictorApp(tk.Tk):
                     )
                     history = _messages_snapshot[:-1][-6:]
                     messages = history + [{"role": "user", "content": user_text}]
-                    response = client.chat_messages(system_prompt, messages)
+
+                    _key = _api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+                    _ac = _anthropic.Anthropic(api_key=_key)
+
+                    # Clear "Thinking…" and mark stream start position
+                    self.after(0, lambda: self._chat_replace_last("", "ai_msg"))
+                    # Small sleep to let the after() callback execute before streaming starts
+                    _time.sleep(0.05)
+
+                    _chunks: list[str] = []
+                    with _ac.messages.stream(
+                        model="claude-sonnet-4-6",
+                        max_tokens=2000,
+                        system=system_prompt,
+                        messages=messages,
+                    ) as _stream:
+                        for _chunk in _stream.text_stream:
+                            _chunks.append(_chunk)
+                            _so_far = "".join(_chunks)
+                            self.after(0, lambda t=_so_far: self._chat_update_last(t, "ai_msg"))
+
                     _elapsed = round(_time.time() - _t0, 1)
-                    response += f"\n\n_(Response time: {_elapsed}s)_"
+                    response = "".join(_chunks) + f"\n\n_(Response time: {_elapsed}s)_"
 
                 self._chat_messages.append({"role": "assistant", "content": response})
                 if len(self._chat_messages) > 20:
                     self._chat_messages = self._chat_messages[-20:]
-                self.after(0, lambda: self._chat_replace_last(response, "ai_msg"))
+                if _render_url:
+                    # Non-streaming Render API path: replace "Thinking…" with full response
+                    self.after(0, lambda r=response: self._chat_replace_last(r, "ai_msg"))
+                else:
+                    # Streaming path: text already live, just append elapsed footer
+                    self.after(0, lambda r=response: self._chat_update_last(r, "ai_msg"))
             except Exception as exc:  # noqa: BLE001
                 self.after(0, lambda: self._chat_replace_last(f"Error: {exc}", "error_msg"))
 
@@ -11521,18 +11544,32 @@ class StockPredictorApp(tk.Tk):
         _threading.Thread(target=_worker, daemon=True).start()
 
     def _chat_replace_last(self, text: str, tag: str):
-        """Replace the last line in the chat (the 'Thinking…' placeholder) with the real response."""
+        """Replace the last 'Thinking…' placeholder; records stream start index for incremental updates."""
         self._chat_history.config(state="normal")
-        # Find and remove the last "Thinking…" line
         content = self._chat_history.get("1.0", "end")
         idx = content.rfind("Thinking…")
         if idx != -1:
             line_start = f"1.0 + {idx} chars"
             line_end = f"1.0 + {idx + len('Thinking…')} chars"
             self._chat_history.delete(line_start, line_end)
-            self._chat_history.insert(line_start, text, tag)
+            self._chat_stream_start_index = line_start
+            if text:
+                self._chat_history.insert(line_start, text, tag)
         else:
+            self._chat_stream_start_index = self._chat_history.index("end - 1 chars")
             self._chat_history.insert("end", f"{text}\n", tag)
+        self._chat_history.config(state="disabled")
+        self._chat_history.see("end")
+
+    def _chat_update_last(self, text: str, tag: str):
+        """Overwrite the streaming region with the latest accumulated text (called per chunk)."""
+        self._chat_history.config(state="normal")
+        start = getattr(self, "_chat_stream_start_index", None)
+        if start:
+            self._chat_history.delete(start, "end - 1 chars")
+            self._chat_history.insert(start, text, tag)
+        else:
+            self._chat_history.insert("end", text, tag)
         self._chat_history.config(state="disabled")
         self._chat_history.see("end")
 
