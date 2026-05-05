@@ -1560,7 +1560,7 @@ class DataFetcher:
         data_cache_ttl: float = 300.0,
         news_cache_ttl: float = 90.0,
         disk_price_ttl: float = 3600.0,
-        disk_info_ttl: float = 86400.0,
+        disk_info_ttl: float = 604800.0,
     ):
         self._company_info_cache: Dict[str, Tuple[dict, float]] = {}
         self._company_info_ttl = company_info_ttl
@@ -1609,7 +1609,7 @@ class DataFetcher:
     def _info_disk_path(self, ticker_u: str) -> str:
         return os.path.join(self._disk_dir, f"info_{ticker_u}.pkl")
 
-    def _try_load_info_disk(self, ticker_u: str) -> Optional[dict]:
+    def _try_load_info_disk(self, ticker_u: str, allow_stale: bool = False) -> Optional[dict]:
         path = self._info_disk_path(ticker_u)
         if not os.path.isfile(path):
             return None
@@ -1619,11 +1619,14 @@ class DataFetcher:
             if not isinstance(payload, (list, tuple)) or len(payload) != 2:
                 return None
             ts, data = payload[0], payload[1]
-            if time.time() - float(ts) > self._disk_info_ttl:
-                return None
             if not isinstance(data, dict):
                 return None
-            return dict(data)
+            expired = time.time() - float(ts) > self._disk_info_ttl
+            if expired and not allow_stale:
+                return None
+            d = dict(data)
+            d["_cache_stale"] = expired
+            return d
         except Exception as exc:
             logger.debug("Disk info cache read failed %s: %s", path, exc)
             return None
@@ -1718,37 +1721,43 @@ class DataFetcher:
                             self._company_info_cache[key] = (out_m, now)
                             self._save_info_disk(key, out_m)
                     return out_m
-            disk_info = self._try_load_info_disk(key)
-            if disk_info is not None:
-                if _info_complete(disk_info):
-                    out_disk = dict(disk_info)
-                    out_disk["dividend_yield"] = normalize_dividend_yield_pct(out_disk)
-                    self._company_info_cache[key] = (out_disk, now)
-                    sm = (out_disk.get("long_business_summary") or "").strip()
-                    if len(sm) < 50:
-                        _alt_src = None
-                        alt = _try_google_business_summary(
-                            key,
-                            str(out_disk.get("long_name") or out_disk.get("name") or key),
-                            str(out_disk.get("exchange") or "NASDAQ"),
-                        )
+            # Try fresh disk cache first, then stale as fallback
+            disk_info = self._try_load_info_disk(key, allow_stale=False)
+            stale_info = None
+            if disk_info is None:
+                stale_info = self._try_load_info_disk(key, allow_stale=True)
+            usable = disk_info or stale_info
+            if usable is not None:
+                out_disk = {k: v for k, v in usable.items() if k != "_cache_stale"}
+                out_disk["dividend_yield"] = normalize_dividend_yield_pct(out_disk)
+                # Always serve from cache (even stale) — enrich summary if missing
+                self._company_info_cache[key] = (out_disk, now)
+                sm = (out_disk.get("long_business_summary") or "").strip()
+                if len(sm) < 50:
+                    _alt_src = None
+                    alt = _try_google_business_summary(
+                        key,
+                        str(out_disk.get("long_name") or out_disk.get("name") or key),
+                        str(out_disk.get("exchange") or "NASDAQ"),
+                    )
+                    if alt:
+                        _alt_src = "google"
+                    else:
+                        alt = _try_sec_description(key, quote_type=out_disk.get("quote_type", ""))
                         if alt:
-                            _alt_src = "google"
-                        else:
-                            alt = _try_sec_description(key, quote_type=out_disk.get("quote_type", ""))
-                            if alt:
-                                _alt_src = "sec_edgar"
-                        if alt:
-                            out_disk["long_business_summary"] = alt
-                            out_disk["business_summary_source"] = _alt_src
-                            self._company_info_cache[key] = (out_disk, now)
-                            self._save_info_disk(key, out_disk)
+                            _alt_src = "sec_edgar"
+                    if alt:
+                        out_disk["long_business_summary"] = alt
+                        out_disk["business_summary_source"] = _alt_src
+                        self._company_info_cache[key] = (out_disk, now)
+                        self._save_info_disk(key, out_disk)
+                # If stale and has good data, return it; background refresh happens next call
+                if stale_info is not None and _info_complete(out_disk):
                     return out_disk
-                else:
-                    # Disk cache exists but lacks sector/industry — seed memory cache so
-                    # any concurrent call (e.g. run_valuation) doesn't hit Yahoo a second
-                    # time for the same ticker while we do the fresh fetch below.
-                    self._company_info_cache[key] = (dict(disk_info), now)
+                # Fresh cache → return directly
+                if disk_info is not None:
+                    return out_disk
+                # Stale with incomplete data → fall through to fresh Yahoo fetch
         try:
             stock = yf.Ticker(ticker)
             info = stock.info or {}
