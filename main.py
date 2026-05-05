@@ -17200,7 +17200,11 @@ class StockPredictorApp(tk.Tk):
         tk.Label(pe_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
                  text="Earnings in past 5 days  |  Gap 3%+  |  Volume 2x+  |  Price still above gap open  |  RSI 45-80").pack(anchor="w")
         pe_cols = ("ticker", "gap_pct", "vol_ratio", "rsi", "days_since", "price", "sma20")
-        self._ms_pe_tree = ttk.Treeview(pe_card, columns=pe_cols,
+        pe_f = tk.Frame(pe_card, bg=BG_CARD)
+        pe_f.pack(fill="both", expand=True, pady=(4, 0))
+        pe_f.grid_rowconfigure(0, weight=1)
+        pe_f.grid_columnconfigure(0, weight=1)
+        self._ms_pe_tree = ttk.Treeview(pe_f, columns=pe_cols,
                                         show="headings", height=8, selectmode="browse")
         pe_heads = {"ticker": "Ticker", "gap_pct": "Gap %", "vol_ratio": "Vol Ratio",
                     "rsi": "RSI", "days_since": "Days Ago", "price": "Price", "sma20": "> SMA20"}
@@ -17210,14 +17214,10 @@ class StockPredictorApp(tk.Tk):
             self._ms_pe_tree.heading(c, text=pe_heads[c])
             self._ms_pe_tree.column(c, width=pe_widths[c], anchor="center")
         self._ms_pe_tree.tag_configure("yes", foreground=GREEN_C)
-        pe_vsb = ttk.Scrollbar(pe_card, orient="vertical", command=self._ms_pe_tree.yview)
+        pe_vsb = ttk.Scrollbar(pe_f, orient="vertical", command=self._ms_pe_tree.yview)
         self._ms_pe_tree.configure(yscrollcommand=pe_vsb.set)
-        pe_f = tk.Frame(pe_card, bg=BG_CARD)
-        pe_f.pack(fill="both", expand=True, pady=(4, 0))
-        self._ms_pe_tree.grid(row=0, column=0, sticky="nsew", in_=pe_f)
-        pe_vsb.grid(row=0, column=1, sticky="ns", in_=pe_f)
-        pe_f.grid_rowconfigure(0, weight=1)
-        pe_f.grid_columnconfigure(0, weight=1)
+        self._ms_pe_tree.grid(row=0, column=0, sticky="nsew")
+        pe_vsb.grid(row=0, column=1, sticky="ns")
         self._ms_pe_tree.bind("<Double-1>", self._ms_on_double_click_generic)
         self._ms_pe_status_lbl = tk.Label(pe_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
         self._ms_pe_status_lbl.pack(anchor="w", pady=(2, 0))
@@ -17229,7 +17229,11 @@ class StockPredictorApp(tk.Tk):
         tk.Label(rs_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
                  text="RS = stock return minus sector ETF return for each period. Sorted by composite score descending.").pack(anchor="w")
         rs_cols = ("ticker", "sector", "rs_5d", "rs_10d", "rs_20d", "score")
-        self._ms_rs_tree = ttk.Treeview(rs_card, columns=rs_cols,
+        rs_f = tk.Frame(rs_card, bg=BG_CARD)
+        rs_f.pack(fill="both", expand=True, pady=(4, 0))
+        rs_f.grid_rowconfigure(0, weight=1)
+        rs_f.grid_columnconfigure(0, weight=1)
+        self._ms_rs_tree = ttk.Treeview(rs_f, columns=rs_cols,
                                         show="headings", height=10, selectmode="browse")
         rs_heads = {"ticker": "Ticker", "sector": "Sector",
                     "rs_5d": "RS 5D", "rs_10d": "RS 10D", "rs_20d": "RS 20D", "score": "Score"}
@@ -17240,14 +17244,10 @@ class StockPredictorApp(tk.Tk):
                                     anchor="w" if c == "sector" else "center")
         self._ms_rs_tree.tag_configure("strong", foreground=GREEN_C)
         self._ms_rs_tree.tag_configure("weak",   foreground=RED_C)
-        rs_vsb = ttk.Scrollbar(rs_card, orient="vertical", command=self._ms_rs_tree.yview)
+        rs_vsb = ttk.Scrollbar(rs_f, orient="vertical", command=self._ms_rs_tree.yview)
         self._ms_rs_tree.configure(yscrollcommand=rs_vsb.set)
-        rs_f = tk.Frame(rs_card, bg=BG_CARD)
-        rs_f.pack(fill="both", expand=True, pady=(4, 0))
-        self._ms_rs_tree.grid(row=0, column=0, sticky="nsew", in_=rs_f)
-        rs_vsb.grid(row=0, column=1, sticky="ns", in_=rs_f)
-        rs_f.grid_rowconfigure(0, weight=1)
-        rs_f.grid_columnconfigure(0, weight=1)
+        self._ms_rs_tree.grid(row=0, column=0, sticky="nsew")
+        rs_vsb.grid(row=0, column=1, sticky="ns")
         self._ms_rs_tree.bind("<Double-1>", self._ms_on_double_click_generic)
         self._ms_rs_status_lbl = tk.Label(rs_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
         self._ms_rs_status_lbl.pack(anchor="w", pady=(2, 0))
@@ -17259,7 +17259,11 @@ class StockPredictorApp(tk.Tk):
         tk.Label(gap_card, font=FONT_XS, bg=BG_CARD, fg=DIM,
                  text="Gap 3%+  |  Volume 1.5x+ 20-day avg  |  Current price >= gap open").pack(anchor="w")
         gap_cols = ("ticker", "gap_pct", "gap_date", "vol_ratio", "holding", "price")
-        self._ms_gap_tree = ttk.Treeview(gap_card, columns=gap_cols,
+        gap_f = tk.Frame(gap_card, bg=BG_CARD)
+        gap_f.pack(fill="both", expand=True, pady=(4, 0))
+        gap_f.grid_rowconfigure(0, weight=1)
+        gap_f.grid_columnconfigure(0, weight=1)
+        self._ms_gap_tree = ttk.Treeview(gap_f, columns=gap_cols,
                                          show="headings", height=8, selectmode="browse")
         gap_heads = {"ticker": "Ticker", "gap_pct": "Gap %", "gap_date": "Date",
                      "vol_ratio": "Vol Ratio", "holding": "Gap Holding", "price": "Price"}
@@ -17270,20 +17274,16 @@ class StockPredictorApp(tk.Tk):
             self._ms_gap_tree.column(c, width=gap_widths[c], anchor="center")
         self._ms_gap_tree.tag_configure("holding",     foreground=GREEN_C)
         self._ms_gap_tree.tag_configure("not_holding", foreground=DIM)
-        gap_vsb = ttk.Scrollbar(gap_card, orient="vertical", command=self._ms_gap_tree.yview)
+        gap_vsb = ttk.Scrollbar(gap_f, orient="vertical", command=self._ms_gap_tree.yview)
         self._ms_gap_tree.configure(yscrollcommand=gap_vsb.set)
-        gap_f = tk.Frame(gap_card, bg=BG_CARD)
-        gap_f.pack(fill="both", expand=True, pady=(4, 0))
-        self._ms_gap_tree.grid(row=0, column=0, sticky="nsew", in_=gap_f)
-        gap_vsb.grid(row=0, column=1, sticky="ns", in_=gap_f)
-        gap_f.grid_rowconfigure(0, weight=1)
-        gap_f.grid_columnconfigure(0, weight=1)
+        self._ms_gap_tree.grid(row=0, column=0, sticky="nsew")
+        gap_vsb.grid(row=0, column=1, sticky="ns")
         self._ms_gap_tree.bind("<Double-1>", self._ms_on_double_click_generic)
         self._ms_gap_status_lbl = tk.Label(gap_card, text="⏳ Waiting...", font=FONT_XS, bg=BG_CARD, fg=DIM, anchor="w")
         self._ms_gap_status_lbl.pack(anchor="w", pady=(2, 0))
 
         # ── Original Momentum Screener results ────────────────────────
-        _, res_card = _make_card(f, title="Momentum Filter  (10d chg 5-40%, RSI 55-75, above SMA20+50, elevated vol)",
+        _, res_card = _make_card(f, title="Momentum Filter  (10d chg -5–60%, RSI 30–85, vol ≥0.7x)",
                                  border_color=BG_CARD_BORDER,
                                  padx=12, pady=8, margin_x=12, margin_y=(4, 4))
 
@@ -17391,7 +17391,7 @@ class StockPredictorApp(tk.Tk):
         self._ms_detail.insert("1.0",
             "Click 'Run All Screeners' to begin.\n\n"
             "Four screeners run in parallel:\n"
-            "  1. Momentum Filter  — 10d change 5-40%, RSI 55-75, above SMA20+50, elevated volume\n"
+            "  1. Momentum Filter  — 10d change -5–60%, RSI 30–85, vol ≥0.7x\n"
             "  2. Post-Earnings    — gapped up 3%+ on earnings day, volume 2x+, still holding\n"
             "  3. Relative Strength — outperforming sector ETF over 5/10/20 days\n"
             "  4. Gap Scanner      — gapped up this week, gap still intact\n\n"
@@ -18117,8 +18117,8 @@ class StockPredictorApp(tk.Tk):
                 res = []
                 fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
                     scan_post_earnings_momentum, universe,
-                    days_back=15, min_vol_ratio=1.5, workers=20)
-                res = fut.result(timeout=120)
+                    days_back=7, min_vol_ratio=1.5, workers=30)
+                res = fut.result(timeout=240)
                 elapsed = (dt.datetime.now() - t0).seconds
                 self._ms_pe_results = res
                 self.after(0, lambda r=res, e=elapsed: (
@@ -18128,7 +18128,7 @@ class StockPredictorApp(tk.Tk):
                 ))
             except _cf.TimeoutError:
                 self.after(0, lambda: self._ms_pe_status_lbl.config(
-                    text="⚠ Timed out after 120s — click Run to retry", fg=RED_C))
+                    text="⚠ Timed out after 240s — click Run to retry", fg=RED_C))
                 res = []
             except Exception as exc:
                 self.after(0, lambda e=exc: self._ms_pe_status_lbl.config(
