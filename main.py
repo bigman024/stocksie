@@ -7805,7 +7805,7 @@ def _llm_call(prompt: str, max_tokens: int = 512, use_web_search: bool = True) -
         return ""
 
 
-def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
+def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = "", api_key: str = ""):
     """Evaluate a momentum stock via LLM. Returns (verdict, score, catalyst, rationale, risk)."""
     prompt = (
         f"Stock: {ticker} ({company_name}), Sector: {sigs.get('sector', 'Unknown')}\n"
@@ -7828,9 +7828,9 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
     verdict, score, catalyst, rationale, risk = "PASS", 5, "none identified", "", "n/a"
     try:
         import anthropic
-        _ant_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_KEY", "")
+        _ant_key = api_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_KEY", "")
         if not _ant_key:
-            return verdict, score, "No ANTHROPIC_API_KEY set", "", risk
+            return verdict, score, "No API key — enter it in the AI Analyst tab", "", risk
         client = anthropic.Anthropic(api_key=_ant_key)
         msg = client.messages.create(
             model="claude-opus-4-5",
@@ -7863,7 +7863,7 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
     return verdict, score, catalyst, rationale, risk
 
 
-def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float, screeners: list):
+def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float, screeners: list, api_key: str = ""):
     """Evaluate a shortlisted ticker via LLM. Returns (verdict, catalyst, entry, stop, target)."""
     screener_list = ", ".join(screeners) if screeners else "momentum filter"
     prompt = (
@@ -7883,9 +7883,9 @@ def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float
     out_entry, out_stop, out_target = entry, stop, target
     try:
         import anthropic
-        _ant_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_KEY", "")
+        _ant_key = api_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_KEY", "")
         if not _ant_key:
-            return verdict, "No ANTHROPIC_API_KEY set", out_entry, out_stop, out_target
+            return verdict, "No API key — enter it in the AI Analyst tab", out_entry, out_stop, out_target
         client = anthropic.Anthropic(api_key=_ant_key)
         msg = client.messages.create(
             model="claude-opus-4-5",
@@ -18015,6 +18015,12 @@ class StockPredictorApp(tk.Tk):
         from scanner import (scan_post_earnings_momentum,
                              scan_relative_strength, scan_gaps)
 
+        # Grab API key once from UI field (anthropic provider)
+        _ant_api_key = getattr(self, "_ai_apikey_var", None)
+        _ant_api_key = _ant_api_key.get().strip() if _ant_api_key else ""
+        if not _ant_api_key:
+            _ant_api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+
         # Shared state for coordinating shortlist build
         _results_lock = threading.Lock()
         _completed = {"pe": None, "rs": None, "gap": None, "mom": None}
@@ -18072,7 +18078,7 @@ class StockPredictorApp(tk.Tk):
             try:
                 fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
                     scan_relative_strength, universe, workers=20)
-                res = fut.result(timeout=60)
+                res = fut.result(timeout=180)
                 elapsed = (dt.datetime.now() - t0).seconds
                 self._ms_rs_results = res
                 self.after(0, lambda r=res, e=elapsed: (
@@ -18082,7 +18088,7 @@ class StockPredictorApp(tk.Tk):
                 ))
             except _cf.TimeoutError:
                 self.after(0, lambda: self._ms_rs_status_lbl.config(
-                    text="⚠ Timed out after 60s — click Run to retry", fg=RED_C))
+                    text="⚠ Timed out after 180s — click Run to retry", fg=RED_C))
                 res = []
             except Exception as exc:
                 self.after(0, lambda e=exc: self._ms_rs_status_lbl.config(
@@ -18099,7 +18105,7 @@ class StockPredictorApp(tk.Tk):
             try:
                 fut = _cf.ThreadPoolExecutor(max_workers=1).submit(
                     scan_gaps, universe, workers=20)
-                res = fut.result(timeout=60)
+                res = fut.result(timeout=180)
                 elapsed = (dt.datetime.now() - t0).seconds
                 self._ms_gap_results = res
                 self.after(0, lambda r=res, e=elapsed: (
@@ -18109,7 +18115,7 @@ class StockPredictorApp(tk.Tk):
                 ))
             except _cf.TimeoutError:
                 self.after(0, lambda: self._ms_gap_status_lbl.config(
-                    text="⚠ Timed out after 60s — click Run to retry", fg=RED_C))
+                    text="⚠ Timed out after 180s — click Run to retry", fg=RED_C))
                 res = []
             except Exception as exc:
                 self.after(0, lambda e=exc: self._ms_gap_status_lbl.config(
@@ -18218,7 +18224,7 @@ class StockPredictorApp(tk.Tk):
                                text=f"Claude: momentum {r}/{tot}: {t}"))
                 try:
                     verdict, score, catalyst, rationale, risk = _call_claude_momentum(
-                        ticker, sigs, company_name=sigs.get("name", ticker))
+                        ticker, sigs, company_name=sigs.get("name", ticker), api_key=_ant_api_key)
                 except Exception as exc:
                     verdict, score, catalyst, rationale, risk = "PASS", 5, "n/a", str(exc)[:80], "n/a"
                 row = {"rank": rank, "ticker": ticker, "verdict": verdict,
@@ -18322,7 +18328,7 @@ class StockPredictorApp(tk.Tk):
                              "last_price": entry, "name": ticker, "sector": ""}
                 try:
                     verdict, _, catalyst, rationale, _ = _call_claude_shortlist(
-                        ticker, entry, stop, target, screeners)
+                        ticker, entry, stop, target, screeners, api_key=_ant_api_key)
                 except Exception as exc:
                     verdict, catalyst, rationale = "WAIT", "n/a", str(exc)[:80]
                 self.after(0, lambda t=ticker, v=verdict, cat=catalyst,
@@ -18464,8 +18470,10 @@ class StockPredictorApp(tk.Tk):
                 target = round(entry * 1.08, 2)
                 risk_per_share = entry - stop
                 shares_for_100 = int(100 / risk_per_share) if risk_per_share > 0 else 0
+                _key = getattr(self, "_ai_apikey_var", None)
+                _key = _key.get().strip() if _key else os.environ.get("ANTHROPIC_API_KEY", "")
                 verdict, score, catalyst, rationale, risk = _call_claude_momentum(
-                    ticker, sigs, company_name=info.get("name", ticker))
+                    ticker, sigs, company_name=info.get("name", ticker), api_key=_key)
                 self.after(0, lambda: self._momentum_panel_paint(
                     ticker, verdict, score, catalyst, rationale, risk,
                     entry, stop, target, shares_for_100))
