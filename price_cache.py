@@ -474,7 +474,9 @@ def get_cache_stats(tickers: list) -> dict:
     """Return {"fresh": int, "stale": int, "missing": int} for a list of tickers."""
     pool = _get_pool()
     if not pool:
-        return {"fresh": 0, "stale": 0, "missing": len(tickers)}
+        fresh = sum(1 for t in tickers if _parquet_is_fresh(t))
+        stale = sum(1 for t in tickers if _parquet_path(t).exists() and not _parquet_is_fresh(t))
+        return {"fresh": fresh, "stale": stale, "missing": len(tickers) - fresh - stale}
     fresh_count = stale_count = missing_count = 0
     cutoff = _cache_cutoff()
     conn = pool.getconn()
