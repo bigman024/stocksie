@@ -7828,7 +7828,10 @@ def _call_claude_momentum(ticker: str, sigs: dict, company_name: str = ""):
     verdict, score, catalyst, rationale, risk = "PASS", 5, "none identified", "", "n/a"
     try:
         import anthropic
-        client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+        _ant_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_KEY", "")
+        if not _ant_key:
+            return verdict, score, "No ANTHROPIC_API_KEY set", "", risk
+        client = anthropic.Anthropic(api_key=_ant_key)
         msg = client.messages.create(
             model="claude-opus-4-5",
             max_tokens=512,
@@ -7880,7 +7883,10 @@ def _call_claude_shortlist(ticker: str, entry: float, stop: float, target: float
     out_entry, out_stop, out_target = entry, stop, target
     try:
         import anthropic
-        client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+        _ant_key = os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_KEY", "")
+        if not _ant_key:
+            return verdict, "No ANTHROPIC_API_KEY set", out_entry, out_stop, out_target
+        client = anthropic.Anthropic(api_key=_ant_key)
         msg = client.messages.create(
             model="claude-opus-4-5",
             max_tokens=400,

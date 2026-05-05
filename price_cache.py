@@ -456,7 +456,7 @@ def _bulk_parquet_cache(tickers: list, period: str) -> dict:
                     return ticker, combined
                 return ticker, existing_df
             else:
-                df = yf.download(ticker, period="30d", progress=False,
+                df = yf.download(ticker, period="90d", progress=False,
                                  auto_adjust=True, interval="1d")
                 if df is not None and not df.empty and isinstance(df.columns, pd.MultiIndex):
                     df = df.copy()
@@ -529,9 +529,12 @@ def _split_batch(raw: pd.DataFrame, tickers: list) -> dict:
                 except Exception:
                     result[t] = pd.DataFrame()
         else:
-            # Single ticker returned without MultiIndex
-            for t in tickers:
-                result[t] = raw.copy()
+            # Non-MultiIndex result — only valid if exactly one ticker was requested
+            if len(tickers) == 1:
+                result[tickers[0]] = raw.copy()
+            else:
+                # Can't safely attribute a flat DataFrame to multiple tickers
+                return {t: pd.DataFrame() for t in tickers}
     except Exception:
         return {t: pd.DataFrame() for t in tickers}
     return result
