@@ -2602,6 +2602,38 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
         df["Momentum_10"] = df["Close"] - df["Close"].shift(10)
         df["ROC_10"] = df["Close"].pct_change(10) * 100
 
+    # ADX (Average Directional Index) — trend strength; >25 = trending
+    if n_rows > 14 and all(c in df.columns for c in ("High", "Low", "Close")):
+        tr = pd.concat([
+            df["High"] - df["Low"],
+            (df["High"] - df["Close"].shift()).abs(),
+            (df["Low"]  - df["Close"].shift()).abs(),
+        ], axis=1).max(axis=1)
+        dm_p = (df["High"] - df["High"].shift()).clip(lower=0)
+        dm_m = (df["Low"].shift() - df["Low"]).clip(lower=0)
+        dm_p[dm_p < dm_m] = 0.0
+        dm_m[dm_m < dm_p] = 0.0
+        _atr = tr.ewm(alpha=1/14, adjust=False).mean()
+        di_p = 100 * dm_p.ewm(alpha=1/14, adjust=False).mean() / (_atr + 1e-9)
+        di_m = 100 * dm_m.ewm(alpha=1/14, adjust=False).mean() / (_atr + 1e-9)
+        dx   = 100 * (di_p - di_m).abs() / (di_p + di_m + 1e-9)
+        df["ADX_14"]  = dx.ewm(alpha=1/14, adjust=False).mean()
+        df["DI_plus"] = di_p
+        df["DI_minus"] = di_m
+
+    # Williams %R — short-term momentum; >-20 overbought, <-80 oversold
+    if n_rows > 14:
+        h14 = df["High"].rolling(14).max()
+        l14 = df["Low"].rolling(14).min()
+        df["Williams_R"] = -100 * (h14 - df["Close"]) / (h14 - l14 + 1e-9)
+
+    # CCI — Commodity Channel Index; >+100 strong momentum, <-100 strong downside
+    if n_rows > 20:
+        tp = (df["High"] + df["Low"] + df["Close"]) / 3
+        sma_tp = tp.rolling(20).mean()
+        mad = tp.rolling(20).apply(lambda x: np.mean(np.abs(x - x.mean())), raw=True)
+        df["CCI_20"] = (tp - sma_tp) / (0.015 * mad + 1e-9)
+
     return df
 
 
@@ -16958,6 +16990,11 @@ class StockPredictorApp(tk.Tk):
             anchor="w", wraplength=900, justify="left")
         # Hidden until small-cap detected
 
+        self._qb_mom_forecast_lbl = tk.Label(
+            qb_card, text="", font=FONT_SM, bg=BG_CARD, fg=DIM,
+            anchor="w", wraplength=900, justify="left")
+        self._qb_mom_forecast_lbl.pack(anchor="w", pady=(2, 0))
+
         self._qb_macro_lbl = tk.Label(
             qb_card, text=placeholder, font=FONT_SM, bg=BG_CARD, fg=DIM,
             wraplength=900, justify="left", anchor="w")
@@ -17142,6 +17179,53 @@ class StockPredictorApp(tk.Tk):
             self._qb_sykes_lbl.pack(anchor="w", pady=(2, 0))
         else:
             self._qb_sykes_lbl.pack_forget()
+
+        # ── Momentum Forecast (ARIMA + GARCH + ADX)
+        mf = qb.get("momentum_forecast", {})
+        if mf:
+            arima = mf.get("arima", {})
+            garch = mf.get("garch", {})
+            phase = mf.get("momentum_phase", "—")
+            mscore = mf.get("momentum_score", 0)
+            adx_v = mf.get("adx", 0.0)
+
+            arima_dir = arima.get("direction", "N/A")
+            arima_pct = arima.get("point_chg_pct", 0.0)
+            ci80l = arima.get("ci_80_low", 0.0)
+            ci80h = arima.get("ci_80_high", 0.0)
+
+            garch_vol = garch.get("vol_5d_annualised")
+            vol_regime = garch.get("vol_regime", "—")
+
+            dir_sym = ("▲" if arima_dir == "Up" else "▼" if arima_dir == "Down" else "◆")
+            dir_clr = (GREEN_C if arima_dir == "Up" else
+                       RED_C if arima_dir == "Down" else ORANGE_C)
+
+            phase_clr = (GREEN_C if phase == "Accelerating" else
+                         RED_C if phase == "Topping" else
+                         ORANGE_C if phase == "Decelerating" else DIM)
+
+            score_bar = "▓" * mscore + "░" * (10 - mscore)
+            score_clr = GREEN_C if mscore >= 7 else (ORANGE_C if mscore >= 4 else RED_C)
+
+            vol_txt = f"{garch_vol:.0f}% ann. ({vol_regime})" if garch_vol else "—"
+            arima_err = arima.get("error")
+            arima_txt = (
+                f"{dir_sym} {arima_dir} {arima_pct:+.2f}%  [80% CI: {ci80l:+.1f}% … {ci80h:+.1f}%]"
+                if not arima_err else f"ARIMA: {arima_err}"
+            )
+
+            mom_text = (
+                f"Momentum Forecast (5d):\n"
+                f"  ARIMA: {arima_txt}\n"
+                f"  GARCH vol: {vol_txt}  |  ADX: {adx_v:.0f}"
+                f"{'  ✓ Trending' if adx_v >= 25 else '  (no clear trend)'}\n"
+                f"  Phase: {phase}  |  Score: {score_bar} {mscore}/10"
+            )
+            self._qb_mom_forecast_lbl.config(text=mom_text, fg=dir_clr)
+        else:
+            self._qb_mom_forecast_lbl.config(
+                text="Momentum Forecast: computing...", fg=DIM)
 
         # ── Quant verdict
         ev = edge.get("expected_value", 0)

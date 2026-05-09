@@ -97,6 +97,39 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     # change) carries the same signal stationarily and is preferred for ML.
     df["ROC_10"] = df["Close"].pct_change(10) * 100
 
+    # ── ADX (Average Directional Index) — trend strength ─────────────
+    tr = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - df["Close"].shift()).abs(),
+        (df["Low"]  - df["Close"].shift()).abs(),
+    ], axis=1).max(axis=1)
+    dm_p = (df["High"] - df["High"].shift()).clip(lower=0).copy()
+    dm_m = (df["Low"].shift() - df["Low"]).clip(lower=0).copy()
+    dm_p[dm_p < dm_m] = 0.0
+    dm_m[dm_m < dm_p] = 0.0
+    _atr = tr.ewm(alpha=1/14, adjust=False).mean()
+    di_p = 100 * dm_p.ewm(alpha=1/14, adjust=False).mean() / (_atr + 1e-9)
+    di_m = 100 * dm_m.ewm(alpha=1/14, adjust=False).mean() / (_atr + 1e-9)
+    dx   = 100 * (di_p - di_m).abs() / (di_p + di_m + 1e-9)
+    df["ADX_14"]   = dx.ewm(alpha=1/14, adjust=False).mean()
+    df["DI_plus"]  = di_p
+    df["DI_minus"] = di_m
+
+    # ── Williams %R ───────────────────────────────────────────────────
+    h14 = df["High"].rolling(14).max()
+    l14 = df["Low"].rolling(14).min()
+    df["Williams_R"] = -100 * (h14 - df["Close"]) / (h14 - l14 + 1e-9)
+
+    # ── CCI (Commodity Channel Index) ─────────────────────────────────
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3
+    sma_tp = tp.rolling(20).mean()
+    mad = tp.rolling(20).apply(lambda x: np.mean(np.abs(x - x.mean())), raw=True)
+    df["CCI_20"] = (tp - sma_tp) / (0.015 * mad + 1e-9)
+
+    # ── Shorter-term ROC (1d, 3d) for momentum acceleration ──────────
+    df["ROC_1d"] = df["Close"].pct_change(1) * 100
+    df["ROC_3d"] = df["Close"].pct_change(3) * 100
+
     # ── Documented high-IC momentum factors ──────────────────────────
     df = _add_momentum_factors(df)
 
