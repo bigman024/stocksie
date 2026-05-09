@@ -8895,6 +8895,7 @@ class StockPredictorApp(tk.Tk):
             ("_bl_mom_dot", "MOMENTUM"),
             ("_bl_val_dot", "VALUATION"),
             ("_bl_ins_dot", "INSIDER ACTIVITY"),
+            ("_bl_forecast_dot", "FORECAST"),
         ):
             _f = tk.Frame(bl_ind_frame, bg=BG_CARD)
             _f.pack(side="left", padx=(0, 20))
@@ -8914,7 +8915,7 @@ class StockPredictorApp(tk.Tk):
             tk.Label(sb_hdr, text=_h, font=("Segoe UI", 8, "bold"),
                      bg=BG_CARD, fg=DIM, width=_w // 8, anchor="w").pack(side="left")
         self._sb_rows: dict = {}
-        for _sig_name in ("Momentum", "Valuation", "ML Model", "Insiders", "News"):
+        for _sig_name in ("Momentum", "Valuation", "ML Model", "Insiders", "News", "Forecast"):
             _row = tk.Frame(sb_card, bg=BG_CARD)
             _row.pack(fill="x", pady=1)
             tk.Label(_row, text=_sig_name, font=FONT_SM, bg=BG_CARD,
@@ -16925,6 +16926,34 @@ class StockPredictorApp(tk.Tk):
                          self._toggle_section(h, c, a))
             return hdr_lbl, content, arrow_var
 
+        # ── MOMENTUM FORECAST section (top of card, expanded by default) ──
+        mf_hdr, mf_content, mf_arrow = _make_section(qb_card, "MOMENTUM FORECAST (5-DAY)")
+        self._qb_mf_dir_lbl = tk.Label(
+            mf_content, text="Computing forecast…",
+            font=FONT_H2, bg=BG_CARD, fg=DIM, anchor="w")
+        self._qb_mf_dir_lbl.pack(anchor="w", pady=(2, 0))
+        self._qb_mf_ci_lbl = tk.Label(
+            mf_content, text="",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w")
+        self._qb_mf_ci_lbl.pack(anchor="w")
+        self._qb_mf_vol_lbl = tk.Label(
+            mf_content, text="",
+            font=FONT_SM, bg=BG_CARD, fg=DIM, anchor="w")
+        self._qb_mf_vol_lbl.pack(anchor="w", pady=(2, 0))
+        self._qb_mf_phase_lbl = tk.Label(
+            mf_content, text="",
+            font=FONT_H3, bg=BG_CARD, fg=DIM, anchor="w")
+        self._qb_mf_phase_lbl.pack(anchor="w", pady=(2, 0))
+        self._qb_mf_score_lbl = tk.Label(
+            mf_content, text="",
+            font=("Consolas", 9), bg=BG_CARD, fg=DIM, anchor="w")
+        self._qb_mf_score_lbl.pack(anchor="w", pady=(0, 4))
+        # Expand by default
+        self.after(50, lambda: self._toggle_section(mf_hdr, mf_content, mf_arrow))
+
+        sep_mf = tk.Frame(qb_card, bg=BG_CARD_BORDER, height=1)
+        sep_mf.pack(fill="x", pady=(0, 6))
+
         # Section 1: Statistical Edge
         _make_section(qb_card, "STATISTICAL EDGE")
         self._qb_edge_lbl = tk.Label(
@@ -16989,11 +17018,6 @@ class StockPredictorApp(tk.Tk):
             qb_card, text="", font=FONT_SM, bg=BG_CARD, fg=ORANGE_C,
             anchor="w", wraplength=900, justify="left")
         # Hidden until small-cap detected
-
-        self._qb_mom_forecast_lbl = tk.Label(
-            qb_card, text="", font=FONT_SM, bg=BG_CARD, fg=DIM,
-            anchor="w", wraplength=900, justify="left")
-        self._qb_mom_forecast_lbl.pack(anchor="w", pady=(2, 0))
 
         self._qb_macro_lbl = tk.Label(
             qb_card, text=placeholder, font=FONT_SM, bg=BG_CARD, fg=DIM,
@@ -17180,52 +17204,98 @@ class StockPredictorApp(tk.Tk):
         else:
             self._qb_sykes_lbl.pack_forget()
 
-        # ── Momentum Forecast (ARIMA + GARCH + ADX)
+        # ── Momentum Forecast (ARIMA + GARCH + ADX) — prominent section
         mf = qb.get("momentum_forecast", {})
         if mf:
-            arima = mf.get("arima", {})
-            garch = mf.get("garch", {})
-            phase = mf.get("momentum_phase", "—")
+            arima  = mf.get("arima", {})
+            garch  = mf.get("garch", {})
+            phase  = mf.get("momentum_phase", "—")
             mscore = mf.get("momentum_score", 0)
-            adx_v = mf.get("adx", 0.0)
+            adx_v  = mf.get("adx", 0.0)
 
             arima_dir = arima.get("direction", "N/A")
             arima_pct = arima.get("point_chg_pct", 0.0)
             ci80l = arima.get("ci_80_low", 0.0)
             ci80h = arima.get("ci_80_high", 0.0)
 
-            garch_vol = garch.get("vol_5d_annualised")
+            garch_vol  = garch.get("vol_5d_annualised")
             vol_regime = garch.get("vol_regime", "—")
 
-            dir_sym = ("▲" if arima_dir == "Up" else "▼" if arima_dir == "Down" else "◆")
+            # Row 1 — direction
+            dir_sym = "▲" if arima_dir == "Up" else ("▼" if arima_dir == "Down" else "→")
             dir_clr = (GREEN_C if arima_dir == "Up" else
-                       RED_C if arima_dir == "Down" else ORANGE_C)
+                       RED_C   if arima_dir == "Down" else ORANGE_C)
+            dir_label = (f"{dir_sym} UP {arima_pct:+.2f}%"   if arima_dir == "Up" else
+                         f"{dir_sym} DOWN {arima_pct:+.2f}%" if arima_dir == "Down" else
+                         f"{dir_sym} NEUTRAL")
+            arima_err = arima.get("error")
+            self._qb_mf_dir_lbl.config(
+                text=dir_label if not arima_err else f"ARIMA: {arima_err}",
+                fg=dir_clr)
+            self._qb_mf_ci_lbl.config(
+                text=f"ARIMA 80% confidence range: {ci80l:+.1f}% to {ci80h:+.1f}%"
+                     if not arima_err else "",
+                fg=DIM)
 
-            phase_clr = (GREEN_C if phase == "Accelerating" else
-                         RED_C if phase == "Topping" else
-                         ORANGE_C if phase == "Decelerating" else DIM)
+            # Row 2 — volatility & trend
+            vol_clr = (GREEN_C  if vol_regime == "Normal" else
+                       DIM      if vol_regime == "Low" else
+                       ORANGE_C if vol_regime == "Elevated" else RED_C)
+            vol_txt = f"{garch_vol:.0f}% annualized ({vol_regime})" if garch_vol else "—"
+            trend_txt = "✓ Trending" if adx_v >= 25 else "(no clear trend)"
+            self._qb_mf_vol_lbl.config(
+                text=f"Volatility: {vol_txt}   |   ADX: {adx_v:.0f} {trend_txt}",
+                fg=vol_clr)
 
+            # Row 3 — phase & score
+            phase_clr = (GREEN_C  if phase == "Accelerating" else
+                         ORANGE_C if phase in ("Decelerating", "Bottoming") else
+                         RED_C    if phase == "Topping" else DIM)
             score_bar = "▓" * mscore + "░" * (10 - mscore)
             score_clr = GREEN_C if mscore >= 7 else (ORANGE_C if mscore >= 4 else RED_C)
+            self._qb_mf_phase_lbl.config(text=phase.upper(), fg=phase_clr)
+            self._qb_mf_score_lbl.config(
+                text=f"Momentum Score  {score_bar}  {mscore}/10", fg=score_clr)
 
-            vol_txt = f"{garch_vol:.0f}% ann. ({vol_regime})" if garch_vol else "—"
-            arima_err = arima.get("error")
-            arima_txt = (
-                f"{dir_sym} {arima_dir} {arima_pct:+.2f}%  [80% CI: {ci80l:+.1f}% … {ci80h:+.1f}%]"
-                if not arima_err else f"ARIMA: {arima_err}"
-            )
+            # ── FORECAST dot on Bottom Line card
+            forecast_up   = arima_dir == "Up"
+            forecast_down = arima_dir == "Down"
+            phase_strong  = phase in ("Accelerating", "Decelerating")
+            if forecast_up and phase_strong:
+                fc_dot_clr = GREEN_C
+            elif forecast_down or phase == "Topping":
+                fc_dot_clr = RED_C
+            else:
+                fc_dot_clr = ORANGE_C
+            try:
+                self._bl_forecast_dot.config(fg=fc_dot_clr)
+            except Exception:
+                pass
 
-            mom_text = (
-                f"Momentum Forecast (5d):\n"
-                f"  ARIMA: {arima_txt}\n"
-                f"  GARCH vol: {vol_txt}  |  ADX: {adx_v:.0f}"
-                f"{'  ✓ Trending' if adx_v >= 25 else '  (no clear trend)'}\n"
-                f"  Phase: {phase}  |  Score: {score_bar} {mscore}/10"
-            )
-            self._qb_mom_forecast_lbl.config(text=mom_text, fg=dir_clr)
+            # ── Signal Breakdown — Forecast row
+            if forecast_up:
+                fc_reading, fc_clr = "BULLISH", GREEN_C
+                fc_meaning = (f"ARIMA model projects {arima_pct:+.1f}% over 5 days"
+                              f" with {phase.lower()} momentum — supports the trade.")
+            elif forecast_down:
+                fc_reading, fc_clr = "BEARISH", RED_C
+                fc_meaning = (f"Model projects a down move ({arima_pct:+.1f}%) over 5 days"
+                              " — wait for reversal before entering.")
+            else:
+                fc_reading, fc_clr = "NEUTRAL", ORANGE_C
+                fc_meaning = "No clear directional signal from the forecast model — wait for a stronger setup."
+            try:
+                r_lbl, m_lbl = self._sb_rows["Forecast"]
+                r_lbl.config(text=fc_reading, fg=fc_clr)
+                m_lbl.config(text=fc_meaning, fg=FG)
+            except Exception:
+                pass
         else:
-            self._qb_mom_forecast_lbl.config(
-                text="Momentum Forecast: computing...", fg=DIM)
+            self._qb_mf_dir_lbl.config(text="Computing forecast…", fg=DIM)
+            self._qb_mf_ci_lbl.config(text="", fg=DIM)
+            self._qb_mf_vol_lbl.config(text="", fg=DIM)
+            self._qb_mf_phase_lbl.config(text="", fg=DIM)
+            self._qb_mf_score_lbl.config(text="", fg=DIM)
 
         # ── Quant verdict
         ev = edge.get("expected_value", 0)
