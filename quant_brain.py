@@ -74,7 +74,6 @@ def run_quant_brain(ticker: str, price_df, info: dict) -> dict:
         "kelly": {"kelly_fraction": 0.0, "half_kelly": 0.0},
         "regime": {"regime": "Unknown", "description": "Could not fetch SPY data.", "momentum_favorable": False},
         "factors": _default_factors(),
-        "momentum_forecast": {},
     }
 
     # ── Need at least minimal price data for most metrics
@@ -125,13 +124,6 @@ def run_quant_brain(ticker: str, price_df, info: dict) -> dict:
     # ── factors
     try:
         result["factors"] = _compute_factors(df, info)
-    except Exception:
-        pass
-
-    # ── momentum forecast (ARIMA + GARCH + ADX)
-    try:
-        if _MOMENTUM_PREDICTOR_OK and price_df is not None and not price_df.empty:
-            result["momentum_forecast"] = run_momentum_forecast(ticker, price_df)
     except Exception:
         pass
 

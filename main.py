@@ -17036,42 +17036,52 @@ class StockPredictorApp(tk.Tk):
         """Launch background thread to run quant brain analysis."""
         self.after(0, lambda: self._qb_regime_lbl.config(
             text="⚡ Computing quant metrics...", fg=DIM))
+        self.after(0, lambda: self._qb_mf_dir_lbl.config(
+            text="Computing forecast…", fg=DIM))
 
         def _worker():
-            import traceback as _tb
+            # ── Phase 1: fast quant metrics (< 3s) ───────────────────
             qb = {}
             inst = {}
             sykes = None
             try:
                 qb = run_quant_brain(ticker, price_df, info)
-                print(f"[QB] run_quant_brain done, qb empty={not qb}")
             except Exception:
-                print(f"[QB] run_quant_brain EXCEPTION:\n{_tb.format_exc()}")
+                logger.exception("[QB] run_quant_brain failed for %s", ticker)
             try:
                 inst = run_institutional_analysis(ticker, price_df, info)
             except Exception:
-                pass
+                logger.exception("[QB] run_institutional_analysis failed for %s", ticker)
             try:
                 sykes = run_sykes_scan(ticker, price_df, info)
             except Exception:
-                pass
-            # Update fast results first
-            print(f"[QB] scheduling _update_quant_brain_ui, qb={bool(qb)}")
+                logger.debug("[QB] run_sykes_scan failed for %s", ticker)
+
             def _safe_update(q, i, s):
                 try:
                     self._update_quant_brain_ui(q, i, s)
-                    print("[QB] _update_quant_brain_ui completed OK")
                 except Exception:
-                    print(f"[QB] _update_quant_brain_ui EXCEPTION:\n{_tb.format_exc()}")
+                    logger.exception("[QB] _update_quant_brain_ui failed for %s", ticker)
+
             self.after(0, lambda q=qb, i=inst, s=sykes: _safe_update(q, i, s))
-            # Macro is slow — update separately
+
+            # ── Phase 2: macro (slow network) ────────────────────────
             try:
                 macro = run_macro_framework(ticker, info)
             except Exception:
                 macro = {"error": "Macro analysis failed."}
             self.after(0, lambda m=macro: self._update_quant_macro_ui(m))
 
-        threading.Thread(target=_worker, daemon=True).start()
+            # ── Phase 3: ARIMA + GARCH forecast (15–30s, updates forecast section only)
+            try:
+                from momentum_predictor import run_momentum_forecast
+                mf = run_momentum_forecast(ticker, price_df)
+                if mf:
+                    self.after(0, lambda f=mf: self._update_momentum_forecast_ui(f))
+            except Exception:
+                logger.exception("[QB] run_momentum_forecast failed for %s", ticker)
+
+        threading.Thread(target=_worker, daemon=True, name=f"qb-{ticker}").start()
 
     def _update_quant_brain_ui(self, qb, inst, sykes):
         """Update Quant Brain card labels with computed results."""
@@ -17204,99 +17214,6 @@ class StockPredictorApp(tk.Tk):
         else:
             self._qb_sykes_lbl.pack_forget()
 
-        # ── Momentum Forecast (ARIMA + GARCH + ADX) — prominent section
-        mf = qb.get("momentum_forecast", {})
-        if mf:
-            arima  = mf.get("arima", {})
-            garch  = mf.get("garch", {})
-            phase  = mf.get("momentum_phase", "—")
-            mscore = mf.get("momentum_score", 0)
-            adx_v  = mf.get("adx", 0.0)
-
-            arima_dir = arima.get("direction", "N/A")
-            arima_pct = arima.get("point_chg_pct", 0.0)
-            ci80l = arima.get("ci_80_low", 0.0)
-            ci80h = arima.get("ci_80_high", 0.0)
-
-            garch_vol  = garch.get("vol_5d_annualised")
-            vol_regime = garch.get("vol_regime", "—")
-
-            # Row 1 — direction
-            dir_sym = "▲" if arima_dir == "Up" else ("▼" if arima_dir == "Down" else "→")
-            dir_clr = (GREEN_C if arima_dir == "Up" else
-                       RED_C   if arima_dir == "Down" else ORANGE_C)
-            dir_label = (f"{dir_sym} UP {arima_pct:+.2f}%"   if arima_dir == "Up" else
-                         f"{dir_sym} DOWN {arima_pct:+.2f}%" if arima_dir == "Down" else
-                         f"{dir_sym} NEUTRAL")
-            arima_err = arima.get("error")
-            self._qb_mf_dir_lbl.config(
-                text=dir_label if not arima_err else f"ARIMA: {arima_err}",
-                fg=dir_clr)
-            self._qb_mf_ci_lbl.config(
-                text=f"ARIMA 80% confidence range: {ci80l:+.1f}% to {ci80h:+.1f}%"
-                     if not arima_err else "",
-                fg=DIM)
-
-            # Row 2 — volatility & trend
-            vol_clr = (GREEN_C  if vol_regime == "Normal" else
-                       DIM      if vol_regime == "Low" else
-                       ORANGE_C if vol_regime == "Elevated" else RED_C)
-            vol_txt = f"{garch_vol:.0f}% annualized ({vol_regime})" if garch_vol else "—"
-            trend_txt = "✓ Trending" if adx_v >= 25 else "(no clear trend)"
-            self._qb_mf_vol_lbl.config(
-                text=f"Volatility: {vol_txt}   |   ADX: {adx_v:.0f} {trend_txt}",
-                fg=vol_clr)
-
-            # Row 3 — phase & score
-            phase_clr = (GREEN_C  if phase == "Accelerating" else
-                         ORANGE_C if phase in ("Decelerating", "Bottoming") else
-                         RED_C    if phase == "Topping" else DIM)
-            score_bar = "▓" * mscore + "░" * (10 - mscore)
-            score_clr = GREEN_C if mscore >= 7 else (ORANGE_C if mscore >= 4 else RED_C)
-            self._qb_mf_phase_lbl.config(text=phase.upper(), fg=phase_clr)
-            self._qb_mf_score_lbl.config(
-                text=f"Momentum Score  {score_bar}  {mscore}/10", fg=score_clr)
-
-            # ── FORECAST dot on Bottom Line card
-            forecast_up   = arima_dir == "Up"
-            forecast_down = arima_dir == "Down"
-            phase_strong  = phase in ("Accelerating", "Decelerating")
-            if forecast_up and phase_strong:
-                fc_dot_clr = GREEN_C
-            elif forecast_down or phase == "Topping":
-                fc_dot_clr = RED_C
-            else:
-                fc_dot_clr = ORANGE_C
-            try:
-                self._bl_forecast_dot.config(fg=fc_dot_clr)
-            except Exception:
-                pass
-
-            # ── Signal Breakdown — Forecast row
-            if forecast_up:
-                fc_reading, fc_clr = "BULLISH", GREEN_C
-                fc_meaning = (f"ARIMA model projects {arima_pct:+.1f}% over 5 days"
-                              f" with {phase.lower()} momentum — supports the trade.")
-            elif forecast_down:
-                fc_reading, fc_clr = "BEARISH", RED_C
-                fc_meaning = (f"Model projects a down move ({arima_pct:+.1f}%) over 5 days"
-                              " — wait for reversal before entering.")
-            else:
-                fc_reading, fc_clr = "NEUTRAL", ORANGE_C
-                fc_meaning = "No clear directional signal from the forecast model — wait for a stronger setup."
-            try:
-                r_lbl, m_lbl = self._sb_rows["Forecast"]
-                r_lbl.config(text=fc_reading, fg=fc_clr)
-                m_lbl.config(text=fc_meaning, fg=FG)
-            except Exception:
-                pass
-        else:
-            self._qb_mf_dir_lbl.config(text="Computing forecast…", fg=DIM)
-            self._qb_mf_ci_lbl.config(text="", fg=DIM)
-            self._qb_mf_vol_lbl.config(text="", fg=DIM)
-            self._qb_mf_phase_lbl.config(text="", fg=DIM)
-            self._qb_mf_score_lbl.config(text="", fg=DIM)
-
         # ── Quant verdict
         ev = edge.get("expected_value", 0)
         favorable = regime_d.get("momentum_favorable", False)
@@ -17310,6 +17227,91 @@ class StockPredictorApp(tk.Tk):
             verdict = "QUANT NEUTRAL — wait for better setup"
             v_clr = ORANGE_C
         self._qb_verdict_lbl.config(text=verdict, fg=v_clr)
+
+    def _update_momentum_forecast_ui(self, mf: dict):
+        """Update only the Momentum Forecast widgets. Called ~15-30s after main QB update."""
+        if not mf:
+            return
+        try:
+            arima  = mf.get("arima", {})
+            garch  = mf.get("garch", {})
+            phase  = mf.get("momentum_phase", "—")
+            mscore = mf.get("momentum_score", 0)
+            adx_v  = mf.get("adx", 0.0)
+
+            arima_dir = arima.get("direction", "N/A")
+            arima_pct = arima.get("point_chg_pct", 0.0)
+            ci80l     = arima.get("ci_80_low", 0.0)
+            ci80h     = arima.get("ci_80_high", 0.0)
+            arima_err = arima.get("error")
+
+            garch_vol  = garch.get("vol_5d_annualised")
+            vol_regime = garch.get("vol_regime", "—")
+
+            dir_sym = "▲" if arima_dir == "Up" else ("▼" if arima_dir == "Down" else "→")
+            dir_clr = GREEN_C if arima_dir == "Up" else (RED_C if arima_dir == "Down" else ORANGE_C)
+            dir_label = (f"{dir_sym} UP {arima_pct:+.2f}%"   if arima_dir == "Up" else
+                         f"{dir_sym} DOWN {arima_pct:+.2f}%" if arima_dir == "Down" else
+                         f"{dir_sym} NEUTRAL")
+
+            self._qb_mf_dir_lbl.config(
+                text=dir_label if not arima_err else f"ARIMA: {arima_err}", fg=dir_clr)
+            self._qb_mf_ci_lbl.config(
+                text=f"ARIMA 80% confidence range: {ci80l:+.1f}% to {ci80h:+.1f}%"
+                     if not arima_err else "", fg=DIM)
+
+            vol_clr = (GREEN_C  if vol_regime == "Normal" else
+                       DIM      if vol_regime == "Low" else
+                       ORANGE_C if vol_regime == "Elevated" else RED_C)
+            vol_txt  = f"{garch_vol:.0f}% annualized ({vol_regime})" if garch_vol else "—"
+            self._qb_mf_vol_lbl.config(
+                text=f"Volatility: {vol_txt}   |   ADX: {adx_v:.0f}"
+                     f"{'  ✓ Trending' if adx_v >= 25 else '  (no clear trend)'}",
+                fg=vol_clr)
+
+            phase_clr = (GREEN_C  if phase == "Accelerating" else
+                         ORANGE_C if phase in ("Decelerating", "Bottoming") else
+                         RED_C    if phase == "Topping" else DIM)
+            score_bar = "▓" * mscore + "░" * (10 - mscore)
+            score_clr = GREEN_C if mscore >= 7 else (ORANGE_C if mscore >= 4 else RED_C)
+            self._qb_mf_phase_lbl.config(text=phase.upper(), fg=phase_clr)
+            self._qb_mf_score_lbl.config(
+                text=f"Momentum Score  {score_bar}  {mscore}/10", fg=score_clr)
+
+            # FORECAST dot on Bottom Line card
+            forecast_up   = arima_dir == "Up"
+            forecast_down = arima_dir == "Down"
+            if forecast_up and phase in ("Accelerating", "Decelerating"):
+                fc_dot_clr = GREEN_C
+            elif forecast_down or phase == "Topping":
+                fc_dot_clr = RED_C
+            else:
+                fc_dot_clr = ORANGE_C
+            try:
+                self._bl_forecast_dot.config(fg=fc_dot_clr)
+            except Exception:
+                pass
+
+            # Signal Breakdown — Forecast row
+            if forecast_up:
+                fc_reading, fc_clr = "BULLISH", GREEN_C
+                fc_meaning = (f"ARIMA model projects {arima_pct:+.1f}% over 5 days"
+                              f" with {phase.lower()} momentum — supports the trade.")
+            elif forecast_down:
+                fc_reading, fc_clr = "BEARISH", RED_C
+                fc_meaning = (f"Model projects a down move ({arima_pct:+.1f}%) over 5 days"
+                              " — wait for reversal before entering.")
+            else:
+                fc_reading, fc_clr = "NEUTRAL", ORANGE_C
+                fc_meaning = "No clear directional signal from the forecast model."
+            try:
+                r_lbl, m_lbl = self._sb_rows["Forecast"]
+                r_lbl.config(text=fc_reading, fg=fc_clr)
+                m_lbl.config(text=fc_meaning, fg=FG)
+            except Exception:
+                pass
+        except Exception:
+            logger.exception("[QB] _update_momentum_forecast_ui failed")
 
     def _update_quant_macro_ui(self, macro):
         """Update the macro framework labels in the Quant Brain card."""
