@@ -89,8 +89,8 @@ def _save_cache(tickers: list) -> None:
 
 
 def _get_recent_trading_date() -> str:
-    """Return most recent weekday date string for grouped daily aggs."""
-    d = datetime.utcnow().date()
+    """Return most recent settled trading day (yesterday or earlier) for grouped daily aggs."""
+    d = datetime.utcnow().date() - timedelta(days=1)
     # Step back until weekday (Mon-Fri)
     for _ in range(7):
         if d.weekday() < 5:

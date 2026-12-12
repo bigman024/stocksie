@@ -6357,8 +6357,9 @@ def _set_readonly_scrolledtext(widget: Any, text: str) -> None:
         widget.configure(state="normal")
         widget.delete("1.0", "end")
         widget.insert("1.0", text or "")
-        widget.configure(state="disabled")
         widget.yview_moveto(0)
+        # Keep state=normal so text is selectable/copyable; block all edits via key binding.
+        widget.bind("<Key>", lambda e: "break")
     except Exception:
         pass
 
@@ -8851,6 +8852,94 @@ class StockPredictorApp(tk.Tk):
         self.after(500, lambda: threading.Thread(target=self._market_sentiment_worker, daemon=True).start())
         # Pre-load Leopold Aschenbrenner in background after UI is ready
         self.after(3000, lambda: threading.Thread(target=self._preload_leopold, daemon=True).start())
+        self._bind_copy_everywhere()
+
+    # ── Copy-everywhere helpers ───────────────────────────────────────
+
+    def _bind_copy_everywhere(self, widget=None) -> None:
+        """Recursively bind right-click Copy to every Label and Treeview in the app."""
+        if widget is None:
+            widget = self
+        try:
+            cls = widget.winfo_class()
+        except Exception:
+            return
+
+        if cls in ("Label", "TLabel"):
+            widget.bind("<Button-3>", self._label_copy_menu)
+            if sys.platform == "darwin":
+                widget.bind("<Control-Button-1>", self._label_copy_menu)
+
+        elif cls == "Treeview":
+            widget.bind("<Button-3>", self._tree_copy_menu)
+            if sys.platform == "darwin":
+                widget.bind("<Control-Button-1>", self._tree_copy_menu)
+            widget.bind("<Control-c>", lambda e, w=widget: self._tree_copy_selected(w))
+
+        try:
+            for child in widget.winfo_children():
+                self._bind_copy_everywhere(child)
+        except Exception:
+            pass
+
+    def _label_copy_menu(self, event) -> None:
+        w = event.widget
+        try:
+            tv = w.cget("textvariable")
+            text = tv.get() if tv else ""
+        except Exception:
+            text = ""
+        if not text:
+            try:
+                text = w.cget("text")
+            except Exception:
+                text = ""
+        if not text:
+            return
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label="Copy",
+            command=lambda t=text: (self.clipboard_clear(), self.clipboard_append(t)),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _tree_copy_menu(self, event) -> None:
+        tree = event.widget
+        row_id = tree.identify_row(event.y)
+        col_id = tree.identify_column(event.x)
+        if not row_id:
+            return
+        tree.selection_set(row_id)
+        values = tree.item(row_id, "values")
+        col_index = int(col_id.lstrip("#")) - 1 if col_id else -1
+        cell_text = values[col_index] if 0 <= col_index < len(values) else ""
+        row_text = "\t".join(str(v) for v in values)
+
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label="Copy row",
+            command=lambda t=row_text: (self.clipboard_clear(), self.clipboard_append(t)),
+        )
+        if cell_text:
+            menu.add_command(
+                label="Copy cell",
+                command=lambda t=str(cell_text): (self.clipboard_clear(), self.clipboard_append(t)),
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _tree_copy_selected(self, tree) -> None:
+        selected = tree.selection()
+        if not selected:
+            return
+        rows = ["\t".join(str(v) for v in tree.item(r, "values")) for r in selected]
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(rows))
 
     # ── Tab builders ─────────────────────────────────────────────────
     def _build_dashboard(self):

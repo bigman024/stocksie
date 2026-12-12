@@ -22,12 +22,16 @@ logger = logging.getLogger(__name__)
 
 # ── Polygon config ────────────────────────────────────────────────────────────
 
-POLYGON_API_KEY = os.environ.get("POLYGON_API_KEY", "")
 _POLYGON_BASE = "https://api.polygon.io"
 
 
 def _has_polygon() -> bool:
-    return bool(POLYGON_API_KEY)
+    return bool(os.environ.get("POLYGON_API_KEY"))
+
+
+def _polygon_headers() -> dict:
+    key = os.environ.get("POLYGON_API_KEY", "")
+    return {"Authorization": f"Bearer {key}"} if key else {}
 
 
 # ── SQLite setup ─────────────────────────────────────────────────────────────
@@ -45,6 +49,8 @@ except Exception as _dir_exc:
 _DB_PATH = _CACHE_DIR / "prices.db"
 print(f"price_cache: SQLite DB → {_DB_PATH}")
 print(f"price_cache: data source → {'Polygon.io' if _has_polygon() else 'yfinance (fallback)'}")
+# POLYGON_API_KEY kept as empty string alias for backwards compat with any callers
+POLYGON_API_KEY = ""
 
 
 def _db_conn() -> sqlite3.Connection:
@@ -306,7 +312,7 @@ def _polygon_grouped_daily(date_str: str) -> dict:
     """
     url = f"{_POLYGON_BASE}/v2/aggs/grouped/locale/us/market/stocks/{date_str}"
     try:
-        resp = requests.get(url, params={"adjusted": "true", "apiKey": POLYGON_API_KEY}, timeout=15)
+        resp = requests.get(url, params={"adjusted": "true"}, headers=_polygon_headers(), timeout=15)
         if resp.status_code == 403:
             print(f"price_cache: Polygon 403 — check API key")
             return {}
@@ -340,7 +346,7 @@ def _polygon_ticker_aggs(ticker: str, from_date: str, to_date: str) -> pd.DataFr
     """
     url = f"{_POLYGON_BASE}/v2/aggs/ticker/{ticker}/range/1/day/{from_date}/{to_date}"
     try:
-        resp = requests.get(url, params={"adjusted": "true", "limit": 500, "apiKey": POLYGON_API_KEY}, timeout=15)
+        resp = requests.get(url, params={"adjusted": "true", "limit": 500}, headers=_polygon_headers(), timeout=15)
         if resp.status_code != 200:
             return pd.DataFrame()
         data = resp.json()

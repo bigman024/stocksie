@@ -28,3 +28,5 @@ scanner_results.json
 frontend/node_modules/
 .claude/
 .claude/
+.netlify/
+phase1_output_*.log

@@ -12,7 +12,35 @@ function url(path) {
 
 const BACKEND_MISCONFIG_MSG = 'Backend not reached (got HTML). In Netlify, set VITE_API_URL to your Render API URL (e.g. https://your-app.onrender.com), then redeploy.'
 
+/**
+ * Demo mode (VITE_DEMO=true): serve saved real API responses bundled in src/demo/
+ * instead of calling the backend. Used for the static showcase on Netlify.
+ */
+export const IS_DEMO = import.meta.env.VITE_DEMO === 'true'
+export const DEMO_TICKERS = ['AAPL', 'NVDA', 'MSFT', 'TSLA', 'AMZN']
+const demoFiles = import.meta.glob('../demo/*.json')
+
+async function demoGet(path) {
+  const [p] = path.split('?')
+  const parts = p.replace(/^\/api\//, '').split('/')
+  let key
+  if (parts[0] === 'screener') key = 'screener_results'
+  else if (parts[0] === 'industry-search') key = 'industry_semiconductors'
+  else if (parts.length > 1) {
+    const t = decodeURIComponent(parts[1]).toUpperCase()
+    if (!DEMO_TICKERS.includes(t)) {
+      throw new Error(`This is a demo with saved data. Try one of: ${DEMO_TICKERS.join(', ')}.`)
+    }
+    key = `${parts[0]}_${t}`
+  } else key = parts[0]
+  const load = demoFiles[`../demo/${key}.json`]
+  if (!load) throw new Error('This feature needs the live backend and is not part of the demo.')
+  await new Promise((r) => setTimeout(r, 350))
+  return (await load()).default
+}
+
 export async function apiGet(path) {
+  if (IS_DEMO) return demoGet(path)
   const res = await fetch(url(path))
   const text = await res.text()
   if (!res.ok) {
@@ -48,6 +76,16 @@ export async function getScreenerResults() {
  * @returns {() => void} unsubscribe
  */
 export function subscribeScreenerStream(taskId, onEvent) {
+  if (IS_DEMO) {
+    let cancelled = false
+    onEvent({ status: 'running', progress: 'Scanning saved universe (demo)...' })
+    setTimeout(async () => {
+      if (cancelled) return
+      const { results } = await demoGet('/api/screener/results')
+      if (!cancelled) onEvent({ status: 'done', progress: '', results })
+    }, 1500)
+    return () => { cancelled = true }
+  }
   const u = url(`/api/screener/stream/${taskId}`)
   const es = new EventSource(u)
   es.onmessage = (e) => {

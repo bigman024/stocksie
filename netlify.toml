@@ -8,6 +8,8 @@
 # to your Render backend URL (e.g. https://stock-predictor-1cxy.onrender.com), then redeploy.
 [build.environment]
   NODE_VERSION = "18"
+  # Showcase build: serve saved sample data from frontend/src/demo (no backend needed)
+  VITE_DEMO = "true"
 
 # SPA: all routes serve index.html
 [[redirects]]

@@ -1,4 +1,5 @@
 import { NavLink, Outlet } from 'react-router-dom'
+import { IS_DEMO, DEMO_TICKERS } from '../api/client'
 
 const nav = [
   { to: '/', label: 'Screener' },
@@ -15,6 +16,11 @@ const nav = [
 export default function Layout() {
   return (
     <div className="min-h-screen flex flex-col">
+      {IS_DEMO && (
+        <div className="bg-amber-500/15 border-b border-amber-500/40 text-amber-200 text-xs sm:text-sm text-center px-4 py-2">
+          Demo version: showing saved output from the real Python/ML backend. Try tickers {DEMO_TICKERS.join(', ')}.
+        </div>
+      )}
       <header className="bg-slate-800 border-b border-slate-700 px-4 py-3">
         <div className="flex items-center justify-between max-w-7xl mx-auto">
           <h1 className="text-xl font-bold text-white">Stocksie</h1>
